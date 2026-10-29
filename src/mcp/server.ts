@@ -5,20 +5,20 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { VERITY_TOOLS, findTool } from './tools';
+import packageMetadata from '../../package.json';
 
-export const VERITY_INSTRUCTIONS = `Verity MCP Server — Deterministic Spec-Drift Integrity Gate
-- Use 'verity_check' to verify if markdown specifications or brief anchors have drifted from code implementations.
-- Use 'verity_link' to seal a brief to target code files/symbols and record the Git commit SHA.
-- Use 'verity_status' for repository-wide specification health metrics.
-- Use 'verity_reconcile_diff' to inspect code diffs for stale specs.
-- Use 'verity_sync_manifest' to regenerate docs/brief/INDEX.md deterministically.
-Never manually edit docs/brief/INDEX.md; always let Verity synchronize it.`;
+export const VERITY_INSTRUCTIONS = `Verity MCP Server — Cross-Language Verification Engine
+- Use 'verity_source_inspect' to inspect one project source file and read parser support limits and diagnostics with its symbols and call relations.
+- Use 'verity_contract_check' to validate one feature contract and inspect missing requirement, invariant, scenario, or verifier relationships. This does not execute tests or approve the contract.
+- Use 'verity_verify' to execute the configured runner, reconcile required JUnit test IDs, and write fresh evidence to .verity/runs.
+- Use 'verity_init' to create a contract template and agent instructions, optionally installing the feature-contract skill.
+Contract completeness and source inspection do not establish business approval or runtime correctness.`;
 
 export function createMcpServer(): Server {
   const server = new Server(
     {
       name: 'verity-mcp',
-      version: '0.1.0',
+      version: packageMetadata.version,
     },
     {
       capabilities: {

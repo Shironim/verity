@@ -1,114 +1,60 @@
-import { describe, expect, it, beforeEach, afterEach } from 'bun:test';
-import { mkdtempSync, rmSync, existsSync, readFileSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'bun:test';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { runInitCommand } from '../src/cli/commands/init';
 
-describe('runInitCommand', () => {
-  let tempDir: string;
+const roots: string[] = [];
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
 
-  beforeEach(() => {
-    tempDir = mkdtempSync(join(tmpdir(), 'verity-init-test-'));
+describe('contract initialization', () => {
+  it('initializes outside Git and installs only the requested skill', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'verity-init-'));
+    roots.push(root);
+    const result = await runInitCommand({ cwd: root, skills: true });
+    expect(result.featureTemplateCreated).toBe(true);
+    expect(existsSync(join(root, '.verity/contracts/feature-template.md'))).toBe(true);
+    expect(existsSync(join(root, '.agents/skills/feature-contract/SKILL.md'))).toBe(true);
+    expect(readFileSync(join(root, 'AGENTS.md'), 'utf8')).toContain('feature contract');
+    expect(readFileSync(join(root, '.gitignore'), 'utf8')).toContain('.verity/runs/');
+    for (const path of ['docs/brief', 'handover', '.agents/hooks.json', '.agents/hooks', '.agents/skills/session-handover', '.git']) {
+      expect(existsSync(join(root, path))).toBe(false);
+    }
   });
 
-  afterEach(() => {
-    rmSync(tempDir, { recursive: true, force: true });
+  it('preserves contracts, instructions, skills, and ignore rules across repeated init', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'verity-init-'));
+    roots.push(root);
+    writeFileSync(join(root, 'AGENTS.md'), '# Project rules\n');
+    writeFileSync(join(root, '.gitignore'), 'private/\n');
+    await runInitCommand({ cwd: root, yes: true });
+    const contract = join(root, '.verity/contracts/feature-template.md');
+    const skill = join(root, '.agents/skills/feature-contract/SKILL.md');
+    writeFileSync(contract, '# User contract\n');
+    writeFileSync(skill, '# User skill\n');
+    const instructions = readFileSync(join(root, 'AGENTS.md'), 'utf8');
+    const ignores = readFileSync(join(root, '.gitignore'), 'utf8');
+    const repeated = await runInitCommand({ cwd: root, yes: true });
+    expect(repeated.contractsDirectoryCreated).toBe(false);
+    expect(repeated.featureTemplateCreated).toBe(false);
+    expect(repeated.instructionsInstalled).toBe(false);
+    expect(repeated.gitignoreUpdated).toBe(false);
+    expect(readFileSync(contract, 'utf8')).toBe('# User contract\n');
+    expect(readFileSync(skill, 'utf8')).toBe('# User skill\n');
+    expect(readFileSync(join(root, 'AGENTS.md'), 'utf8')).toBe(instructions);
+    expect(readFileSync(join(root, '.gitignore'), 'utf8')).toBe(ignores);
+    expect(ignores).toContain('private/');
   });
 
-  it('should initialize docs/brief, example brief, INDEX.md, and AGENTS.md in a fresh workspace', async () => {
-    const result = await runInitCommand({ cwd: tempDir, yes: true });
-
-    expect(result.docsCreated).toBe(true);
-    expect(existsSync(join(tempDir, 'docs/brief'))).toBe(true);
-    expect(existsSync(join(tempDir, 'docs/brief/feature-example.md'))).toBe(true);
-    expect(existsSync(join(tempDir, 'docs/brief/INDEX.md'))).toBe(true);
-    expect(existsSync(join(tempDir, 'AGENTS.md'))).toBe(true);
-
-    const indexContent = readFileSync(join(tempDir, 'docs/brief/INDEX.md'), 'utf8');
-    expect(indexContent).toContain('feature-example.md');
-  });
-
-  it('should install git pre-commit hook if .git/hooks directory exists', async () => {
-    const gitHooks = join(tempDir, '.git/hooks');
-    mkdirSync(gitHooks, { recursive: true });
-
-    const result = await runInitCommand({ cwd: tempDir, hook: true });
-
-    expect(result.hookInstalled).toBe(true);
-    const hookPath = join(gitHooks, 'pre-commit');
-    expect(existsSync(hookPath)).toBe(true);
-
-    const hookContent = readFileSync(hookPath, 'utf8');
-    expect(hookContent).toContain('verity check');
-  });
-
-  it('should be idempotent and not destroy existing briefs on re-initialization', async () => {
-    await runInitCommand({ cwd: tempDir, yes: true });
-
-    // Modifikasi feature-example.md
-    const exampleFile = join(tempDir, 'docs/brief/feature-example.md');
-    const customContent = '# Brief: Custom User Specification\n\nModified content';
-    await Bun.write(exampleFile, customContent);
-
-    // Jalankan init kedua kali
-    const secondResult = await runInitCommand({ cwd: tempDir, yes: true });
-    expect(secondResult.docsCreated).toBe(false);
-
-    const retainedContent = readFileSync(exampleFile, 'utf8');
-    expect(retainedContent).toBe(customContent);
-  });
-
-  it('should auto-append .agents/ and .verity/ to .gitignore and remain idempotent', async () => {
-    const gitignoreFile = join(tempDir, '.gitignore');
-    await Bun.write(gitignoreFile, 'node_modules/\ndist/\n');
-
-    const firstResult = await runInitCommand({ cwd: tempDir, yes: true });
-    expect(firstResult.gitignoreUpdated).toBe(true);
-
-    const content = readFileSync(gitignoreFile, 'utf8');
-    expect(content).toContain('.agents/');
-    expect(content).toContain('.verity/');
-
-    // Jalankan ulang - harus idempotent
-    const secondResult = await runInitCommand({ cwd: tempDir, yes: true });
-    expect(secondResult.gitignoreUpdated).toBe(false);
-  });
-
-  it('should auto-create and smart merge .agents/hooks.json', async () => {
-    // 1. Fresh creation
-    const result = await runInitCommand({ cwd: tempDir, agentHooks: true });
-    expect(result.agentHooksInstalled).toBe(true);
-
-    const hooksJsonPath = join(tempDir, '.agents/hooks.json');
-    expect(existsSync(hooksJsonPath)).toBe(true);
-
-    const initialConfig = JSON.parse(readFileSync(hooksJsonPath, 'utf8'));
-    expect(initialConfig['verity-pre-invocation']).toBeDefined();
-    expect(initialConfig['verity-mutation-guard']).toBeDefined();
-    expect(initialConfig['verity-pre-invocation'].PreInvocation[0].command).toContain('hooks/verity-pre-invocation.cjs');
-    expect(initialConfig['verity-mutation-guard'].PreToolUse[0].hooks[0].command).toContain('hooks/verity-mutation-guard.cjs');
-
-    // 2. Existing custom hook merge
-    initialConfig['custom-linter'] = { enabled: true };
-    await Bun.write(hooksJsonPath, JSON.stringify(initialConfig, null, 2));
-
-    await runInitCommand({ cwd: tempDir, agentHooks: true });
-    const mergedConfig = JSON.parse(readFileSync(hooksJsonPath, 'utf8'));
-    expect(mergedConfig['custom-linter']).toBeDefined();
-    expect(mergedConfig['verity-pre-invocation']).toBeDefined();
-    expect(mergedConfig['verity-mutation-guard']).toBeDefined();
-  });
-
-  it('should not be hijacked by consumer repo having a local templates/ folder', async () => {
-    // Simulasi consumer repo yang memiliki folder templates/ sendiri (misal template HTML/email)
-    const consumerTemplates = join(tempDir, 'templates');
-    mkdirSync(consumerTemplates, { recursive: true });
-    await Bun.write(join(consumerTemplates, 'user-email.html'), '<h1>Hello</h1>');
-
-    const result = await runInitCommand({ cwd: tempDir, yes: true, agentHooks: true });
-    expect(result.instructionsInstalled).toBe(true);
-    expect(existsSync(join(tempDir, 'AGENTS.md'))).toBe(true);
-    const agentsContent = readFileSync(join(tempDir, 'AGENTS.md'), 'utf8');
-    expect(agentsContent).toContain('Verity AI Agent Guidelines');
+  it('does not install skills by default and rejects an unusable target', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'verity-init-'));
+    roots.push(root);
+    await runInitCommand({ cwd: root });
+    expect(existsSync(join(root, '.agents/skills'))).toBe(false);
+    const file = join(root, 'file');
+    writeFileSync(file, 'not a directory');
+    await expect(runInitCommand({ cwd: file })).rejects.toThrow();
   });
 });

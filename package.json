@@ -1,7 +1,7 @@
 {
   "name": "@dimassetoid/verity",
   "version": "0.2.0",
-  "description": "Multi-language spec-drift detector based on git provenance and normalized AST fingerprinting",
+  "description": "Cross-language verification engine for feature contracts and executable evidence",
   "main": "dist/index.js",
   "types": "src/index.ts",
   "bin": {
@@ -19,38 +19,39 @@
     "url": "git+https://github.com/Shironim/verity.git"
   },
   "type": "module",
+  "engines": {
+    "bun": ">=1.4.0"
+  },
   "author": "Dimas Seto",
   "license": "MIT",
   "keywords": [
-    "spec-drift",
-    "git-provenance",
-    "ast-fingerprint",
+    "verification",
+    "feature-contracts",
+    "invariants",
+    "junit",
     "mcp",
-    "model-context-protocol",
-    "vue-sfc",
-    "astro",
-    "documentation-integrity",
-    "spec-driven-development"
+    "tree-sitter"
   ],
   "scripts": {
     "start": "bun run src/cli/index.ts",
-    "build": "bun build ./src/cli/index.ts --target node --outfile ./dist/verity.js --external @vue/compiler-sfc --external @modelcontextprotocol/sdk && bun build ./src/index.ts --target node --outfile ./dist/index.js --external @vue/compiler-sfc --external @modelcontextprotocol/sdk",
+    "build": "bun build ./src/cli/index.ts --target bun --outfile ./dist/verity.js --external @modelcontextprotocol/sdk --external web-tree-sitter --external tree-sitter-wasms && bun build ./src/index.ts --target bun --outfile ./dist/index.js --external @modelcontextprotocol/sdk --external web-tree-sitter --external tree-sitter-wasms",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "bun run build && bun test",
-    "check": "bun run src/cli/index.ts check",
-    "link": "bun run src/cli/index.ts link",
+    "contract": "bun run src/cli/index.ts contract",
+    "verify": "bun run src/cli/index.ts verify",
     "init": "bun run src/cli/index.ts init",
     "mcp": "bun run src/cli/index.ts mcp"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
-    "@vue/compiler-sfc": "^3.5.13",
-    "typescript": "^5.7.3",
+    "tree-sitter-wasms": "0.1.13",
+    "web-tree-sitter": "0.24.7",
     "yaml": "^2.7.0"
   },
   "devDependencies": {
     "@types/bun": "^1.2.4",
-    "@types/node": "^22.13.5"
+    "@types/node": "^22.13.5",
+    "typescript": "^5.7.3"
   }
 }
