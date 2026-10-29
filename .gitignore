@@ -2,8 +2,16 @@ node_modules/
 dist/
 *.log
 .DS_Store
-.verity/
+# Local Verity indexes and generated run evidence
+.verity/cache.json
+.verity/manifest.json
+.verity/runs/
 .agents/
 .docs/
 .codegraph/
 bin/
+# Local Septum database and cache
+.septum/
+
+# Strata AST cache
+.strata/
