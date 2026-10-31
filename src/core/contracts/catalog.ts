@@ -190,7 +190,7 @@ async function loadDomains(
         diagnostics.push({
           code: 'DOMAIN_INVALID',
           file_path: actualFile,
-          message: error instanceof Error ? error.message : String(error),
+          message: `${error instanceof Error ? error.message : String(error)} Use the domain template at .verity/domains/domain-template.md (created by verity init).`,
         });
       }
     }
@@ -319,7 +319,7 @@ function validateDomainReferences(
       code: 'DOMAIN_NOT_FOUND',
       entity_id: entry.contract.feature_id,
       file_path: entry.file_path,
-      message: `Feature contract refers to domain '${entry.contract.domain}', which has no unique active domain record.`,
+      message: `Feature contract refers to domain '${entry.contract.domain}', which has no unique active domain record. Inspect catalog_diagnostics for rejected domain files and their parser errors.`,
     });
   } else if (!domain.features.includes(entry.contract.feature_id)) {
     valid = false;

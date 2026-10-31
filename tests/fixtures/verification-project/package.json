@@ -1,0 +1,8 @@
+{
+  "name": "verity-delivery-a-fixture",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test"
+  }
+}

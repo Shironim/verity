@@ -1,4 +1,5 @@
 import { checkFeatureContractFile } from '../../core/contracts';
+import { toAdapterErrorReport } from '../../core/adapter-error';
 
 export interface ContractCheckOptions {
   json?: boolean;
@@ -18,13 +19,13 @@ export function runContractCheckCommand(filePath: string, options: ContractCheck
         console.log(`- ${issue.code}${entity}: ${issue.message}`);
       }
     }
-    if (result.completeness.status !== 'COMPLETE') process.exitCode = 1;
+    if (result.completeness.status !== 'COMPLETE') process.exitCode = 2;
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const report = toAdapterErrorReport(error);
     if (options.json) {
-      console.log(JSON.stringify({ status: 'INVALID', error: message }, null, 2));
+      console.log(JSON.stringify(report, null, 2));
     } else {
-      console.error(`Invalid feature contract: ${message}`);
+      console.error(JSON.stringify(report));
     }
     process.exitCode = 1;
   }
