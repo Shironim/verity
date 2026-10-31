@@ -129,4 +129,56 @@ describe('current evidence gate assembly', () => {
     expect(stale.evidence_freshness).toBe('STALE');
     expect(stale.reason_codes).toContain('EVIDENCE_STALE');
   });
+
+  it('demonstrates 3-pillar freshness invalidation on contract, key_files, and test_files independently', async () => {
+    const { root, contractPath } = await fixture();
+
+    // Initial run produces CURRENT evidence
+    const execution1 = await runVerification(contractPath, root);
+    expect(execution1.status).toBe('PASS');
+    expect(await evaluateContractGate(contractPath, root)).toMatchObject({
+      gate: 'ALLOW',
+      evidence_freshness: 'CURRENT',
+    });
+
+    // Pillar 1: Contract file itself mutated
+    const contractContent = await readFile(contractPath, 'utf8');
+    await writeFile(contractPath, contractContent + '\n<!-- updated note -->\n');
+    expect(await evaluateContractGate(contractPath, root)).toMatchObject({
+      gate: 'BLOCK',
+      evidence_freshness: 'STALE',
+    });
+    // Fresh re-verification restores CURRENT
+    await runVerification(contractPath, root);
+    expect(await evaluateContractGate(contractPath, root)).toMatchObject({
+      gate: 'ALLOW',
+      evidence_freshness: 'CURRENT',
+    });
+
+    // Pillar 2: key_files mutated
+    await writeFile(join(root, 'src/search.ts'), 'export const search = () => "modified-pillar-2";');
+    expect(await evaluateContractGate(contractPath, root)).toMatchObject({
+      gate: 'BLOCK',
+      evidence_freshness: 'STALE',
+    });
+    // Fresh re-verification restores CURRENT
+    await runVerification(contractPath, root);
+    expect(await evaluateContractGate(contractPath, root)).toMatchObject({
+      gate: 'ALLOW',
+      evidence_freshness: 'CURRENT',
+    });
+
+    // Pillar 3: test_files mutated
+    await writeFile(join(root, 'tests/search.test.ts'), 'test("query", () => { /* pillar 3 comment */ });');
+    expect(await evaluateContractGate(contractPath, root)).toMatchObject({
+      gate: 'BLOCK',
+      evidence_freshness: 'STALE',
+    });
+    // Fresh re-verification restores CURRENT
+    await runVerification(contractPath, root);
+    expect(await evaluateContractGate(contractPath, root)).toMatchObject({
+      gate: 'ALLOW',
+      evidence_freshness: 'CURRENT',
+    });
+  });
 });

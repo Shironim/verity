@@ -3,11 +3,23 @@ import { readContractCatalog } from '../contracts/catalog';
 import type { ContractCatalogDiagnostic, ContractCompleteness, FeatureContract } from '../contracts';
 import type { ProjectDiscoveryOptions, TestDiscoveryReport } from './types';
 
+export interface ScenarioSummary {
+  total: number;
+  happy: number;
+  unhappy: number;
+  edge: number;
+  unspecified: number;
+  missing_happy: boolean;
+  missing_unhappy: boolean;
+  missing_edge: boolean;
+}
+
 export interface FeatureReviewContext {
   contract_path: string;
   /** Business expectations retain their decision sources and approval state. */
   business_context: FeatureContract;
   structural_completeness: ContractCompleteness;
+  scenario_summary?: ScenarioSummary;
   test_candidates: Array<{ test_id: string; file_path: string; basis: 'declared_test_file'; relevance_review: 'UNREVIEWED' }>;
   test_files_without_discovered_cases: string[];
   review_status: 'UNREVIEWED';
@@ -50,10 +62,25 @@ export async function buildTestReviewContext(tests: TestDiscoveryReport, options
     result.features = catalog.contracts.filter((entry) => entry.active).map((entry) => {
       const paths = new Set(entry.contract.implementation.test_files.map(pathKey));
       const candidates = cases.filter((test) => paths.has(pathKey(test.file_path)));
+      const scenarios = entry.contract.scenarios;
+      const happy = scenarios.filter((s) => s.kind === 'happy').length;
+      const unhappy = scenarios.filter((s) => s.kind === 'unhappy').length;
+      const edge = scenarios.filter((s) => s.kind === 'edge').length;
+      const unspecified = scenarios.filter((s) => !s.kind).length;
       return {
         contract_path: pathKey(entry.file_path),
         business_context: entry.contract,
         structural_completeness: entry.completeness,
+        scenario_summary: {
+          total: scenarios.length,
+          happy,
+          unhappy,
+          edge,
+          unspecified,
+          missing_happy: happy === 0,
+          missing_unhappy: unhappy === 0,
+          missing_edge: edge === 0,
+        },
         test_candidates: candidates.map((test) => ({ test_id: test.id, file_path: test.file_path, basis: 'declared_test_file' as const, relevance_review: 'UNREVIEWED' as const })),
         test_files_without_discovered_cases: [...paths].filter((path) => !candidates.some((test) => pathKey(test.file_path) === path)),
         review_status: 'UNREVIEWED' as const,

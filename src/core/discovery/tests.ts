@@ -1,6 +1,7 @@
+import Parser from 'web-tree-sitter';
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
-import { analyzeSource } from '../parser/tree-sitter';
+import { analyzeSource, loadLanguage } from '../parser/tree-sitter';
 import type { SourceAnalysis } from '../parser/tree-sitter';
 import type {
   DiscoveredTestCase,
@@ -21,7 +22,8 @@ interface CallSite { kind: 'suite' | 'test'; start: number; end: number; name: s
 const EXCLUDED_DIRS = new Set(['.git', 'node_modules', 'vendor', 'dist', 'build', 'coverage', '.next', '.nuxt', '.cache', 'target', 'out', 'bin', 'obj']);
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.php', '.java', '.cs', '.rb', '.kt', '.swift']);
 const BUN_SUPPORTED_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
-const NON_BUN_TEST_RUNNERS = new Set(['Vitest', 'Jest', 'Playwright', 'Cypress', 'pytest', 'Go test', 'Cargo test', 'Maven', 'Gradle']);
+const JS_TS_SUPPORTED_RUNNERS = new Set(['Bun', 'Vitest', 'Jest', 'Playwright']);
+const NON_BUN_TEST_RUNNERS = new Set(['Cypress', 'pytest', 'Go test', 'Cargo test', 'Maven', 'Gradle']);
 const NON_CALL_IDENTIFIERS = new Set([
   'if', 'for', 'while', 'switch', 'catch', 'function', 'new', 'return', 'typeof', 'await', 'throw',
   'describe', 'suite', 'test', 'it', 'expect', 'assert', 'assertEquals', 'assertThrows', 'beforeEach',
@@ -50,6 +52,7 @@ function testFileConvention(path: string): boolean {
   if (ext === '.py') return /^test_.*\.py$/.test(name) || /_test\.py$/.test(name);
   if (ext === '.go') return /_test\.go$/.test(name);
   if (ext === '.rs') return inTestsDirectory(path) || /_test\.rs$/.test(name);
+  if (ext === '.php') return /(?:Test|Tests)\.php$/.test(name);
   if (ext === '.java') return /(?:Test|Tests)\.java$/.test(name);
   if (ext === '.cs') return /(?:Test|Tests)\.cs$/.test(name);
   if (ext === '.rb') return /_test\.rb$/.test(name) || /^test_.*\.rb$/.test(name);
@@ -270,12 +273,20 @@ function helperNames(source: string): string[] {
   return [...names].sort();
 }
 
-function frameworkFor(packageRunners: string[], source: string): 'Bun' | 'unknown' | 'unsupported' {
+function frameworkFor(packageRunners: string[], source: string): 'Bun' | 'Vitest' | 'Jest' | 'Playwright' | 'unknown' | 'unsupported' {
   const hasBunImport = /from\s*["']bun:test["']/.test(source) || /require\s*\(\s*["']bun:test["']\s*\)/.test(source);
-  const otherRunners = packageRunners.filter((runner) => NON_BUN_TEST_RUNNERS.has(runner));
   if (hasBunImport) return 'Bun';
-  if (packageRunners.includes('Bun') && otherRunners.length === 0) return 'Bun';
-  if (packageRunners.includes('Bun') && otherRunners.length > 0) return 'unsupported';
+  const hasVitestImport = /from\s*["']vitest["']/.test(source) || /require\s*\(\s*["']vitest["']\s*\)/.test(source);
+  if (hasVitestImport) return 'Vitest';
+  const hasPlaywrightImport = /from\s*["']@playwright\/test["']/.test(source) || /require\s*\(\s*["']@playwright\/test["']\s*\)/.test(source);
+  if (hasPlaywrightImport) return 'Playwright';
+  const hasJestImport = /from\s*["']@jest\/globals["']/.test(source) || /require\s*\(\s*["']@jest\/globals["']\s*\)/.test(source);
+  if (hasJestImport) return 'Jest';
+
+  const supported = packageRunners.filter((runner): runner is 'Bun' | 'Vitest' | 'Jest' | 'Playwright' => JS_TS_SUPPORTED_RUNNERS.has(runner));
+  const otherRunners = packageRunners.filter((runner) => NON_BUN_TEST_RUNNERS.has(runner));
+  if (supported.length === 1 && otherRunners.length === 0) return supported[0];
+  if (supported.length > 0 && otherRunners.length > 0) return 'unsupported';
   return otherRunners.length ? 'unsupported' : 'unknown';
 }
 
@@ -292,7 +303,253 @@ function testFileStatus(path: string, source: string): { candidate: boolean; sup
   return { candidate: hasDsl, supportedLanguage: BUN_SUPPORTED_EXTENSIONS.has(extension) };
 }
 
-/** Bounded static candidates, not a complete runtime or tsconfig module resolver. */
+const AST_MULTI_LANG_EXTENSIONS: Record<string, { grammar: string; framework: DiscoveredTestFile['framework'] }> = {
+  '.py': { grammar: 'python', framework: 'pytest' },
+  '.go': { grammar: 'go', framework: 'Go test' },
+  '.rs': { grammar: 'rust', framework: 'Cargo test' },
+  '.php': { grammar: 'php', framework: 'PHPUnit' },
+  '.java': { grammar: 'java', framework: 'JUnit' },
+  '.cs': { grammar: 'c_sharp', framework: 'xUnit' },
+};
+
+async function extractMultiLanguageTestFile(
+  filePath: string,
+  packagePath: string,
+  source: string,
+): Promise<DiscoveredTestFile | null> {
+  const ext = extname(filePath).toLowerCase();
+  const langConfig = AST_MULTI_LANG_EXTENSIONS[ext];
+  if (!langConfig) return null;
+
+  const fileDiagnostics: TestDiscoveryDiagnostic[] = [];
+  let parser: Parser | undefined;
+  let tree: Parser.Tree | undefined;
+  try {
+    const language = await loadLanguage(langConfig.grammar);
+    parser = new Parser();
+    parser.setLanguage(language);
+    tree = parser.parse(source);
+    if (tree.rootNode.hasError) {
+      fileDiagnostics.push({
+        code: 'SYNTAX_RECOVERY',
+        path: filePath,
+        message: 'Test syntax recovery was detected; declarations may be incomplete.',
+      });
+    }
+
+    const suites: DiscoveredTestSuite[] = [];
+    const cases: DiscoveredTestCase[] = [];
+    const setupHooks = new Set<string>();
+
+    const makeLoc = (node: Parser.SyntaxNode) => ({
+      start_line: node.startPosition.row + 1,
+      start_column: node.startPosition.column + 1,
+      end_line: node.endPosition.row + 1,
+      end_column: node.endPosition.column + 1,
+    });
+
+    const addCase = (node: Parser.SyntaxNode, name: string, parentSuiteId?: string, skipped = false) => {
+      const slice = node.text;
+      const assertions = uniqueMatches(slice, [
+        ['assert', /\b(?:assert_eq|assert_ne|assert|assertEquals|assertEqual|assertTrue|assertFalse|assertNotNull|assertThrows|Assert\.Equal|Assert\.Throws)(?:!|\b)/],
+        ['error check', /\b(?:pytest\.raises|t\.Errorf|t\.Fatalf|t\.FailNow|expectException)\b/],
+      ]);
+      const mocks = uniqueMatches(slice, [
+        ['mock', /\b(?:mock|MagicMock|patch|monkeypatch|gomock|createMock|Mock)\b/i],
+      ]);
+      const environments = uniqueMatches(slice, [
+        ['database', /\b(?:database|postgres|mysql|sqlite|mongodb|sql)\b/i],
+        ['network', /\b(?:http|fetch|requests\.|client\.)\b/i],
+      ]);
+      const contextClass = mocks.length && environments.length ? 'mixed_signals' : mocks.length ? 'mock_oriented' : environments.length ? 'integration_oriented' : 'unknown';
+      const actionSignals = uniqueMatches(slice, [
+        ['async work', /\bawait\b/],
+        ['mutation-like call', /\.(?:save|create|update|delete|remove|insert|publish)\s*\(/i],
+      ]);
+
+      cases.push({
+        id: `${filePath}#test@${node.startIndex}`,
+        name,
+        name_status: 'static',
+        file_path: filePath,
+        location: makeLoc(node),
+        source_slice: slice,
+        suite_ids: parentSuiteId ? [parentSuiteId] : [],
+        declared_disposition: skipped ? 'skipped' : 'enabled',
+        parameterized: /\b(?:parametrize|Theory|DataProvider)\b/.test(slice),
+        conditional: /\bskipIf\b/i.test(slice),
+        assertion_signals: assertions,
+        action_signals: actionSignals,
+        mock_signals: mocks,
+        environment_signals: environments,
+        context_classification: contextClass,
+        helper_references: [],
+        relevance_review: 'UNREVIEWED',
+        execution_status: 'NOT_RUN',
+        oracle_assessment: 'NOT_ASSESSED',
+        junit_mapping: 'UNVERIFIED',
+      });
+    };
+
+    const visit = (node: Parser.SyntaxNode, currentSuiteId?: string): void => {
+      if (ext === '.py') {
+        if (node.type === 'class_definition') {
+          const name = node.childForFieldName('name')?.text.trim() ?? null;
+          if (name && /^Test/.test(name)) {
+            const suiteId = `${filePath}#suite@${node.startIndex}`;
+            suites.push({
+              id: suiteId,
+              name,
+              name_status: 'static',
+              file_path: filePath,
+              location: makeLoc(node),
+              source_slice: node.text,
+              parent_suite_ids: currentSuiteId ? [currentSuiteId] : [],
+              declared_disposition: 'enabled',
+            });
+            for (const child of node.namedChildren) visit(child, suiteId);
+            return;
+          }
+        }
+        if (node.type === 'function_definition') {
+          const name = node.childForFieldName('name')?.text.trim() ?? '';
+          const parentNode = node.parent?.type === 'decorated_definition' ? node.parent : node;
+          const isSkipped = /@pytest\.mark\.skip|@unittest\.skip/.test(parentNode.text);
+          if (/^test_/.test(name)) {
+            addCase(parentNode, name, currentSuiteId, isSkipped);
+            return;
+          }
+          if (/^(?:setUp|tearDown|setup_method|teardown_method)$/.test(name) || /@pytest\.fixture/.test(parentNode.text)) {
+            setupHooks.add(name);
+          }
+        }
+      } else if (ext === '.go') {
+        if (node.type === 'function_declaration') {
+          const name = node.childForFieldName('name')?.text.trim() ?? '';
+          if (/^(?:Test|Benchmark|Fuzz)[A-Z0-9_]/.test(name) && name !== 'TestMain') {
+            addCase(node, name, currentSuiteId, /\bt\.Skip(?:f|Now)?\s*\(/.test(node.text));
+            return;
+          }
+          if (name === 'TestMain') setupHooks.add('TestMain');
+        }
+      } else if (ext === '.rs') {
+        if (node.type === 'mod_item') {
+          const name = node.childForFieldName('name')?.text.trim() ?? null;
+          const suiteId = `${filePath}#suite@${node.startIndex}`;
+          suites.push({
+            id: suiteId,
+            name,
+            name_status: 'static',
+            file_path: filePath,
+            location: makeLoc(node),
+            source_slice: node.text,
+            parent_suite_ids: currentSuiteId ? [currentSuiteId] : [],
+            declared_disposition: 'enabled',
+          });
+          for (const child of node.namedChildren) visit(child, suiteId);
+          return;
+        }
+        if (node.type === 'function_item') {
+          const name = node.childForFieldName('name')?.text.trim() ?? '';
+          let prev = node.previousNamedSibling;
+          let hasTestAttr = false;
+          let isIgnored = false;
+          while (prev && prev.type === 'attribute_item') {
+            if (/^#\[(?:[\w:]+::)?test\b/.test(prev.text)) hasTestAttr = true;
+            if (/^#\[ignore\b/.test(prev.text)) isIgnored = true;
+            prev = prev.previousNamedSibling;
+          }
+          if (hasTestAttr || /^test_/.test(name)) {
+            addCase(node, name, currentSuiteId, isIgnored);
+            return;
+          }
+        }
+      } else if (ext === '.php' || ext === '.java' || ext === '.cs') {
+        if (node.type === 'class_declaration') {
+          const name = node.childForFieldName('name')?.text.trim() ?? null;
+          const suiteId = `${filePath}#suite@${node.startIndex}`;
+          suites.push({
+            id: suiteId,
+            name,
+            name_status: 'static',
+            file_path: filePath,
+            location: makeLoc(node),
+            source_slice: node.text,
+            parent_suite_ids: currentSuiteId ? [currentSuiteId] : [],
+            declared_disposition: 'enabled',
+          });
+          for (const child of node.namedChildren) visit(child, suiteId);
+          return;
+        }
+        if (node.type === 'method_declaration') {
+          const name = node.childForFieldName('name')?.text.trim() ?? '';
+          const text = node.text;
+          const isTest = (ext === '.php' && (/^test[A-Z_]/.test(name) || /@test\b|#\[Test\]/.test(text)))
+            || (ext === '.java' && /@(?:Test|ParameterizedTest)\b/.test(text))
+            || (ext === '.cs' && /\[(?:Fact|Theory|Test|TestMethod)\b/.test(text));
+          if (isTest) {
+            const skipped = /@(?:Disabled|Ignore)\b|Skip\s*=/.test(text);
+            addCase(node, name, currentSuiteId, skipped);
+            return;
+          }
+          if (/^(?:setUp|tearDown)$|@(?:BeforeEach|AfterEach|BeforeAll|AfterAll)\b/.test(text)) {
+            setupHooks.add(name);
+          }
+        }
+      }
+
+      for (const child of node.namedChildren) visit(child, currentSuiteId);
+    };
+
+    visit(tree.rootNode);
+
+    if (cases.length === 0) {
+      fileDiagnostics.push({
+        code: 'UNRECOGNIZED_TEST_DSL',
+        path: filePath,
+        message: `Conventional ${langConfig.framework} test file did not contain a statically recognized test declaration.`,
+      });
+    }
+
+    const fileStatus = fileDiagnostics.some((item) => ['SYNTAX_RECOVERY', 'UNRECOGNIZED_TEST_DSL'].includes(item.code))
+      ? 'partial'
+      : 'parsed';
+
+    return {
+      file_path: filePath,
+      package_path: packagePath,
+      framework: langConfig.framework,
+      status: fileStatus,
+      suites,
+      cases,
+      helpers: [],
+      setup_hooks: [...setupHooks].sort(),
+      hook_contexts: [],
+      diagnostics: fileDiagnostics,
+    };
+  } catch (error) {
+    const issue: TestDiscoveryDiagnostic = {
+      code: 'PARSER_UNAVAILABLE',
+      path: filePath,
+      message: error instanceof Error ? error.message : String(error),
+    };
+    return {
+      file_path: filePath,
+      package_path: packagePath,
+      framework: langConfig.framework,
+      status: 'partial',
+      suites: [],
+      cases: [],
+      helpers: [],
+      setup_hooks: [],
+      hook_contexts: [],
+      diagnostics: [issue],
+    };
+  } finally {
+    tree?.delete();
+    parser?.delete();
+  }
+}
 function helperSourceCandidates(target: string): string[] {
   const extension = extname(target);
   if (!extension) {
@@ -436,18 +693,24 @@ async function discoverPackageTests(
     }
     const fileCandidate = testFileStatus(file.path, source);
     if (!fileCandidate.candidate) continue;
+    const multiLangFile = await extractMultiLanguageTestFile(file.path, packagePath, source);
+    if (multiLangFile) {
+      packageFiles.push(multiLangFile);
+      diagnostics.push(...multiLangFile.diagnostics.filter((item) => !diagnostics.includes(item)));
+      continue;
+    }
     const framework = frameworkFor(packageRunners, source);
     const fileDiagnostics: TestDiscoveryDiagnostic[] = [];
-    if (framework !== 'Bun' || !fileCandidate.supportedLanguage) {
+    if (!JS_TS_SUPPORTED_RUNNERS.has(framework) || !fileCandidate.supportedLanguage) {
       const issue: TestDiscoveryDiagnostic = {
         code: 'UNSUPPORTED_FRAMEWORK',
         path: file.path,
         message: framework === 'unsupported'
-          ? `Test framework for package '${packageName ?? packagePath}' is not the Bun adapter.`
+          ? `Test framework for package '${packageName ?? packagePath}' is not a supported JS/TS adapter.`
           : `Test runner/framework could not be established for this test source.`,
       };
       fileDiagnostics.push(issue); diagnostics.push(issue);
-      packageFiles.push({ file_path: file.path, package_path: packagePath, framework: framework === 'Bun' ? 'unsupported' : framework, status: 'unsupported', suites: [], cases: [], helpers: [], setup_hooks: [], diagnostics: fileDiagnostics });
+      packageFiles.push({ file_path: file.path, package_path: packagePath, framework: JS_TS_SUPPORTED_RUNNERS.has(framework) ? 'unsupported' : framework, status: 'unsupported', suites: [], cases: [], helpers: [], setup_hooks: [], diagnostics: fileDiagnostics });
       continue;
     }
     const lexed = tokenize(source);
@@ -490,7 +753,8 @@ async function discoverPackageTests(
       ]);
       const mocks = uniqueMatches(sourceSlice, [
         ['Bun mock', /\bmock\.(?:module|restore|clearAllMocks|spyOn)\b/], ['spy', /\bspyOn\s*\(/],
-        ['jest mock', /\bjest\.(?:fn|mock|spyOn)\b/], ['sinon', /\bsinon\.(?:stub|spy|mock)\b/],
+        ['jest mock', /\bjest\.(?:fn|mock|spyOn)\b/], ['vitest mock', /\bvi\.(?:fn|mock|spyOn|stubGlobal)\b/],
+        ['sinon', /\bsinon\.(?:stub|spy|mock)\b/],
       ]);
       const environments = uniqueMatches(sourceSlice, [
         ['database', /\b(?:database|postgres|mysql|sqlite|mongodb|prisma|sequelize|knex)\b/i],
@@ -566,7 +830,7 @@ async function discoverPackageTests(
     }
     const setupHooks = [...setupNames].sort();
     const fileStatus = fileDiagnostics.some((item) => ['SYNTAX_RECOVERY', 'PARSER_UNAVAILABLE', 'FILE_TOO_LARGE', 'UNREADABLE', 'DYNAMIC_CASES', 'UNRESOLVED_HELPER', 'UNRECOGNIZED_TEST_DSL'].includes(item.code)) ? 'partial' : 'parsed';
-    packageFiles.push({ file_path: file.path, package_path: packagePath, framework: 'Bun', status: fileStatus, suites, cases, helpers: [...helperMap.values()], setup_hooks: setupHooks, hook_contexts: hookContexts, diagnostics: fileDiagnostics });
+    packageFiles.push({ file_path: file.path, package_path: packagePath, framework, status: fileStatus, suites, cases, helpers: [...helperMap.values()], setup_hooks: setupHooks, hook_contexts: hookContexts, diagnostics: fileDiagnostics });
     diagnostics.push(...fileDiagnostics.filter((item) => !diagnostics.includes(item)));
   }
   if (collected.files.length === 0) diagnostics.push({ code: 'NO_TESTS_FOUND', path: packagePath, message: 'No conventional test source files were found in this package scope.' });

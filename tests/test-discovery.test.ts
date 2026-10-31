@@ -156,13 +156,40 @@ describe('API', () => {
     const root = await fixture();
     try {
       await mkdir(join(root, 'src'), { recursive: true });
-      await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'web', scripts: { test: 'vitest run' } }));
-      await writeFile(join(root, 'src/app.test.ts'), 'import { it } from "vitest"; it("renders", () => {});');
+      await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'web', scripts: { test: 'cypress run' } }));
+      await writeFile(join(root, 'src/app.test.ts'), 'describe("e2e", () => { it("renders", () => {}); });');
       const report = await discoverTests(await discoverProject(root));
       expect(report.packages[0]?.no_test_files_found).toBe(false);
       expect(report.packages[0]?.status).toBe('unsupported');
       expect(report.packages[0]?.files[0]?.status).toBe('unsupported');
       expect(report.packages[0]?.files[0]?.cases).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('extracts Vitest, Jest, and Playwright JS/TS test suites, cases, and mock signals', async () => {
+    const root = await fixture();
+    try {
+      await mkdir(join(root, 'src'), { recursive: true });
+      await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'web', scripts: { test: 'vitest run' } }));
+      await writeFile(join(root, 'src/app.test.ts'), `
+        import { describe, it, expect, vi } from "vitest";
+        describe("App component", () => {
+          it("renders and mocks api", () => {
+            const spy = vi.fn();
+            expect(spy).toBeDefined();
+          });
+        });
+      `);
+      const report = await discoverTests(await discoverProject(root));
+      const file = report.packages[0]?.files[0];
+      expect(report.packages[0]?.status).toBe('complete');
+      expect(file?.framework).toBe('Vitest');
+      expect(file?.status).toBe('parsed');
+      expect(file?.suites.map((s) => s.name)).toEqual(['App component']);
+      expect(file?.cases.map((c) => c.name)).toEqual(['renders and mocks api']);
+      expect(file?.cases[0]?.mock_signals).toContain('vitest mock');
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -189,6 +216,107 @@ describe('API', () => {
     } finally {
       await rm(root, { recursive: true, force: true });
       await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('extracts AST test cases, suites, and assertion signals across Python, Go, Rust, PHP, Java, and C#', async () => {
+    const root = await fixture();
+    try {
+      await mkdir(join(root, 'tests'), { recursive: true });
+      await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'polyglot-tests', scripts: { test: 'bun test' } }));
+      await writeFile(join(root, 'tests/test_auth.py'), `
+import pytest
+
+class TestAuth:
+    def setUp(self):
+        pass
+
+    def test_login_happy(self):
+        assert True
+
+def test_invalid_token():
+    with pytest.raises(ValueError):
+        raise ValueError("bad")
+`);
+      await writeFile(join(root, 'tests/auth_test.go'), `
+package auth
+import "testing"
+
+func TestLoginSuccess(t *testing.T) {
+    if 1 != 1 {
+        t.Errorf("failed")
+    }
+}
+`);
+      await writeFile(join(root, 'tests/auth_test.rs'), `
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_rust_login() {
+        assert_eq!(1, 1);
+    }
+}
+`);
+      await writeFile(join(root, 'tests/AuthTest.php'), `<?php
+class AuthTest extends TestCase {
+    public function testPhpLogin() {
+        $this->assertEquals(1, 1);
+    }
+}
+`);
+      await writeFile(join(root, 'tests/AuthTest.java'), `
+class AuthTest {
+    @Test
+    void shouldLoginJava() {
+        assertEquals(1, 1);
+    }
+}
+`);
+      await writeFile(join(root, 'tests/AuthTests.cs'), `
+class AuthTests {
+    [Fact]
+    public void ShouldLoginCSharp() {
+        Assert.Equal(1, 1);
+    }
+}
+`);
+
+      const report = await discoverTests(await discoverProject(root));
+      const files = report.packages[0]!.files;
+
+      const pyFile = files.find((f) => f.file_path === 'tests/test_auth.py')!;
+      expect(pyFile.framework).toBe('pytest');
+      expect(pyFile.status).toBe('parsed');
+      expect(pyFile.suites.map((s) => s.name)).toEqual(['TestAuth']);
+      expect(pyFile.cases.map((c) => c.name)).toEqual(['test_login_happy', 'test_invalid_token']);
+      expect(pyFile.cases[0]!.assertion_signals).toContain('assert');
+      expect(pyFile.cases[1]!.assertion_signals).toContain('error check');
+      expect(pyFile.setup_hooks).toContain('setUp');
+
+      const goFile = files.find((f) => f.file_path === 'tests/auth_test.go')!;
+      expect(goFile.framework).toBe('Go test');
+      expect(goFile.cases.map((c) => c.name)).toEqual(['TestLoginSuccess']);
+      expect(goFile.cases[0]!.assertion_signals).toContain('error check');
+
+      const rsFile = files.find((f) => f.file_path === 'tests/auth_test.rs')!;
+      expect(rsFile.framework).toBe('Cargo test');
+      expect(rsFile.suites.map((s) => s.name)).toEqual(['tests']);
+      expect(rsFile.cases.map((c) => c.name)).toEqual(['test_rust_login']);
+      expect(rsFile.cases[0]!.assertion_signals).toContain('assert');
+
+      const phpFile = files.find((f) => f.file_path === 'tests/AuthTest.php')!;
+      expect(phpFile.framework).toBe('PHPUnit');
+      expect(phpFile.cases.map((c) => c.name)).toEqual(['testPhpLogin']);
+
+      const javaFile = files.find((f) => f.file_path === 'tests/AuthTest.java')!;
+      expect(javaFile.framework).toBe('JUnit');
+      expect(javaFile.cases.map((c) => c.name)).toEqual(['shouldLoginJava']);
+
+      const csFile = files.find((f) => f.file_path === 'tests/AuthTests.cs')!;
+      expect(csFile.framework).toBe('xUnit');
+      expect(csFile.cases.map((c) => c.name)).toEqual(['ShouldLoginCSharp']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

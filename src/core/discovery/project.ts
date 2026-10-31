@@ -45,13 +45,36 @@ function relativePath(root: string, absolute: string): string {
   return relative(root, absolute).split(sep).join('/') || '.';
 }
 
+function matchesGlob(targetPath: string, pattern: string): boolean {
+  const p = targetPath.split(sep).join('/');
+  const pat = pattern.split(sep).join('/');
+  const regexStr = pat
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*/g, '§§GLOBSTAR§§')
+    .replace(/\*/g, '[^/]*')
+    .replace(/§§GLOBSTAR§§/g, '.*')
+    .replace(/\?/g, '[^/]');
+  return new RegExp(`^${regexStr}(?:/.*)?$|^${regexStr}$`).test(p);
+}
+
+function isPatternMatch(targetPath: string, patterns: string[], isDirectory: boolean): boolean {
+  for (const pattern of patterns) {
+    if (matchesGlob(targetPath, pattern)) return true;
+    if (isDirectory) {
+      const stripped = pattern.replace(/\/\*\*?$/, '');
+      if (stripped === targetPath || matchesGlob(targetPath, stripped)) return true;
+    }
+  }
+  return false;
+}
+
 function positiveOption(value: number | undefined, fallback: number, max: number): number {
   if (value === undefined) return fallback;
   if (!Number.isSafeInteger(value) || value < 1 || value > max) throw new Error(`Discovery limit must be a positive integer no greater than ${max}.`);
   return value;
 }
 
-async function inventory(root: string, maxFiles: number, diagnostics: DiscoveryDiagnostic[]) {
+async function inventory(root: string, maxFiles: number, diagnostics: DiscoveryDiagnostic[], ignorePatterns: string[] = []) {
   const files: FileRecord[] = [];
   const excludedDirectories: string[] = [];
   let truncated = false;
@@ -65,13 +88,14 @@ async function inventory(root: string, maxFiles: number, diagnostics: DiscoveryD
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
+      const entryRelPath = relativePath(root, resolve(directory, entry.name));
       if (entry.isSymbolicLink()) {
-        diagnostics.push({ code: 'SYMLINK_EXCLUDED', path: relativePath(root, resolve(directory, entry.name)), message: 'Symbolic links are excluded from project discovery.' });
+        diagnostics.push({ code: 'SYMLINK_EXCLUDED', path: entryRelPath, message: 'Symbolic links are excluded from project discovery.' });
         continue;
       }
       if (entry.isDirectory()) {
-        if (EXCLUDED.has(entry.name.toLowerCase())) {
-          excludedDirectories.push(relativePath(root, resolve(directory, entry.name)));
+        if (EXCLUDED.has(entry.name.toLowerCase()) || isPatternMatch(entryRelPath, ignorePatterns, true)) {
+          excludedDirectories.push(entryRelPath);
           continue;
         }
         await visit(resolve(directory, entry.name));
@@ -79,6 +103,9 @@ async function inventory(root: string, maxFiles: number, diagnostics: DiscoveryD
         continue;
       }
       if (!entry.isFile()) continue;
+      if (isPatternMatch(entryRelPath, ignorePatterns, false)) {
+        continue;
+      }
       if (files.length >= maxFiles) {
         truncated = true;
         diagnostics.push({ code: 'FILE_LIMIT_REACHED', path: relativePath(root, directory), message: `Inventory stopped at the configured ${maxFiles}-file limit.` });
@@ -87,9 +114,9 @@ async function inventory(root: string, maxFiles: number, diagnostics: DiscoveryD
       const absolute = resolve(directory, entry.name);
       try {
         const info = await stat(absolute);
-        files.push({ absolute, path: relativePath(root, absolute), size: info.size });
+        files.push({ absolute, path: entryRelPath, size: info.size });
       } catch (error) {
-        diagnostics.push({ code: 'UNREADABLE', path: relativePath(root, absolute), message: error instanceof Error ? error.message : String(error) });
+        diagnostics.push({ code: 'UNREADABLE', path: entryRelPath, message: error instanceof Error ? error.message : String(error) });
       }
     }
   };
@@ -265,7 +292,41 @@ export async function discoverProject(rootDir: string, options: ProjectDiscovery
   const maxFileBytes = positiveOption(options.max_file_bytes, 1_000_000, 10_000_000);
   const maxDocumentBytes = positiveOption(options.max_document_bytes, 64_000, 1_000_000);
   const diagnostics: DiscoveryDiagnostic[] = [];
-  const index = await inventory(root, maxFiles, diagnostics);
+
+  const configPath = resolve(root, '.verity/config.json');
+  let configuredIgnorePatterns: string[] = [];
+  try {
+    const configRaw = await readFile(configPath, 'utf8');
+    try {
+      const configJson = JSON.parse(configRaw);
+      if (configJson && typeof configJson === 'object' && !Array.isArray(configJson)) {
+        const discoveryConf = (configJson as Record<string, unknown>).discovery;
+        if (discoveryConf && typeof discoveryConf === 'object' && !Array.isArray(discoveryConf)) {
+          const patterns = (discoveryConf as Record<string, unknown>).ignore_patterns;
+          if (Array.isArray(patterns)) {
+            configuredIgnorePatterns = patterns.filter((p): p is string => typeof p === 'string' && !!p.trim());
+          }
+        }
+      }
+    } catch {
+      diagnostics.push({
+        code: 'CONFIG_INVALID',
+        path: '.verity/config.json',
+        message: 'Project configuration must contain valid JSON.',
+      });
+    }
+  } catch (error: unknown) {
+    if (error && typeof error === 'object' && 'code' in error && (error as { code?: string }).code !== 'ENOENT') {
+      diagnostics.push({
+        code: 'CONFIG_INVALID',
+        path: '.verity/config.json',
+        message: error instanceof Error ? error.message : 'Project configuration cannot be read.',
+      });
+    }
+  }
+
+  const ignorePatterns = options.ignore_patterns ? [...options.ignore_patterns] : configuredIgnorePatterns;
+  const index = await inventory(root, maxFiles, diagnostics, ignorePatterns);
   for (const file of index.files) {
     const extension = extname(file.path).toLowerCase();
     if (PARTIAL_SOURCE_EXTENSIONS.has(extension)) diagnostics.push({
@@ -357,8 +418,27 @@ export async function discoverProject(rootDir: string, options: ProjectDiscovery
   for (const file of index.files.filter((item) => item.path.toLowerCase().endsWith('.md'))) {
     const text = await readBounded(file, maxDocumentBytes, diagnostics);
     const truncated = file.size > maxDocumentBytes;
-    documents.push({ path: file.path, kind: documentKind(file.path), readable: text !== null, truncated });
-    if (text !== null) documentTexts.set(file.path, text);
+    let category: 'active' | 'historical' = 'active';
+    let docStatus: 'active' | 'deprecated' | 'archived' = 'active';
+    if (text !== null) {
+      const fmMatch = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+      if (fmMatch) {
+        const statusMatch = fmMatch[1].match(/^status:\s*['"]?(deprecated|archived)['"]?\b/m);
+        if (statusMatch) {
+          docStatus = statusMatch[1] as 'deprecated' | 'archived';
+          category = 'historical';
+        }
+      }
+    }
+    documents.push({
+      path: file.path,
+      kind: documentKind(file.path),
+      readable: text !== null,
+      truncated,
+      category,
+      status: docStatus,
+    });
+    if (text !== null && category === 'active') documentTexts.set(file.path, text);
   }
 
   const environmentRequirements: EnvironmentRequirement[] = [];
@@ -489,7 +569,13 @@ export async function discoverProject(rootDir: string, options: ProjectDiscovery
   return {
     root_dir: root,
     status: partial ? 'partial' : 'complete',
-    scope: { files_seen: index.files.length, files_limit: maxFiles, truncated: index.truncated, excluded_directories: index.excludedDirectories },
+    scope: {
+      files_seen: index.files.length,
+      files_limit: maxFiles,
+      truncated: index.truncated,
+      excluded_directories: index.excludedDirectories,
+      ...(ignorePatterns.length > 0 ? { ignored_patterns: ignorePatterns } : {}),
+    },
     packages,
     documents,
     environment_requirements: environmentRequirements,

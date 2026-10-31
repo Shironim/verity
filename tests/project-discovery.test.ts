@@ -116,4 +116,77 @@ describe('project discovery', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('filters ignore_patterns and classifies deprecated documents as historical without polluting signals', async () => {
+    const root = await fixture();
+    try {
+      await mkdir(join(root, '.verity'), { recursive: true });
+      await mkdir(join(root, 'docs/brief'), { recursive: true });
+      await mkdir(join(root, 'docs/archive'), { recursive: true });
+      await mkdir(join(root, 'src'), { recursive: true });
+
+      await writeFile(join(root, '.verity/config.json'), JSON.stringify({
+        discovery: {
+          ignore_patterns: ['docs/brief/**', 'docs/archive/**'],
+        },
+      }));
+
+      await writeFile(join(root, 'package.json'), JSON.stringify({
+        name: 'test-app',
+        dependencies: { pg: '^8' },
+      }));
+      await writeFile(join(root, 'src/index.ts'), 'export const active = true;');
+
+      // Active doc: states PostgreSQL
+      await writeFile(join(root, 'ARCHITECTURE.md'), 'Persistence uses PostgreSQL.');
+
+      // Deprecated doc in active path: states MySQL (should be marked historical, should NOT cause drift)
+      await writeFile(join(root, 'OLD_ARCHITECTURE.md'), '---\nstatus: deprecated\n---\nPersistence uses MySQL.');
+
+      // Ignored docs in docs/brief and docs/archive (should be completely excluded from inventory)
+      await writeFile(join(root, 'docs/brief/spec.md'), 'Requires Redis and MongoDB.');
+      await writeFile(join(root, 'docs/archive/legacy.md'), 'Requires SQLite.');
+
+      const report = await discoverProject(root);
+
+      expect(report.scope.ignored_patterns).toContain('docs/brief/**');
+      expect(report.scope.ignored_patterns).toContain('docs/archive/**');
+
+      // Check documents inventory
+      const archDoc = report.documents.find((d) => d.path === 'ARCHITECTURE.md');
+      const oldArchDoc = report.documents.find((d) => d.path === 'OLD_ARCHITECTURE.md');
+      const briefDoc = report.documents.find((d) => d.path.includes('docs/brief'));
+      const legacyDoc = report.documents.find((d) => d.path.includes('docs/archive'));
+
+      expect(archDoc?.category).toBe('active');
+      expect(archDoc?.status).toBe('active');
+      expect(oldArchDoc?.category).toBe('historical');
+      expect(oldArchDoc?.status).toBe('deprecated');
+      expect(briefDoc).toBeUndefined();
+      expect(legacyDoc).toBeUndefined();
+
+      // Conflicting MySQL claim from deprecated doc should NOT cause drift
+      expect(report.documentation_comparisons.find((c) => c.topic === 'database choice')?.status).not.toBe('possible_drift');
+      // Redis / MongoDB from ignored doc should NOT appear in comparisons
+      expect(report.documentation_comparisons.some((c) => c.topic === 'Redis')).toBe(false);
+
+      // Source file must remain intact
+      expect(report.packages[0]?.languages).toContain('TypeScript');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('reports CONFIG_INVALID when .verity/config.json contains malformed JSON', async () => {
+    const root = await fixture();
+    try {
+      await mkdir(join(root, '.verity'), { recursive: true });
+      await writeFile(join(root, '.verity/config.json'), '{ malformed json');
+      const report = await discoverProject(root);
+      expect(report.status).toBe('partial');
+      expect(report.diagnostics.some((d) => d.code === 'CONFIG_INVALID' && d.path === '.verity/config.json')).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

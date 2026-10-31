@@ -1,7 +1,7 @@
 export type DiscoveryStatus = 'complete' | 'partial';
 
 export interface DiscoveryDiagnostic {
-  code: 'FILE_LIMIT_REACHED' | 'FILE_TOO_LARGE' | 'SYMLINK_EXCLUDED' | 'UNREADABLE' | 'INVALID_MANIFEST' | 'UNSUPPORTED_ECOSYSTEM' | 'CONTRACT_CATALOG_FAILED';
+  code: 'FILE_LIMIT_REACHED' | 'FILE_TOO_LARGE' | 'SYMLINK_EXCLUDED' | 'UNREADABLE' | 'INVALID_MANIFEST' | 'UNSUPPORTED_ECOSYSTEM' | 'CONTRACT_CATALOG_FAILED' | 'CONFIG_INVALID';
   path: string;
   message: string;
 }
@@ -11,6 +11,8 @@ export interface DiscoveredDocument {
   kind: 'readme' | 'architecture' | 'deployment' | 'other';
   readable: boolean;
   truncated: boolean;
+  category?: 'active' | 'historical';
+  status?: 'active' | 'deprecated' | 'archived';
 }
 
 export interface DiscoveredPackage {
@@ -57,6 +59,7 @@ export interface ProjectDiscoveryReport {
     files_limit: number;
     truncated: boolean;
     excluded_directories: string[];
+    ignored_patterns?: string[];
   };
   packages: DiscoveredPackage[];
   documents: DiscoveredDocument[];
@@ -75,6 +78,7 @@ export interface ProjectDiscoveryOptions {
   max_document_bytes?: number;
   contract_roots?: readonly string[];
   domain_roots?: readonly string[];
+  ignore_patterns?: readonly string[];
 }
 
 export type TestDiscoveryStatus = 'complete' | 'partial' | 'unsupported';
@@ -133,7 +137,7 @@ export interface DiscoveredTestHelper {
 export interface DiscoveredTestFile {
   file_path: string;
   package_path: string;
-  framework: 'Bun' | 'unknown' | 'unsupported';
+  framework: 'Bun' | 'Vitest' | 'Jest' | 'Playwright' | 'pytest' | 'Go test' | 'Cargo test' | 'PHPUnit' | 'JUnit' | 'xUnit' | 'Minitest' | 'unknown' | 'unsupported';
   status: TestSourceStatus;
   suites: DiscoveredTestSuite[];
   cases: DiscoveredTestCase[];
