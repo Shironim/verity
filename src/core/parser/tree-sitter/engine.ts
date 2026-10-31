@@ -1,10 +1,11 @@
 import Parser from 'web-tree-sitter';
 import { readFile, realpath } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getTreeSitterCapability } from './capabilities';
-import type { ParserDiagnostic, SourceAnalysis, SourceLocation, SourceSymbol, SourceSymbolKind } from './types';
+import { extractPythonAnalysis } from './python';
+import type { ParserDiagnostic, SourceAnalysis, SourceLocation, SourceSymbol, SourceSymbolKind, WorkspaceSourceFile } from './types';
 
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));
 let runtimeInitialization: Promise<void> | undefined;
@@ -156,6 +157,7 @@ function collectSymbols(filePath: string, root: Parser.SyntaxNode): SourceSymbol
           qualified_name: qualifiedName,
           kind,
           declaration: node.text,
+          source_slice: node.text,
           ...(signature ? { signature } : {}),
           location: location(node.startPosition, node.endPosition),
         });
@@ -174,7 +176,7 @@ function collectSymbols(filePath: string, root: Parser.SyntaxNode): SourceSymbol
   return symbols;
 }
 
-function collectCallRelations(root: Parser.SyntaxNode, symbols: SourceSymbol[]): SourceAnalysis['relations'] {
+function collectCallRelations(root: Parser.SyntaxNode, symbols: SourceSymbol[], resolveImports: boolean): SourceAnalysis['relations'] {
   const declarations = new Map<string, SourceSymbol[]>();
   const symbolsByRange = new Map(symbols.map((symbol) => [
     `${symbol.declaration_range.start_byte}:${symbol.declaration_range.end_byte}`,
@@ -189,7 +191,7 @@ function collectCallRelations(root: Parser.SyntaxNode, symbols: SourceSymbol[]):
   }
 
   const collectShadowedNames = (node: Parser.SyntaxNode): void => {
-    if (node.type === 'formal_parameters' || node.type === 'import_statement') {
+    if (node.type === 'formal_parameters' || (!resolveImports && node.type === 'import_statement')) {
       const collectIdentifiers = (child: Parser.SyntaxNode): void => {
         if (child.type === 'identifier') shadowedNames.add(child.text);
         for (const nested of child.namedChildren) collectIdentifiers(nested);
@@ -215,10 +217,16 @@ function collectCallRelations(root: Parser.SyntaxNode, symbols: SourceSymbol[]):
           : callee.type === 'member_expression'
             ? callee.childForFieldName('property')?.text ?? callee.text
             : callee.text;
-        const matches = (declarations.get(targetName) ?? []).filter((candidate) =>
-          candidate.kind === 'function' && candidate.qualified_name === candidate.name
-        );
-        const canResolve = isDirectIdentifier && matches.length === 1 && !shadowedNames.has(targetName);
+        const isThisMember = callee.type === 'member_expression'
+          && callee.childForFieldName('object')?.text === 'this';
+        const matches = isThisMember
+          ? symbols.filter((candidate) => candidate.kind === 'method'
+            && candidate.qualified_name === `${fromSymbol.qualified_name.split('.').slice(0, -1).join('.')}.${targetName}`)
+          : (declarations.get(targetName) ?? []).filter((candidate) =>
+            candidate.kind === 'function' && candidate.qualified_name === candidate.name
+          );
+        const canResolve = (isDirectIdentifier || isThisMember) && matches.length === 1
+          && (isThisMember || !shadowedNames.has(targetName));
         relations.push({
           from_symbol_id: fromSymbol.id,
           to_symbol_id: canResolve ? matches[0].id : null,
@@ -241,6 +249,101 @@ function collectCallRelations(root: Parser.SyntaxNode, symbols: SourceSymbol[]):
   return relations;
 }
 
+function stringValue(node: Parser.SyntaxNode | null): string | null {
+  if (!node || node.type !== 'string') return null;
+  return node.text.slice(1, -1);
+}
+
+function moduleMetadata(root: Parser.SyntaxNode, symbols: SourceSymbol[]): Pick<SourceAnalysis, 'imports' | 'exports'> {
+  const imports: SourceAnalysis['imports'] = [];
+  const exports = new Map<string, string>();
+  const shadowedNames = new Set(symbols.filter((symbol) => symbol.kind === 'variable').map((symbol) => symbol.name));
+  const visitParameters = (node: Parser.SyntaxNode): void => {
+    if (node.type === 'formal_parameters') {
+      const collect = (child: Parser.SyntaxNode): void => {
+        if (child.type === 'identifier') shadowedNames.add(child.text);
+        for (const nested of child.namedChildren) collect(nested);
+      };
+      collect(node);
+    }
+    for (const child of node.namedChildren) visitParameters(child);
+  };
+  visitParameters(root);
+  for (const statement of root.namedChildren) {
+    if (statement.type === 'import_statement') {
+      const source = stringValue(statement.childForFieldName('source'));
+      const clause = statement.namedChildren.find((child) => child.type === 'import_clause');
+      if (!source || !clause) continue;
+      for (const child of clause.namedChildren) {
+        if (child.type === 'identifier') imports.push({ source, imported_name: 'default', local_name: child.text, shadowed: false });
+        if (child.type === 'named_imports') {
+          for (const specifier of child.namedChildren.filter((item) => item.type === 'import_specifier')) {
+            const imported = specifier.childForFieldName('name');
+            const local = specifier.childForFieldName('alias') ?? imported;
+            if (imported && local) imports.push({ source, imported_name: imported.text, local_name: local.text, shadowed: false });
+          }
+        }
+      }
+    }
+    if (statement.type !== 'export_statement') continue;
+    const declaration = statement.childForFieldName('declaration');
+    if (declaration) {
+      const isDefault = /^export\s+default\b/.test(statement.text);
+      for (const symbol of symbols) {
+        if (symbol.declaration_range.start_byte >= declaration.startIndex
+          && symbol.declaration_range.end_byte <= declaration.endIndex
+          && !symbol.qualified_name.includes('.')) exports.set(isDefault ? 'default' : symbol.name, symbol.id);
+      }
+      continue;
+    }
+    if (statement.childForFieldName('source')) continue;
+    for (const clause of statement.namedChildren.filter((item) => item.type === 'export_clause')) {
+      for (const specifier of clause.namedChildren.filter((item) => item.type === 'export_specifier')) {
+        const exported = specifier.childForFieldName('alias') ?? specifier.childForFieldName('name');
+        const local = specifier.childForFieldName('name') ?? exported;
+        const symbol = symbols.find((item) => item.name === local?.text && !item.qualified_name.includes('.'));
+        if (exported && symbol) exports.set(exported.text, symbol.id);
+      }
+    }
+  }
+  return {
+    imports: imports.map((binding) => ({ ...binding, shadowed: shadowedNames.has(binding.local_name) })),
+    exports: [...exports].map(([name, symbol_id]) => ({ name, symbol_id })),
+  };
+}
+
+function moduleCandidates(importer: string, source: string): string[] {
+  if (!source.startsWith('.')) return [];
+  const target = posix.normalize(posix.join(posix.dirname(importer), source));
+  const extensions = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
+  return [...new Set([
+    target,
+    ...extensions.map((extension) => `${target}${extension}`),
+    ...extensions.map((extension) => `${target}/index${extension}`),
+  ])];
+}
+
+export async function analyzeWorkspaceSources(files: WorkspaceSourceFile[]): Promise<SourceAnalysis[]> {
+  const analyses = await Promise.all(files.map((file) => analyzeSourceInternal(file.file_path, file.content, true)));
+  const byPath = new Map(analyses.map((analysis) => [posix.normalize(analysis.file_path), analysis]));
+  for (const analysis of analyses) {
+    for (const relation of analysis.relations) {
+      const binding = analysis.imports.find((item) => item.local_name === relation.target_name && !item.shadowed);
+      if (!binding) continue;
+      const modules = moduleCandidates(analysis.file_path, binding.source)
+        .map((path) => byPath.get(path)).filter((item): item is SourceAnalysis => !!item);
+      const targets = modules.flatMap((module) => {
+        const entry = module.exports.find((item) => item.name === binding.imported_name);
+        const symbol = entry && module.symbols.find((item) => item.id === entry.symbol_id);
+        return symbol ? [symbol] : [];
+      });
+      relation.to_symbol_id = targets.length === 1 ? targets[0].id : null;
+      relation.resolution = targets.length === 1 ? 'resolved' : targets.length > 1 ? 'ambiguous' : 'unresolved';
+    }
+  }
+  return analyses;
+}
+
 function unsupported(filePath: string, language: string | null, diagnostic: ParserDiagnostic): SourceAnalysis {
   return {
     file_path: filePath,
@@ -249,11 +352,13 @@ function unsupported(filePath: string, language: string | null, diagnostic: Pars
     extraction: { method: 'unsupported', coverage: 'none' },
     symbols: [],
     relations: [],
+    imports: [],
+    exports: [],
     diagnostics: [diagnostic],
   };
 }
 
-export async function analyzeSource(filePath: string, content: string): Promise<SourceAnalysis> {
+async function analyzeSourceInternal(filePath: string, content: string, resolveImports = false): Promise<SourceAnalysis> {
   const capability = getTreeSitterCapability(filePath);
   if (!capability) return unsupported(filePath, null, {
     code: 'grammar_unsupported',
@@ -271,7 +376,11 @@ export async function analyzeSource(filePath: string, content: string): Promise<
     parser = new Parser();
     parser.setLanguage(language);
     tree = parser.parse(content);
-    const symbols = collectSymbols(filePath, tree.rootNode);
+    const pythonAnalysis = capability.extractor === 'python' ? extractPythonAnalysis(filePath, tree.rootNode) : null;
+    const symbols = pythonAnalysis?.symbols ?? collectSymbols(filePath, tree.rootNode);
+    const moduleInfo = capability.extractor === 'python'
+      ? { imports: [], exports: [] }
+      : moduleMetadata(tree.rootNode, symbols);
     const diagnostics: ParserDiagnostic[] = tree.rootNode.hasError
       ? [{ code: 'syntax_recovery', message: 'Grammar recovered from syntax errors; extracted declarations may be incomplete.' }]
       : [];
@@ -281,7 +390,8 @@ export async function analyzeSource(filePath: string, content: string): Promise<
       status: diagnostics.length ? 'degraded' : 'parsed',
       extraction: { method: 'tree-sitter', coverage: 'partial' },
       symbols,
-      relations: collectCallRelations(tree.rootNode, symbols),
+      relations: pythonAnalysis?.relations ?? collectCallRelations(tree.rootNode, symbols, resolveImports),
+      ...moduleInfo,
       diagnostics,
     };
   } catch (error) {
@@ -296,6 +406,10 @@ export async function analyzeSource(filePath: string, content: string): Promise<
     tree?.delete();
     parser?.delete();
   }
+}
+
+export async function analyzeSource(filePath: string, content: string): Promise<SourceAnalysis> {
+  return analyzeSourceInternal(filePath, content);
 }
 
 export async function inspectWorkspaceSource(filePath: string, rootDir: string = process.cwd()): Promise<SourceAnalysis> {

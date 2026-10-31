@@ -16,6 +16,8 @@ export interface SourceSymbol {
   qualified_name: string;
   kind: SourceSymbolKind;
   declaration: string;
+  /** Exact declaration text from the syntax node, including its body when present. */
+  source_slice: string;
   signature?: string;
   location: SourceLocation;
 }
@@ -41,5 +43,12 @@ export interface SourceAnalysis {
   extraction: { method: 'tree-sitter' | 'unsupported'; coverage: 'partial' | 'none' };
   symbols: SourceSymbol[];
   relations: SourceRelation[];
+  imports: Array<{ source: string; imported_name: string; local_name: string; shadowed: boolean }>;
+  exports: Array<{ name: string; symbol_id: string }>;
   diagnostics: ParserDiagnostic[];
+}
+
+export interface WorkspaceSourceFile {
+  file_path: string;
+  content: string;
 }

@@ -3,7 +3,7 @@ import { extname } from 'node:path';
 export interface TreeSitterCapability {
   language: string;
   grammar: string;
-  extractor: 'typescript-javascript' | null;
+  extractor: 'typescript-javascript' | 'python' | null;
 }
 
 const CAPABILITIES: Record<string, TreeSitterCapability> = {
@@ -16,7 +16,7 @@ const CAPABILITIES: Record<string, TreeSitterCapability> = {
   '.cjs': { language: 'javascript', grammar: 'javascript', extractor: 'typescript-javascript' },
   '.jsx': { language: 'javascript', grammar: 'javascript', extractor: 'typescript-javascript' },
   '.php': { language: 'php', grammar: 'php', extractor: null },
-  '.py': { language: 'python', grammar: 'python', extractor: null },
+  '.py': { language: 'python', grammar: 'python', extractor: 'python' },
   '.go': { language: 'go', grammar: 'go', extractor: null },
   '.rs': { language: 'rust', grammar: 'rust', extractor: null },
   '.java': { language: 'java', grammar: 'java', extractor: null },
