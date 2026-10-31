@@ -145,12 +145,119 @@ describe('Tree-sitter source analysis', () => {
 
   it('reports syntax recovery and unsupported extractor coverage explicitly', async () => {
     const recovered = await analyzeSource('sample.ts', 'function broken( {');
-    const unsupported = await analyzeSource('sample.php', '<?php function run() {}');
+    const unsupported = await analyzeSource('sample.rb', 'def run\nend');
 
     expect(recovered.status).toBe('degraded');
     expect(recovered.diagnostics[0]?.code).toBe('syntax_recovery');
     expect(unsupported.status).toBe('unsupported');
     expect(unsupported.diagnostics[0]?.code).toBe('extractor_unavailable');
+  });
+
+  it('extracts production symbols and same-file call relations across Go, Rust, PHP, Java, and C#', async () => {
+    const goAnalysis = await analyzeSource('service.go', `
+package catalog
+type Store struct {}
+func normalize(q string) string { return q }
+func (s *Store) Validate(q string) bool { return true }
+func (s *Store) Search(q string) string {
+  s.Validate(q)
+  return normalize(q)
+}
+`);
+    expect(goAnalysis.status).toBe('parsed');
+    expect(goAnalysis.symbols.map((s) => [s.qualified_name, s.kind])).toEqual([
+      ['Store', 'class'],
+      ['normalize', 'function'],
+      ['Store.Validate', 'method'],
+      ['Store.Search', 'method'],
+    ]);
+    expect(goAnalysis.relations.map((r) => [r.target_name, r.resolution])).toEqual([
+      ['Validate', 'resolved'],
+      ['normalize', 'resolved'],
+    ]);
+
+    const rustAnalysis = await analyzeSource('service.rs', `
+pub struct Catalog {}
+fn sanitize(q: &str) -> &str { q }
+impl Catalog {
+  pub fn check(&self) -> bool { true }
+  pub fn lookup(&self, q: &str) -> &str {
+    self.check();
+    sanitize(q)
+  }
+}
+`);
+    expect(rustAnalysis.status).toBe('parsed');
+    expect(rustAnalysis.symbols.map((s) => [s.qualified_name, s.kind])).toEqual([
+      ['Catalog', 'class'],
+      ['sanitize', 'function'],
+      ['Catalog.check', 'method'],
+      ['Catalog.lookup', 'method'],
+    ]);
+    expect(rustAnalysis.relations.map((r) => [r.target_name, r.resolution])).toEqual([
+      ['check', 'resolved'],
+      ['sanitize', 'resolved'],
+    ]);
+
+    const phpAnalysis = await analyzeSource('CatalogService.php', `<?php
+function formatQuery($q) { return $q; }
+class CatalogService {
+  private function verify($q) { return true; }
+  public function find($q) {
+    $this->verify($q);
+    return formatQuery($q);
+  }
+}
+`);
+    expect(phpAnalysis.status).toBe('parsed');
+    expect(phpAnalysis.symbols.map((s) => [s.qualified_name, s.kind])).toEqual([
+      ['formatQuery', 'function'],
+      ['CatalogService', 'class'],
+      ['CatalogService.verify', 'method'],
+      ['CatalogService.find', 'method'],
+    ]);
+    expect(phpAnalysis.relations.map((r) => [r.target_name, r.resolution])).toEqual([
+      ['verify', 'resolved'],
+      ['formatQuery', 'resolved'],
+    ]);
+
+    const javaAnalysis = await analyzeSource('CatalogService.java', `
+public class CatalogService {
+  private boolean check(String q) { return true; }
+  public String search(String q) {
+    this.check(q);
+    return q;
+  }
+}
+`);
+    expect(javaAnalysis.status).toBe('parsed');
+    expect(javaAnalysis.symbols.map((s) => [s.qualified_name, s.kind])).toEqual([
+      ['CatalogService', 'class'],
+      ['CatalogService.check', 'method'],
+      ['CatalogService.search', 'method'],
+    ]);
+    expect(javaAnalysis.relations.map((r) => [r.target_name, r.resolution])).toEqual([
+      ['check', 'resolved'],
+    ]);
+
+    const csharpAnalysis = await analyzeSource('CatalogService.cs', `
+public class CatalogService {
+  private bool Check(string q) { return true; }
+  public string Search(string q) {
+    this.Check(q);
+    return q;
+  }
+}
+`);
+    expect(csharpAnalysis.status).toBe('parsed');
+    expect(csharpAnalysis.symbols.map((s) => [s.qualified_name, s.kind])).toEqual([
+      ['CatalogService', 'class'],
+      ['CatalogService.Check', 'method'],
+      ['CatalogService.Search', 'method'],
+    ]);
+    expect(csharpAnalysis.relations.map((r) => [r.target_name, r.resolution])).toEqual([
+      ['Check', 'resolved'],
+    ]);
   });
 
   it('emits one symbol for an arrow stored on a variable declarator node', async () => {

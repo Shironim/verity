@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getTreeSitterCapability } from './capabilities';
+import { extractPolyglotAnalysis } from './polyglot';
 import { extractPythonAnalysis } from './python';
 import type { ParserDiagnostic, SourceAnalysis, SourceLocation, SourceSymbol, SourceSymbolKind, WorkspaceSourceFile } from './types';
 
@@ -42,7 +43,7 @@ async function initializeRuntime(): Promise<void> {
   await runtimeInitialization;
 }
 
-async function loadLanguage(grammar: string): Promise<Parser.Language> {
+export async function loadLanguage(grammar: string): Promise<Parser.Language> {
   const cached = loadedLanguages.get(grammar);
   if (cached) return cached;
 
@@ -377,10 +378,14 @@ async function analyzeSourceInternal(filePath: string, content: string, resolveI
     parser.setLanguage(language);
     tree = parser.parse(content);
     const pythonAnalysis = capability.extractor === 'python' ? extractPythonAnalysis(filePath, tree.rootNode) : null;
-    const symbols = pythonAnalysis?.symbols ?? collectSymbols(filePath, tree.rootNode);
-    const moduleInfo = capability.extractor === 'python'
-      ? { imports: [], exports: [] }
-      : moduleMetadata(tree.rootNode, symbols);
+    const polyglotAnalysis = ['go', 'rust', 'php', 'java', 'csharp'].includes(capability.extractor)
+      ? extractPolyglotAnalysis(filePath, capability.extractor as 'go' | 'rust' | 'php' | 'java' | 'csharp', tree.rootNode)
+      : null;
+    const specialized = pythonAnalysis ?? polyglotAnalysis;
+    const symbols = specialized?.symbols ?? collectSymbols(filePath, tree.rootNode);
+    const moduleInfo = capability.extractor === 'typescript-javascript'
+      ? moduleMetadata(tree.rootNode, symbols)
+      : { imports: [], exports: [] };
     const diagnostics: ParserDiagnostic[] = tree.rootNode.hasError
       ? [{ code: 'syntax_recovery', message: 'Grammar recovered from syntax errors; extracted declarations may be incomplete.' }]
       : [];
@@ -390,7 +395,7 @@ async function analyzeSourceInternal(filePath: string, content: string, resolveI
       status: diagnostics.length ? 'degraded' : 'parsed',
       extraction: { method: 'tree-sitter', coverage: 'partial' },
       symbols,
-      relations: pythonAnalysis?.relations ?? collectCallRelations(tree.rootNode, symbols, resolveImports),
+      relations: specialized?.relations ?? collectCallRelations(tree.rootNode, symbols, resolveImports),
       ...moduleInfo,
       diagnostics,
     };

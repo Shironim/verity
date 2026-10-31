@@ -3,7 +3,7 @@ import { extname } from 'node:path';
 export interface TreeSitterCapability {
   language: string;
   grammar: string;
-  extractor: 'typescript-javascript' | 'python' | null;
+  extractor: 'typescript-javascript' | 'python' | 'go' | 'rust' | 'php' | 'java' | 'csharp' | null;
 }
 
 const CAPABILITIES: Record<string, TreeSitterCapability> = {
@@ -15,12 +15,12 @@ const CAPABILITIES: Record<string, TreeSitterCapability> = {
   '.mjs': { language: 'javascript', grammar: 'javascript', extractor: 'typescript-javascript' },
   '.cjs': { language: 'javascript', grammar: 'javascript', extractor: 'typescript-javascript' },
   '.jsx': { language: 'javascript', grammar: 'javascript', extractor: 'typescript-javascript' },
-  '.php': { language: 'php', grammar: 'php', extractor: null },
+  '.php': { language: 'php', grammar: 'php', extractor: 'php' },
   '.py': { language: 'python', grammar: 'python', extractor: 'python' },
-  '.go': { language: 'go', grammar: 'go', extractor: null },
-  '.rs': { language: 'rust', grammar: 'rust', extractor: null },
-  '.java': { language: 'java', grammar: 'java', extractor: null },
-  '.cs': { language: 'csharp', grammar: 'c_sharp', extractor: null },
+  '.go': { language: 'go', grammar: 'go', extractor: 'go' },
+  '.rs': { language: 'rust', grammar: 'rust', extractor: 'rust' },
+  '.java': { language: 'java', grammar: 'java', extractor: 'java' },
+  '.cs': { language: 'csharp', grammar: 'c_sharp', extractor: 'csharp' },
   '.rb': { language: 'ruby', grammar: 'ruby', extractor: null },
 };
 
