@@ -15,3 +15,6 @@ bin/
 
 # Strata AST cache
 .strata/
+
+.codex/
+.verity/

@@ -1,0 +1,15 @@
+set -e
+
+bun run typecheck
+bun run test
+bun run build
+
+if [ -f "./bin/septum.ts" ]; then
+  bun run ./bin/septum.ts check --staged
+elif command -v septum >/dev/null 2>&1; then
+  septum check --staged
+elif [ -x "./node_modules/.bin/septum" ]; then
+  ./node_modules/.bin/septum check --staged
+else
+  echo "[Husky] Septum staged-boundary check skipped: executable unavailable."
+fi

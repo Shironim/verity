@@ -32,6 +32,12 @@ jobs:
       - name: Run test suite
         run: bun test
 
+      - name: Build package and declarations
+        run: bun run build
+
+      - name: Pack, install, and smoke-test package outside the checkout
+        run: bun run package:smoke
+
   publish:
     name: Build & Publish
     runs-on: ubuntu-latest
