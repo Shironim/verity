@@ -7,7 +7,7 @@ describe('verification MCP surface', () => {
   it('registers only the current product tools', () => {
     expect(VERITY_TOOLS.map((tool) => tool.name).sort()).toEqual([
       'verity_contract_check', 'verity_discover', 'verity_gate_evaluate', 'verity_init',
-      'verity_source_inspect', 'verity_verify',
+      'verity_scaffold_contract', 'verity_source_inspect', 'verity_verify',
     ]);
     expect(createMcpServer()).toBeDefined();
     for (const name of ['verity_project_discover', 'verity_test_discover', 'verity_check', 'verity_link', 'verity_status', 'verity_diff', 'verity_reconcile_diff', 'verity_preflight', 'verity_sync_manifest', 'verity_find', 'unknown_tool']) {

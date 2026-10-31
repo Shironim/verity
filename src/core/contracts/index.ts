@@ -8,6 +8,7 @@ export type { ContractCatalog, ContractCatalogDiagnostic, ContractCatalogEntry, 
 export { parseDomainRecord } from './domain';
 export { assessObligations, inspectContractCompleteness } from './completeness';
 export { ContractReadError, parseFeatureContract, readFeatureContract } from './reader';
+export { scaffoldFeatureContract, type ScaffoldContractOptions } from './scaffold';
 
 export function checkFeatureContractFile(
   filePath: string,

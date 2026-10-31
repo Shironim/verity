@@ -37,8 +37,11 @@ export interface FeatureInvariant {
   scope_cases: FeatureScopeCase[];
 }
 
+export type FeatureScenarioKind = 'happy' | 'unhappy' | 'edge';
+
 export interface FeatureScenario {
   id: string;
+  kind?: FeatureScenarioKind;
   coverage: Array<{ invariant_id: string; scope_case_ids: string[] }>;
   oracle?: FeatureScenarioOracle;
   given: string;

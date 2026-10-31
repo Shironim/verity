@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { checkFeatureContractFile } from '../core/contracts';
+import { checkFeatureContractFile, scaffoldFeatureContract } from '../core/contracts';
 import { discoverWorkspaceTests } from '../core/discovery';
 import { initializeWorkspace, SUPPORTED_AGENTS, type AgentTarget } from '../core/init';
 import { runVerification } from '../core/verification';
@@ -149,6 +149,38 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
       try {
         const result = await evaluateContractGate(requiredString(args, 'filePath'), optionalString(args, 'rootDir', process.cwd()));
         return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  },
+  {
+    name: 'verity_scaffold_contract',
+    description:
+      'Generate a standard feature contract skeleton with minimal YAML frontmatter and standard business sections (requirements table, invariants, acceptance scenarios) for AI agents.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        featureId: { type: 'string', description: 'Unique feature identifier (e.g. "discovery.workspace-inventory").' },
+        domain: { type: 'string', description: 'Owning domain ID (e.g. "discovery").' },
+        owner: { type: 'string', description: 'Feature owner or team identifier; defaults to "team".' },
+        title: { type: 'string', description: 'Feature title; defaults to featureId.' },
+        keyFiles: { type: 'array', items: { type: 'string' }, description: 'Relative paths to implementation source files.' },
+        testFiles: { type: 'array', items: { type: 'string' }, description: 'Relative paths to relevant test files.' },
+      },
+      required: ['featureId', 'domain'],
+    },
+    handler: async (args) => {
+      try {
+        const featureId = requiredString(args, 'featureId');
+        const domain = requiredString(args, 'domain');
+        const owner = optionalString(args, 'owner', 'team');
+        const title = optionalString(args, 'title', featureId);
+        const rawArgs = args as Record<string, unknown>;
+        const keyFiles = Array.isArray(rawArgs.keyFiles) ? rawArgs.keyFiles.filter((f): f is string => typeof f === 'string') : [];
+        const testFiles = Array.isArray(rawArgs.testFiles) ? rawArgs.testFiles.filter((f): f is string => typeof f === 'string') : [];
+        const skeleton = scaffoldFeatureContract({ featureId, domain, owner, title, keyFiles, testFiles });
+        return { content: [{ type: 'text', text: skeleton }] };
       } catch (error) {
         return toolError(error);
       }

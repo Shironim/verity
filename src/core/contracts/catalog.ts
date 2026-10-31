@@ -34,7 +34,7 @@ export interface ContractCatalog {
   diagnostics: ContractCatalogDiagnostic[];
 }
 
-const TEMPLATE_BASENAMES = new Set(['feature-template.md', 'domain-template.md']);
+const TEMPLATE_BASENAMES = new Set(['feature-template.md', 'domain-template.md', 'readme.md', 'index.md']);
 const PROJECT_CONFIG_PATH = '.verity/config.json';
 const DEFAULT_CONTRACT_ROOTS = ['.verity/contracts'];
 const DEFAULT_DOMAIN_ROOTS = ['.verity/domains'];
