@@ -1,8 +1,11 @@
 import { resolve } from 'node:path';
-import { runInitCommand } from '../cli/commands/init';
 import { checkFeatureContractFile } from '../core/contracts';
+import { discoverWorkspaceTests } from '../core/discovery';
+import { initializeWorkspace, SUPPORTED_AGENTS, type AgentTarget } from '../core/init';
 import { runVerification } from '../core/verification';
+import { evaluateContractGate } from '../core/verification';
 import { inspectWorkspaceSource } from '../core/parser/tree-sitter';
+import { AdapterInputError, toAdapterErrorReport } from '../core/adapter-error';
 
 export interface McpToolDefinition {
   name: string;
@@ -11,11 +14,31 @@ export interface McpToolDefinition {
     type: 'object';
     properties?: Record<string, any>;
     required?: string[];
+    additionalProperties?: boolean;
   };
   handler: (args: any) => Promise<{
     content: Array<{ type: 'text'; text: string }>;
     isError?: boolean;
   }>;
+}
+
+function requiredString(args: unknown, key: string): string {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new AdapterInputError('Tool arguments must be an object.');
+  const value = (args as Record<string, unknown>)[key];
+  if (typeof value !== 'string' || value.trim().length === 0) throw new AdapterInputError(`Argument '${key}' must be a non-empty string.`);
+  return value;
+}
+
+function optionalString(args: unknown, key: string, fallback: string): string {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new AdapterInputError('Tool arguments must be an object.');
+  const value = (args as Record<string, unknown>)[key];
+  if (value === undefined) return fallback;
+  if (typeof value !== 'string' || value.trim().length === 0) throw new AdapterInputError(`Argument '${key}' must be a non-empty string.`);
+  return value;
+}
+
+function toolError(error: unknown) {
+  return { isError: true, content: [{ type: 'text' as const, text: JSON.stringify(toAdapterErrorReport(error)) }] };
 }
 
 export const VERITY_TOOLS: McpToolDefinition[] = [
@@ -32,32 +55,31 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
     },
     handler: async (args) => {
       try {
-        const result = await inspectWorkspaceSource(String(args.filePath));
+        const result = await inspectWorkspaceSource(requiredString(args, 'filePath'));
         return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return { isError: true, content: [{ type: 'text', text: `Source inspection failed: ${message}` }] };
+        return toolError(error);
       }
     },
   },
   {
     name: 'verity_verify',
     description:
-      'Run the configured project test command, reconcile required test IDs with fresh JUnit XML, and store execution evidence under .verity/runs.',
+      'Run configured command checks and business tests, reconcile required test IDs with fresh JUnit XML, and store separate check/business evidence under .verity/runs.',
     inputSchema: {
       type: 'object',
       properties: {
         filePath: { type: 'string', description: 'Path to one feature contract Markdown file.' },
+          rootDir: { type: 'string', description: 'Project root; defaults to the current working directory.' },
       },
       required: ['filePath'],
     },
     handler: async (args) => {
       try {
-        const result = await runVerification(String(args.filePath));
+        const result = await runVerification(requiredString(args, 'filePath'), optionalString(args, 'rootDir', process.cwd()));
         return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return { isError: true, content: [{ type: 'text', text: `Verification could not be recorded: ${message}` }] };
+        return toolError(error);
       }
     },
   },
@@ -74,37 +96,61 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
     },
     handler: async (args) => {
       try {
-        const result = checkFeatureContractFile(String(args.filePath));
+        const result = checkFeatureContractFile(requiredString(args, 'filePath'));
         return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return { isError: true, content: [{ type: 'text', text: `Invalid feature contract: ${message}` }] };
+        return toolError(error);
       }
     },
   },
   {
     name: 'verity_init',
-    description: 'Create a feature contract template and agent instructions, with optional feature-contract skill installation. Existing contracts are preserved.',
+    description: 'Create feature/domain templates, agent instructions, and the feature-contract skill by default. Existing files are preserved.',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         cwd: { type: 'string', description: 'Target project root; defaults to the current directory.' },
-        yes: { type: 'boolean', description: 'Include the feature-contract skill.' },
-        skills: { type: 'boolean', description: 'Install the feature-contract skill.' },
+        agent: { type: 'string', enum: [...SUPPORTED_AGENTS], description: 'Agent target; defaults to agents. Installs instructions and the skill without changing client MCP configuration.' },
       },
     },
     handler: async (args) => {
       try {
-        const rootDir = resolve(args?.cwd || process.cwd());
-        const result = await runInitCommand({
+        const rootDir = resolve(optionalString(args, 'cwd', process.cwd()));
+        if (Object.keys(args as object).some((key) => !['cwd', 'agent'].includes(key))) throw new AdapterInputError('Unknown init options; supported arguments are cwd and agent.');
+        const result = await initializeWorkspace({
           cwd: rootDir,
-          yes: args?.yes ?? false,
-          skills: args?.skills,
+          agent: optionalString(args, 'agent', 'agents') as AgentTarget,
         });
         return { content: [{ type: 'text', text: JSON.stringify({ success: true, rootDir, result }, null, 2) }] };
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return { isError: true, content: [{ type: 'text', text: `Failed to initialize Verity: ${message}` }] };
+        return toolError(error);
+      }
+    },
+  },
+  {
+    name: 'verity_discover',
+    description: 'Inventory project context and tests, including scoped lifecycle/helper source and review_context connecting known business contracts, structural gaps and unreviewed test candidates. Use with the feature-contract skill to assess assertions and close gaps. Read-only; does not execute tests or prove semantic coverage.',
+    inputSchema: { type: 'object', properties: { rootDir: { type: 'string', description: 'Project root; defaults to the current working directory.' } } },
+    handler: async (args) => {
+      try {
+        const rootDir = optionalString(args, 'rootDir', process.cwd());
+        return { content: [{ type: 'text', text: JSON.stringify(await discoverWorkspaceTests(rootDir), null, 2) }] };
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  },
+  {
+    name: 'verity_gate_evaluate',
+    description: 'Evaluate a catalog-owned feature contract against its current obligations and latest evidence whose scoped inputs still match.',
+    inputSchema: { type: 'object', properties: { filePath: { type: 'string', description: 'Path to one feature contract Markdown file.' }, rootDir: { type: 'string', description: 'Project root; defaults to the current working directory.' } }, required: ['filePath'] },
+    handler: async (args) => {
+      try {
+        const result = await evaluateContractGate(requiredString(args, 'filePath'), optionalString(args, 'rootDir', process.cwd()));
+        return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      } catch (error) {
+        return toolError(error);
       }
     },
   },

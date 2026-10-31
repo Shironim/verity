@@ -9,10 +9,10 @@ describe('verification CLI surface', () => {
     const help = Bun.spawnSync([process.execPath, entry, '--help']);
     expect(help.exitCode).toBe(0);
     const output = help.stdout.toString();
-    for (const command of ['contract check', 'source inspect', 'verify', 'mcp', 'init']) {
+    for (const command of ['contract check', 'discover', 'gate evaluate', 'source inspect', 'verify', 'mcp', 'init']) {
       expect(output).toContain(command);
     }
-    for (const command of ['link', 'check', 'status', 'diff', 'find', 'index']) {
+    for (const command of ['link', 'check', 'status', 'diff', 'find', 'index', 'project', 'tests']) {
       expect(output).not.toContain(`verity ${command} `);
     }
     const version = Bun.spawnSync([process.execPath, entry, '--version']);
@@ -21,12 +21,12 @@ describe('verification CLI surface', () => {
   });
 
   it('rejects removed commands and hook options before initialization', () => {
-    for (const command of ['link', 'check', 'status', 'diff', 'find', 'index']) {
+    for (const command of ['link', 'check', 'status', 'diff', 'find', 'index', 'project', 'tests']) {
       const result = Bun.spawnSync([process.execPath, entry, command]);
       expect(result.exitCode).toBe(1);
       expect(result.stderr.toString()).toContain('tidak dikenali');
     }
-    for (const option of ['--hook', '--agent-hooks']) {
+    for (const option of ['--hook', '--agent-hooks', '--yes', '-y', '--skills']) {
       const result = Bun.spawnSync([process.execPath, entry, 'init', option]);
       expect(result.exitCode).toBe(1);
       expect(result.stderr.toString()).toContain('Unknown init options');
