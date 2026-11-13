@@ -67,10 +67,12 @@ Options:
     case 'verify':
       console.log(`
 Usage: verity verify <feature-file.md> [options]
+       verity verify --all [options]
 
 Execute configured command checks and business tests; record fresh evidence.
 
 Options:
+  --all                          Verify all active contracts in one shared runner/checks pass
   --json                         Output raw JSON report (default)
   -h, --help                     Show this help
 `);
@@ -100,6 +102,7 @@ Options:
   --ignore <patterns>            Comma-separated glob patterns to exclude
   --max-files <n>                Maximum files to inventory (default: 10000)
   --no-gitignore                 Disable .gitignore / .verityignore filtering
+  --summary                      Omit inline source_slice payloads for compact output
   --json                         Output raw JSON report (default)
   -h, --help                     Show this help
 `);

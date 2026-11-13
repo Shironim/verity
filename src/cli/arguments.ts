@@ -10,6 +10,8 @@ export const BOOLEAN_FLAGS = new Set([
   'h',
   'no-gitignore',
   'noGitignore',
+  'all',
+  'summary',
 ]);
 
 export interface ParsedCliArgs {

@@ -3,7 +3,7 @@ import { runMcpCommand } from './commands/mcp';
 import { handleInitCliCommand } from './commands/init';
 import type { AgentTarget } from '../core/init';
 import { runContractCheckCommand } from './commands/contract';
-import { runVerifyCommand } from './commands/verify';
+import { runVerifyCommand, runVerifyAllCommand } from './commands/verify';
 import { runDiscoveryCommand } from './commands/discovery';
 import { runGateCommand } from './commands/gate';
 import { runSourceInspectCommand } from './commands/source';
@@ -84,12 +84,17 @@ async function main(): Promise<void> {
     }
 
     case 'verify': {
-      const badFlag = hasDisallowedFlags(flags, new Set(['json', 'help', 'h']));
+      const badFlag = hasDisallowedFlags(flags, new Set(['json', 'all', 'help', 'h']));
       const filePath = positional[1];
-      if (badFlag || !filePath || positional.length > 2) {
-        failInput('Usage: verity verify <feature-file.md> [--json]');
+      const verifyAll = flags.all === true;
+      if (badFlag || positional.length > 2 || (verifyAll && filePath) || (!verifyAll && !filePath)) {
+        failInput('Usage: verity verify <feature-file.md> [--json] | verity verify --all [--json]');
       }
-      await runVerifyCommand(filePath);
+      if (verifyAll) {
+        await runVerifyAllCommand(process.cwd());
+      } else {
+        await runVerifyCommand(filePath!);
+      }
       return;
     }
 
@@ -107,10 +112,10 @@ async function main(): Promise<void> {
     case 'discover': {
       const badFlag = hasDisallowedFlags(
         flags,
-        new Set(['json', 'path', 'p', 'ignore', 'max-files', 'maxFiles', 'gitignore', 'no-gitignore', 'noGitignore', 'help', 'h']),
+        new Set(['json', 'summary', 'path', 'p', 'ignore', 'max-files', 'maxFiles', 'gitignore', 'no-gitignore', 'noGitignore', 'help', 'h']),
       );
       if (badFlag || positional.length > 2) {
-        failInput('Usage: verity discover [root] [-p, --path <dir>] [--ignore <patterns>] [--max-files <n>] [--no-gitignore] [--json]');
+        failInput('Usage: verity discover [root] [-p, --path <dir>] [--ignore <patterns>] [--max-files <n>] [--no-gitignore] [--summary] [--json]');
       }
       if (('path' in flags || 'p' in flags) && !parseStringFlag(flags.path)) {
         failInput('Flag --path requires a non-empty directory.');
@@ -123,6 +128,7 @@ async function main(): Promise<void> {
         ...(ignorePatterns ? { ignore_patterns: ignorePatterns } : {}),
         ...(maxFiles !== undefined ? { max_files: maxFiles } : {}),
         ...(respectGitignore !== undefined ? { respect_gitignore: respectGitignore } : {}),
+        ...(flags.summary === true ? { summary: true } : {}),
       });
       return;
     }

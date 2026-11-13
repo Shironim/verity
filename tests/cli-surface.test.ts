@@ -46,5 +46,21 @@ describe('verification CLI surface', () => {
 
     const badDiscoverFlag = Bun.spawnSync([process.execPath, entry, 'discover', '--unknown-flag']);
     expect(badDiscoverFlag.exitCode).toBe(1);
+
+    const verifyHelp = Bun.spawnSync([process.execPath, entry, 'verify', '--help']);
+    expect(verifyHelp.exitCode).toBe(0);
+    expect(verifyHelp.stdout.toString()).toContain('--all');
+
+    const conflictVerify = Bun.spawnSync([process.execPath, entry, 'verify', '--all', 'docs/feature/contract-check.md']);
+    expect(conflictVerify.exitCode).toBe(1);
+
+    const summaryDiscover = Bun.spawnSync([process.execPath, entry, 'discover', 'tests/fixtures/verification-project', '--summary']);
+    expect(summaryDiscover.exitCode).toBe(0);
+    const summaryJson = JSON.parse(summaryDiscover.stdout.toString());
+    const summaryCases = summaryJson.tests.packages.flatMap((p: { files: Array<{ cases: Array<{ source_slice?: string }> }> }) =>
+      p.files.flatMap((f) => f.cases),
+    );
+    expect(summaryCases.length).toBeGreaterThan(0);
+    expect(summaryCases.every((t: { source_slice?: string }) => t.source_slice === undefined)).toBe(true);
   });
 });

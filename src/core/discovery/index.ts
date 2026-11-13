@@ -1,6 +1,6 @@
 export { discoverProject } from './project';
 export { discoverTests } from './tests';
-export { discoverWorkspaceTests } from './workspace';
+export { discoverWorkspaceTests, stripDiscoverySourceSlices } from './workspace';
 export { buildTestReviewContext } from './review';
 export type { TestReviewContext, FeatureReviewContext } from './review';
 export type { WorkspaceTestDiscoveryReport } from './workspace';

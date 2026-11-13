@@ -1,8 +1,8 @@
 import { existsSync } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { checkFeatureContractWithAudit, type ContractIssue } from '../core/contracts';
-import { discoverWorkspaceTests } from '../core/discovery';
-import { evaluateContractGate, runVerification } from '../core/verification';
+import { discoverWorkspaceTests, stripDiscoverySourceSlices } from '../core/discovery';
+import { evaluateContractGate, runVerification, runBatchVerification } from '../core/verification';
 import { AdapterInputError, toAdapterErrorReport } from '../core/adapter-error';
 
 export interface McpToolDefinition {
@@ -91,6 +91,7 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
         rootDir: { type: 'string', description: 'Project root; defaults to the current working directory.' },
         featureId: { type: 'string', description: 'Optional feature_id to filter review_context.features.' },
         contractPath: { type: 'string', description: 'Optional workspace-relative or absolute contract path to filter review_context.features.' },
+        summary: { type: 'boolean', description: 'Omit inline source_slice payloads to reduce output size.' },
       },
     },
     handler: async (args) => {
@@ -99,7 +100,8 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
         const rawArgs = (args && typeof args === 'object' && !Array.isArray(args) ? args : {}) as Record<string, unknown>;
         const featureId = rawArgs.featureId !== undefined ? requiredString(rawArgs, 'featureId') : undefined;
         const contractPath = rawArgs.contractPath !== undefined ? requiredString(rawArgs, 'contractPath') : undefined;
-        const report = await discoverWorkspaceTests(rootDir);
+        const rawReport = await discoverWorkspaceTests(rootDir);
+        const report = rawArgs.summary === true ? stripDiscoverySourceSlices(rawReport) : rawReport;
         if (featureId || contractPath) {
           const normalizedTarget = contractPath
             ? relative(resolve(rootDir), resolve(rootDir, contractPath)).split(sep).join('/')
@@ -153,18 +155,26 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
   {
     name: 'verity_verify',
     description:
-      'Execute configured command checks and business tests, reconcile required test IDs with fresh JUnit XML, and store atomic check/business evidence under .verity/runs and .verity/verity.db.',
+      'Execute configured command checks and business tests, reconcile required test IDs with fresh JUnit XML, and store atomic check/business evidence under .verity/runs and .verity/verity.db. Set all=true to verify all active contracts in one shared pass.',
     inputSchema: {
       type: 'object',
       properties: {
-        filePath: { type: 'string', description: 'Path to one feature contract Markdown file.' },
+        filePath: { type: 'string', description: 'Path to one feature contract Markdown file (omit when all=true).' },
+        all: { type: 'boolean', description: 'Verify all active contracts in one shared runner/checks pass.' },
         rootDir: { type: 'string', description: 'Project root; defaults to the current working directory.' },
       },
-      required: ['filePath'],
     },
     handler: async (args) => {
       try {
-        const result = await runVerification(requiredString(args, 'filePath'), optionalString(args, 'rootDir', process.cwd()));
+        const rawArgs = (args && typeof args === 'object' && !Array.isArray(args) ? args : {}) as Record<string, unknown>;
+        const rootDir = optionalString(args, 'rootDir', process.cwd());
+        const all = rawArgs.all === true;
+        if (all && rawArgs.filePath !== undefined) {
+          throw new AdapterInputError('Provide either filePath or all=true, not both.');
+        }
+        const result = all
+          ? await runBatchVerification(rootDir)
+          : await runVerification(requiredString(args, 'filePath'), rootDir);
         return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
       } catch (error) {
         return toolError(error);

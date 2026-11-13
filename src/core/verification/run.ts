@@ -315,43 +315,63 @@ async function reportFilePath(root: string, relativePath: string): Promise<strin
   return actual;
 }
 
-export async function runVerification(
-  contractPath: string,
-  rootDir: string = process.cwd(),
-  options: { signal?: AbortSignal } = {},
-): Promise<VerificationRunEvidence> {
-  const executionId = randomUUID();
-  const evidenceRelativePath = `.verity/runs/${executionId}.json`;
-  const junitRelativePath = `.verity/runs/${executionId}.junit.xml`;
-  const startedAt = new Date().toISOString();
-  const base: VerificationRunEvidence = {
-    evidence_schema: EVIDENCE_SCHEMA,
-    execution_id: executionId,
-    contract_path: contractPath,
-    started_at: startedAt,
-    completed_at: startedAt,
-    status: 'UNKNOWN',
-    business_status: 'UNKNOWN',
-    reason_codes: [],
-    evidence_persisted: false,
-    junit_cases: [],
-    junit_suite_errors: [],
-    required_tests: [],
-    evidence_path: evidenceRelativePath,
-    bun_version: process.versions.bun,
-    verity_version: packageMetadata.version,
-    runner_version: null,
-    runner_version_source: 'not_captured',
-  };
+export interface BatchVerificationReport {
+  root_dir: string;
+  total: number;
+  passed: number;
+  failed: number;
+  unknown: number;
+  results: VerificationRunEvidence[];
+}
 
-  let workspaceRoot: string;
-  try {
-    workspaceRoot = await realpath(rootDir);
-  } catch (error) {
-    base.reason_codes.push('CONTRACT_READ_FAILED');
-    setFailure(base, { kind: 'IO', message: error instanceof Error ? error.message : 'Project root could not be resolved.', path: rootDir });
-    return finalizeEvidence(rootDir, base);
-  }
+interface PreparedContractRun {
+  base: VerificationRunEvidence;
+  contract?: FeatureContract;
+  contractAbsolutePath: string;
+  catalog?: Awaited<ReturnType<typeof readContractCatalog>>;
+  depGraph?: Awaited<ReturnType<typeof buildVerificationInputs>>['graph']['nodes'];
+  domainPaths?: string[];
+  snapshotPaths: string[];
+  before?: Awaited<ReturnType<typeof captureInputs>>;
+  ready: boolean;
+}
+
+function createBaseEvidence(contractPath: string, junitRelativePath: string): { executionId: string; base: VerificationRunEvidence } {
+  const executionId = randomUUID();
+  const startedAt = new Date().toISOString();
+  return {
+    executionId,
+    base: {
+      evidence_schema: EVIDENCE_SCHEMA,
+      execution_id: executionId,
+      contract_path: contractPath,
+      started_at: startedAt,
+      completed_at: startedAt,
+      status: 'UNKNOWN',
+      business_status: 'UNKNOWN',
+      reason_codes: [],
+      evidence_persisted: false,
+      junit_cases: [],
+      junit_suite_errors: [],
+      required_tests: [],
+      evidence_path: `.verity/runs/${executionId}.json`,
+      bun_version: process.versions.bun,
+      verity_version: packageMetadata.version,
+      runner_version: null,
+      runner_version_source: 'not_captured',
+      junit_report_path: junitRelativePath,
+    },
+  };
+}
+
+async function prepareContractRun(
+  contractPath: string,
+  workspaceRoot: string,
+  rootDir: string,
+  junitRelativePath: string,
+  sharedCatalog?: Awaited<ReturnType<typeof readContractCatalog>>,
+): Promise<PreparedContractRun> {
+  const { executionId, base } = createBaseEvidence(contractPath, junitRelativePath);
   const contractAbsolutePath = isAbsolute(contractPath) ? resolve(contractPath) : resolve(workspaceRoot, contractPath);
   base.contract_path = contractAbsolutePath;
   let contractBytes: Buffer;
@@ -368,18 +388,19 @@ export async function runVerification(
     const invalid = error instanceof Error && (error.message.includes('contract path') || error.message.includes('regular, non-symlink') || error.message.startsWith('Feature contract must') || error.message.includes('contract must start') || error.message.includes('contract YAML') || error.message.includes('Contract field') || error.message.includes('exceeds its'));
     base.reason_codes.push(missing ? 'CONTRACT_NOT_FOUND' : invalid ? 'CONTRACT_INVALID' : 'CONTRACT_READ_FAILED');
     setFailure(base, { kind: missing || invalid ? 'INPUT' : 'IO', message: error instanceof Error ? error.message.slice(0, 1_000) : 'Feature contract could not be read.', path: contractAbsolutePath });
-    return finalizeEvidence(rootDir, base);
+    await finalizeEvidence(rootDir, base);
+    return { base, contractAbsolutePath, snapshotPaths: [], ready: false };
   }
   const contractCompleteness = inspectContractCompleteness(contract);
   base.feature_id = contract.feature_id;
   base.evidence_path = `.verity/runs/${featureEvidencePrefix(contract.feature_id)}${executionId}.json`;
   base.contract_revision = contract.revision;
   const contractRelativePath = relative(workspaceRoot, contractAbsolutePath).split(sep).join('/');
-  const catalog = await readContractCatalog(workspaceRoot);
+  const catalog = sharedCatalog ?? await readContractCatalog(workspaceRoot);
   const initialScope = await buildVerificationInputs(workspaceRoot, contractAbsolutePath, contract, catalog);
   const depGraph = initialScope.graph.nodes;
   const domainPaths = initialScope.domainPaths;
-  let snapshotPaths = initialScope.paths;
+  const snapshotPaths = initialScope.paths;
   base.dependency_diagnostics = initialScope.graph.diagnostics;
   base.dependency_files = [...depGraph.values()].filter((node) => node.role === 'transitive_dep')
     .map((node) => ({ path: node.file_path, imported_by: node.imported_by, hop: node.hop_distance }));
@@ -398,92 +419,108 @@ export async function runVerification(
     base.reason_codes.push('CONTRACT_INCOMPLETE');
     base.input_snapshot = makeInputSnapshot(snapshotPaths, before, before);
     if (!base.input_snapshot.complete) base.reason_codes.push('DISCOVERY_INCOMPLETE');
-    return finalizeEvidence(rootDir, base, depGraph, contract, domainPaths);
+    await finalizeEvidence(rootDir, base, depGraph, contract, domainPaths);
+    return { base, contract, contractAbsolutePath, catalog, depGraph, domainPaths, snapshotPaths, before, ready: false };
   }
-
-  const hasUnsupportedRequiredVerifier = contract.verifications.some((verification) => verification.required && verification.kind !== 'junit');
-  if (hasUnsupportedRequiredVerifier) base.reason_codes.push('VERIFIER_UNSUPPORTED');
-
-  let runner: RunnerConfig;
-  let settings: VerificationConfig;
-  try {
-    settings = await readVerificationConfig(workspaceRoot);
-    runner = settings.runner;
-  } catch (error) {
-    const missing = error instanceof Error && 'code' in error && error.code === 'ENOENT';
-    base.reason_codes.push(missing ? 'RUNNER_CONFIG_MISSING' : 'RUNNER_CONFIG_INVALID');
-    setFailure(base, { kind: missing ? 'INPUT' : 'INPUT', message: error instanceof Error ? error.message : 'Runner configuration is invalid.', path: '.verity/config.json' });
-    const after = await captureInputs(workspaceRoot, snapshotPaths);
-    base.input_snapshot = makeInputSnapshot(snapshotPaths, before, after);
-    if (!base.input_snapshot.complete) base.reason_codes.push('DISCOVERY_INCOMPLETE');
-    if (base.input_snapshot.changed_paths.length) base.reason_codes.push('INPUT_CHANGED_DURING_RUN');
-    return finalizeEvidence(rootDir, base, depGraph, contract, domainPaths);
+  if (contract.verifications.some((verification) => verification.required && verification.kind !== 'junit')) {
+    base.reason_codes.push('VERIFIER_UNSUPPORTED');
   }
+  return { base, contract, contractAbsolutePath, catalog, depGraph, domainPaths, snapshotPaths, before, ready: true };
+}
 
+async function applySettingsBeforeRun(
+  prepared: PreparedContractRun,
+  workspaceRoot: string,
+  settings: VerificationConfig,
+  junitRelativePath: string,
+): Promise<void> {
+  const { contract, contractAbsolutePath, catalog, before } = prepared;
+  if (!contract || !catalog || !before) return;
   const runtimeScope = await buildVerificationInputs(workspaceRoot, contractAbsolutePath, contract, catalog, settings);
-  const runtimePaths = runtimeScope.paths.filter((path) => !snapshotPaths.includes(path));
+  const runtimePaths = runtimeScope.paths.filter((path) => !prepared.snapshotPaths.includes(path));
   if (runtimePaths.length > 0) {
     const runtimeBefore = await captureInputs(workspaceRoot, runtimePaths);
-    snapshotPaths = [...new Set([...snapshotPaths, ...runtimePaths])].sort();
+    prepared.snapshotPaths = [...new Set([...prepared.snapshotPaths, ...runtimePaths])].sort();
     Object.assign(before.digests, runtimeBefore.digests);
     before.unavailable.push(...runtimeBefore.unavailable);
     before.complete &&= runtimeBefore.complete;
   }
+  const runner = settings.runner;
+  prepared.base.runner_config_sha256 = runner.config_sha256;
+  prepared.base.execution_context = executionContext(settings);
+  prepared.base.runner_version = runner.version ?? null;
+  prepared.base.runner_version_source = runner.version ? 'config_declared' : 'not_captured';
+  prepared.base.runner_command = safeCommand(materializeRunnerCommand(runner.command, junitRelativePath), { ...process.env as Record<string, string>, ...runner.env });
+  prepared.base.junit_report_path = junitRelativePath;
+  prepared.base.runner_cwd = relative(workspaceRoot, runner.cwd) || '.';
+  prepared.base.runner_environment_keys = Object.keys({ ...process.env, ...runner.env }).sort();
+}
 
-  base.runner_config_sha256 = runner.config_sha256;
-  base.execution_context = executionContext(settings);
-  base.runner_version = runner.version ?? null;
-  base.runner_version_source = runner.version ? 'config_declared' : 'not_captured';
-  base.runner_command = safeCommand(materializeRunnerCommand(runner.command, junitRelativePath), { ...process.env as Record<string, string>, ...runner.env });
-  base.junit_report_path = junitRelativePath;
-  base.runner_cwd = relative(workspaceRoot, runner.cwd) || '.';
-  base.runner_environment_keys = Object.keys({ ...process.env, ...runner.env }).sort();
-  try {
-    await ensureRunDirectory(workspaceRoot);
-  } catch (error) {
-    base.reason_codes.push('EVIDENCE_WRITE_FAILED');
-    setFailure(base, { kind: 'IO', message: error instanceof Error ? error.message : 'Run directory is unavailable.', path: '.verity/runs' });
-    base.input_snapshot = makeInputSnapshot(snapshotPaths, before, await captureInputs(workspaceRoot, snapshotPaths));
-    return finalizeEvidence(rootDir, base, depGraph, contract, domainPaths);
+async function capturePreparedAfter(
+  prepared: PreparedContractRun,
+  workspaceRoot: string,
+  settings: VerificationConfig,
+): Promise<VerificationInputSnapshot> {
+  const { base, contract, contractAbsolutePath, catalog, before } = prepared;
+  if (!before || !contract || !catalog) return makeInputSnapshot([], { digests: {}, unavailable: [], complete: false }, { digests: {}, unavailable: [], complete: false });
+  if (!sameExecutionContext(base.execution_context, executionContext(settings))) {
+    before.complete = false;
+    base.reason_codes.push('INPUT_CHANGED_DURING_RUN');
   }
+  const currentScope = await buildVerificationInputs(workspaceRoot, contractAbsolutePath, contract, catalog, settings);
+  if (currentScope.graph.diagnostics.some((item) => item.blocking)) before.complete = false;
+  const currentPaths = [...new Set([...prepared.snapshotPaths, ...currentScope.paths])].sort();
+  return makeInputSnapshot(currentPaths, before, await captureInputs(workspaceRoot, currentPaths));
+}
 
-  base.checks = await runCommandChecks(workspaceRoot, settings.checks, options.signal);
-  const requiredChecks = base.checks.filter((check) => check.required);
+async function finalizePreparedOutcome(
+  prepared: PreparedContractRun,
+  rootDir: string,
+  workspaceRoot: string,
+  settings: VerificationConfig,
+  checks: VerificationRunEvidence['checks'],
+  runnerOutcome: {
+    processResult?: Awaited<ReturnType<typeof executeRunner>>;
+    startError?: unknown;
+    report?: ReturnType<typeof parseJUnitDocument>;
+    reportError?: unknown;
+    junitRelativePath: string;
+  },
+): Promise<VerificationRunEvidence> {
+  const { base, contract, depGraph, domainPaths } = prepared;
+  base.checks = checks;
+  const requiredChecks = (checks ?? []).filter((check) => check.required);
   const checkFailure = requiredChecks.some((check) => check.status === 'FAIL');
   const checkUnknown = requiredChecks.some((check) => check.status !== 'PASS' && check.status !== 'FAIL');
   if (checkFailure) { base.status = 'FAIL'; base.reason_codes.push('REQUIRED_CHECK_FAILED'); }
   if (checkUnknown) base.reason_codes.push('REQUIRED_CHECK_UNKNOWN');
   for (const check of requiredChecks.filter((check) => check.status !== 'PASS')) base.reason_codes.push(...check.reason_codes);
-  const captureAfter = async (): Promise<VerificationInputSnapshot> => {
-    if (!sameExecutionContext(base.execution_context, executionContext(settings))) {
-      before.complete = false;
-      base.reason_codes.push('INPUT_CHANGED_DURING_RUN');
-    }
-    const currentScope = await buildVerificationInputs(workspaceRoot, contractAbsolutePath, contract, catalog, settings);
-    if (currentScope.graph.diagnostics.some((item) => item.blocking)) before.complete = false;
-    const currentPaths = [...new Set([...snapshotPaths, ...currentScope.paths])].sort();
-    return makeInputSnapshot(currentPaths, before, await captureInputs(workspaceRoot, currentPaths));
-  };
 
-  let processResult;
-  try {
-    processResult = await executeRunner(runner, materializeRunnerCommand(runner.command, junitRelativePath), options.signal);
-    base.runner_exit_code = processResult.exit_code;
-    base.runner_signal = processResult.signal_code ?? undefined;
-    base.runner_timed_out = processResult.termination_reason === 'timeout';
-    base.runner_cancelled = processResult.termination_reason === 'cancelled';
-    base.runner_stdout = processResult.stdout;
-    base.runner_stderr = processResult.stderr;
-    base.runner_stdout_truncated = processResult.stdout_truncated;
-    base.runner_stderr_truncated = processResult.stderr_truncated;
-  } catch (error) {
+  const runner = settings.runner;
+  if (runnerOutcome.startError !== undefined) {
     base.reason_codes.push('RUNNER_START_FAILED');
-    setFailure(base, { kind: 'INFRASTRUCTURE', message: redactKnownSecrets(error instanceof Error ? error.message : 'Unable to start runner.', { ...process.env as Record<string, string>, ...runner.env }).slice(0, 1_000) });
-    base.input_snapshot = await captureAfter();
+    setFailure(base, {
+      kind: 'INFRASTRUCTURE',
+      message: redactKnownSecrets(
+        runnerOutcome.startError instanceof Error ? runnerOutcome.startError.message : 'Unable to start runner.',
+        { ...process.env as Record<string, string>, ...runner.env },
+      ).slice(0, 1_000),
+    });
+    base.input_snapshot = await capturePreparedAfter(prepared, workspaceRoot, settings);
     return finalizeEvidence(rootDir, base, depGraph, contract, domainPaths);
   }
 
-  base.input_snapshot = await captureAfter();
+  const processResult = runnerOutcome.processResult!;
+  base.runner_exit_code = processResult.exit_code;
+  base.runner_signal = processResult.signal_code ?? undefined;
+  base.runner_timed_out = processResult.termination_reason === 'timeout';
+  base.runner_cancelled = processResult.termination_reason === 'cancelled';
+  base.runner_stdout = processResult.stdout;
+  base.runner_stderr = processResult.stderr;
+  base.runner_stdout_truncated = processResult.stdout_truncated;
+  base.runner_stderr_truncated = processResult.stderr_truncated;
+
+  base.input_snapshot = await capturePreparedAfter(prepared, workspaceRoot, settings);
   if (!base.input_snapshot.complete) base.reason_codes.push('DISCOVERY_INCOMPLETE');
   if (base.input_snapshot.changed_paths.length > 0) base.reason_codes.push('INPUT_CHANGED_DURING_RUN');
   if (processResult.termination_reason) {
@@ -493,22 +530,24 @@ export async function runVerification(
   }
   if (processResult.signal_code) base.reason_codes.push('RUNNER_SIGNALLED');
 
-  let report: ReturnType<typeof parseJUnitDocument>;
-  try {
-    const actualReportPath = await reportFilePath(workspaceRoot, junitRelativePath);
-    report = parseJUnitDocument((await readBoundedFile(actualReportPath, await realpath(rootDir), MAX_JUNIT_BYTES)).toString('utf8'));
-  } catch (error) {
+  if (runnerOutcome.reportError !== undefined || !runnerOutcome.report) {
+    const error = runnerOutcome.reportError;
     const missing = error instanceof Error && 'code' in error && error.code === 'ENOENT';
     base.reason_codes.push(missing ? 'JUNIT_REPORT_MISSING' : 'JUNIT_REPORT_INVALID');
     if (processResult.exit_code !== 0) base.reason_codes.push('RUNNER_NONZERO_EXIT');
-    setFailure(base, { kind: missing ? 'INFRASTRUCTURE' : 'IO', message: error instanceof Error ? error.message.slice(0, 1_000) : 'JUnit report could not be read.', path: junitRelativePath });
+    setFailure(base, {
+      kind: missing ? 'INFRASTRUCTURE' : 'IO',
+      message: error instanceof Error ? error.message.slice(0, 1_000) : 'JUnit report could not be read.',
+      path: runnerOutcome.junitRelativePath,
+    });
     return finalizeEvidence(rootDir, base, depGraph, contract, domainPaths);
   }
 
+  const report = runnerOutcome.report;
   const activeEnvironment = { ...process.env as Record<string, string>, ...runner.env };
   base.junit_cases = report.cases.map((testCase) => ({ ...testCase, ...(testCase.message ? { message: redactKnownSecrets(testCase.message, activeEnvironment) } : {}) }));
   base.junit_suite_errors = report.suite_errors.map((suiteError) => ({ ...suiteError, message: redactKnownSecrets(suiteError.message, activeEnvironment) }));
-  const assessment = requiredTestResults(mappedRequiredTests(contract), report.cases);
+  const assessment = requiredTestResults(mappedRequiredTests(contract!), report.cases);
   base.required_tests = assessment.results;
   base.reason_codes.push(...assessment.reasonCodes);
   if (report.suite_errors.length > 0) base.reason_codes.push('JUNIT_SUITE_ERROR');
@@ -526,4 +565,165 @@ export async function runVerification(
   base.status = base.business_status === 'FAIL' || checkFailure ? 'FAIL'
     : base.business_status === 'PASS' && !checkUnknown ? 'PASS' : 'UNKNOWN';
   return finalizeEvidence(rootDir, base, depGraph, contract, domainPaths);
+}
+
+export async function runVerification(
+  contractPath: string,
+  rootDir: string = process.cwd(),
+  options: { signal?: AbortSignal } = {},
+): Promise<VerificationRunEvidence> {
+  let workspaceRoot: string;
+  try {
+    workspaceRoot = await realpath(rootDir);
+  } catch (error) {
+    const { base } = createBaseEvidence(contractPath, '');
+    base.reason_codes.push('CONTRACT_READ_FAILED');
+    setFailure(base, { kind: 'IO', message: error instanceof Error ? error.message : 'Project root could not be resolved.', path: rootDir });
+    return finalizeEvidence(rootDir, base);
+  }
+  const junitRelativePath = `.verity/runs/${randomUUID()}.junit.xml`;
+  const prepared = await prepareContractRun(contractPath, workspaceRoot, rootDir, junitRelativePath);
+  if (!prepared.ready) return prepared.base;
+
+  let settings: VerificationConfig;
+  try {
+    settings = await readVerificationConfig(workspaceRoot);
+  } catch (error) {
+    const missing = error instanceof Error && 'code' in error && error.code === 'ENOENT';
+    prepared.base.reason_codes.push(missing ? 'RUNNER_CONFIG_MISSING' : 'RUNNER_CONFIG_INVALID');
+    setFailure(prepared.base, { kind: 'INPUT', message: error instanceof Error ? error.message : 'Runner configuration is invalid.', path: '.verity/config.json' });
+    const after = await captureInputs(workspaceRoot, prepared.snapshotPaths);
+    prepared.base.input_snapshot = makeInputSnapshot(prepared.snapshotPaths, prepared.before!, after);
+    if (!prepared.base.input_snapshot.complete) prepared.base.reason_codes.push('DISCOVERY_INCOMPLETE');
+    if (prepared.base.input_snapshot.changed_paths.length) prepared.base.reason_codes.push('INPUT_CHANGED_DURING_RUN');
+    return finalizeEvidence(rootDir, prepared.base, prepared.depGraph, prepared.contract, prepared.domainPaths);
+  }
+
+  await applySettingsBeforeRun(prepared, workspaceRoot, settings, junitRelativePath);
+  try {
+    await ensureRunDirectory(workspaceRoot);
+  } catch (error) {
+    prepared.base.reason_codes.push('EVIDENCE_WRITE_FAILED');
+    setFailure(prepared.base, { kind: 'IO', message: error instanceof Error ? error.message : 'Run directory is unavailable.', path: '.verity/runs' });
+    prepared.base.input_snapshot = makeInputSnapshot(prepared.snapshotPaths, prepared.before!, await captureInputs(workspaceRoot, prepared.snapshotPaths));
+    return finalizeEvidence(rootDir, prepared.base, prepared.depGraph, prepared.contract, prepared.domainPaths);
+  }
+
+  const checks = await runCommandChecks(workspaceRoot, settings.checks, options.signal);
+  let processResult: Awaited<ReturnType<typeof executeRunner>> | undefined;
+  let startError: unknown;
+  try {
+    processResult = await executeRunner(settings.runner, materializeRunnerCommand(settings.runner.command, junitRelativePath), options.signal);
+  } catch (error) {
+    startError = error;
+  }
+
+  let report: ReturnType<typeof parseJUnitDocument> | undefined;
+  let reportError: unknown;
+  if (startError === undefined && processResult && !processResult.termination_reason) {
+    try {
+      const actualReportPath = await reportFilePath(workspaceRoot, junitRelativePath);
+      report = parseJUnitDocument((await readBoundedFile(actualReportPath, await realpath(rootDir), MAX_JUNIT_BYTES)).toString('utf8'));
+    } catch (error) {
+      reportError = error;
+    }
+  }
+
+  return finalizePreparedOutcome(prepared, rootDir, workspaceRoot, settings, checks, {
+    processResult, startError, report, reportError, junitRelativePath,
+  });
+}
+
+/** Verify all active contracts in a workspace with a single shared checks and runner execution. */
+export async function runBatchVerification(
+  rootDir: string = process.cwd(),
+  options: { signal?: AbortSignal } = {},
+): Promise<BatchVerificationReport> {
+  const workspaceRoot = await realpath(rootDir);
+  const catalog = await readContractCatalog(workspaceRoot);
+  const contractPaths = catalog.contracts.map((entry) => entry.file_path).sort();
+  const junitRelativePath = `.verity/runs/${randomUUID()}.junit.xml`;
+  const preparedAll = await Promise.all(
+    contractPaths.map((filePath) => prepareContractRun(filePath, workspaceRoot, rootDir, junitRelativePath, catalog)),
+  );
+  const readyRuns = preparedAll.filter((item) => item.ready);
+  const resultsByPath = new Map<string, VerificationRunEvidence>(
+    preparedAll.filter((item) => !item.ready).map((item) => [item.contractAbsolutePath, item.base]),
+  );
+
+  if (readyRuns.length > 0) {
+    let settings: VerificationConfig | undefined;
+    let configError: unknown;
+    try {
+      settings = await readVerificationConfig(workspaceRoot);
+    } catch (error) {
+      configError = error;
+    }
+
+    if (!settings) {
+      const missing = configError instanceof Error && 'code' in configError && configError.code === 'ENOENT';
+      for (const prepared of readyRuns) {
+        prepared.base.reason_codes.push(missing ? 'RUNNER_CONFIG_MISSING' : 'RUNNER_CONFIG_INVALID');
+        setFailure(prepared.base, { kind: 'INPUT', message: configError instanceof Error ? configError.message : 'Runner configuration is invalid.', path: '.verity/config.json' });
+        const after = await captureInputs(workspaceRoot, prepared.snapshotPaths);
+        prepared.base.input_snapshot = makeInputSnapshot(prepared.snapshotPaths, prepared.before!, after);
+        if (!prepared.base.input_snapshot.complete) prepared.base.reason_codes.push('DISCOVERY_INCOMPLETE');
+        if (prepared.base.input_snapshot.changed_paths.length) prepared.base.reason_codes.push('INPUT_CHANGED_DURING_RUN');
+        resultsByPath.set(prepared.contractAbsolutePath, await finalizeEvidence(rootDir, prepared.base, prepared.depGraph, prepared.contract, prepared.domainPaths));
+      }
+    } else {
+      for (const prepared of readyRuns) {
+        await applySettingsBeforeRun(prepared, workspaceRoot, settings, junitRelativePath);
+      }
+      let runDirError: unknown;
+      try {
+        await ensureRunDirectory(workspaceRoot);
+      } catch (error) {
+        runDirError = error;
+      }
+      if (runDirError !== undefined) {
+        for (const prepared of readyRuns) {
+          prepared.base.reason_codes.push('EVIDENCE_WRITE_FAILED');
+          setFailure(prepared.base, { kind: 'IO', message: runDirError instanceof Error ? runDirError.message : 'Run directory is unavailable.', path: '.verity/runs' });
+          prepared.base.input_snapshot = makeInputSnapshot(prepared.snapshotPaths, prepared.before!, await captureInputs(workspaceRoot, prepared.snapshotPaths));
+          resultsByPath.set(prepared.contractAbsolutePath, await finalizeEvidence(rootDir, prepared.base, prepared.depGraph, prepared.contract, prepared.domainPaths));
+        }
+      } else {
+        const checks = await runCommandChecks(workspaceRoot, settings.checks, options.signal);
+        let processResult: Awaited<ReturnType<typeof executeRunner>> | undefined;
+        let startError: unknown;
+        try {
+          processResult = await executeRunner(settings.runner, materializeRunnerCommand(settings.runner.command, junitRelativePath), options.signal);
+        } catch (error) {
+          startError = error;
+        }
+        let report: ReturnType<typeof parseJUnitDocument> | undefined;
+        let reportError: unknown;
+        if (startError === undefined && processResult && !processResult.termination_reason) {
+          try {
+            const actualReportPath = await reportFilePath(workspaceRoot, junitRelativePath);
+            report = parseJUnitDocument((await readBoundedFile(actualReportPath, workspaceRoot, MAX_JUNIT_BYTES)).toString('utf8'));
+          } catch (error) {
+            reportError = error;
+          }
+        }
+        for (const prepared of readyRuns) {
+          const finalized = await finalizePreparedOutcome(prepared, rootDir, workspaceRoot, settings, checks, {
+            processResult, startError, report, reportError, junitRelativePath,
+          });
+          resultsByPath.set(prepared.contractAbsolutePath, finalized);
+        }
+      }
+    }
+  }
+
+  const results = preparedAll.map((item) => resultsByPath.get(item.contractAbsolutePath) ?? item.base);
+  return {
+    root_dir: workspaceRoot,
+    total: results.length,
+    passed: results.filter((item) => item.status === 'PASS').length,
+    failed: results.filter((item) => item.status === 'FAIL').length,
+    unknown: results.filter((item) => item.status === 'UNKNOWN').length,
+    results,
+  };
 }

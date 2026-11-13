@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { runVerification } from '../src/core/verification';
+import { runVerification, runBatchVerification } from '../src/core/verification';
 
 const RUNNER_SCRIPT = [
   'const mode = process.env.TEST_MODE;',
@@ -334,6 +334,40 @@ describe('verification runner evidence', () => {
     } finally {
       await rm(root, { recursive: true, force: true });
       await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('verifies multiple active contracts in a single shared runner pass via runBatchVerification', async () => {
+    const root = await fixture();
+    try {
+      const second = (await readFile(join(root, 'contracts/feature.md'), 'utf8'))
+        .replace('feature_id: catalog.search', 'feature_id: catalog.filter');
+      await writeFile(join(root, 'contracts/second.md'), second);
+      const incomplete = (await readFile(join(root, 'contracts/feature.md'), 'utf8'))
+        .replace('feature_id: catalog.search', 'feature_id: catalog.planned')
+        .replaceAll('test_case_ids: [CatalogSearch::query]', 'test_case_ids: []');
+      await writeFile(join(root, 'contracts/planned.md'), incomplete);
+      const counterPath = join(root, 'runner-count.txt');
+      const countScript = [
+        'const fs = require("node:fs");',
+        `const p = ${JSON.stringify(counterPath)};`,
+        'const prev = fs.existsSync(p) ? Number(fs.readFileSync(p, "utf8")) : 0;',
+        'fs.writeFileSync(p, String(prev + 1));',
+        'fs.writeFileSync(process.argv[1], \'<testsuites><testsuite name="query"><testcase classname="CatalogSearch" name="query" /></testsuite></testsuites>\');',
+      ].join(' ');
+      await writeFile(join(root, '.verity/config.json'), JSON.stringify({
+        contracts: { roots: ['contracts'] },
+        runner: { command: [process.execPath, '-e', countScript, '{junit_report}'], timeout_ms: 5000 },
+      }));
+
+      const batch = await runBatchVerification(root);
+      expect(Number(await readFile(counterPath, 'utf8'))).toBe(1);
+      expect(batch).toMatchObject({ total: 3, passed: 2, failed: 0, unknown: 1 });
+      expect(batch.results.find((r) => r.feature_id === 'catalog.search')).toMatchObject({ status: 'PASS', evidence_persisted: true });
+      expect(batch.results.find((r) => r.feature_id === 'catalog.filter')).toMatchObject({ status: 'PASS', evidence_persisted: true });
+      expect(batch.results.find((r) => r.feature_id === 'catalog.planned')).toMatchObject({ status: 'UNKNOWN', reason_codes: ['CONTRACT_INCOMPLETE'] });
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 });
