@@ -48,12 +48,19 @@ describe('feature evidence consistency across operations', () => {
     expect((await freshness(root, 'STALE')).gate).toBe('BLOCK');
     await writeFile(config, original);
     const previous = process.env.VERITY_CONSISTENCY;
+    const prevMeta = process.env.ANTIGRAVITY_SOURCE_METADATA;
     try {
+      process.env.ANTIGRAVITY_SOURCE_METADATA = '{"stepIndex":999}';
+      expect((await freshness(root, 'CURRENT')).gate).toBe('ALLOW');
       process.env.VERITY_CONSISTENCY = 'changed';
-      expect((await freshness(root, 'STALE')).gate).toBe('BLOCK');
+      const envStale = await freshness(root, 'STALE');
+      expect(envStale.gate).toBe('BLOCK');
+      expect(envStale.stale_reasons).toEqual(['EXECUTION_CONTEXT_CHANGED']);
     } finally {
       if (previous === undefined) delete process.env.VERITY_CONSISTENCY;
       else process.env.VERITY_CONSISTENCY = previous;
+      if (prevMeta === undefined) delete process.env.ANTIGRAVITY_SOURCE_METADATA;
+      else process.env.ANTIGRAVITY_SOURCE_METADATA = prevMeta;
     }
     expect((await freshness(root, 'CURRENT')).gate).toBe('ALLOW');
   });

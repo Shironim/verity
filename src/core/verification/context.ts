@@ -13,10 +13,15 @@ export interface ExecutionContext {
   environment_sha256: string;
 }
 
+const VOLATILE_ENV_KEYS = new Set(['_', 'SHLVL', 'OLDPWD', 'ANTIGRAVITY_SOURCE_METADATA']);
+
 /** Bind the effective inherited environment, including overrides, without persisting values. */
 export function executionContext(settings: VerificationConfig): ExecutionContext {
   const commands = [settings.runner, ...settings.checks];
-  const effective = commands.map((command) => Object.entries({ ...process.env, ...command.env })
+  const baseEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([key, value]) => value !== undefined && !VOLATILE_ENV_KEYS.has(key)),
+  );
+  const effective = commands.map((command) => Object.entries({ ...baseEnv, ...command.env })
     .filter((entry): entry is [string, string] => entry[1] !== undefined)
     .sort(([a], [b]) => a.localeCompare(b)));
   return {

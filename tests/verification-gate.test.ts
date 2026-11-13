@@ -328,7 +328,12 @@ describe('current evidence gate assembly', () => {
     expect((await runVerification(contractPath, root)).status).toBe('PASS');
     await rm(join(root, '.verity/domains/gate.md'));
     const missingDomainGate = await evaluateContractGate(contractPath, root);
-    expect(missingDomainGate).toMatchObject({ gate: 'BLOCK', evidence_freshness: 'STALE' });
+    expect(missingDomainGate).toMatchObject({
+      gate: 'BLOCK',
+      evidence_freshness: 'STALE',
+      stale_reasons: ['INPUT_FILES_CHANGED'],
+      changed_paths: ['.verity/domains/gate.md'],
+    });
     expect(missingDomainGate.document_diffs).toContainEqual(
       expect.objectContaining({
         file_path: '.verity/domains/gate.md',

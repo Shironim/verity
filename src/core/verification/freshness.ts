@@ -20,19 +20,22 @@ interface EvidenceAssessment {
   reasonCodes: AssessmentReasonCode[];
   mdChanges?: LatestEvidenceMdChange[];
   changedPaths?: string[];
+  staleReasons?: string[];
 }
 
 async function compareEvidence(root: string, parsed: VerificationRunEvidence, contractRevision: string | number,
   requiredInputPaths: string[], context?: ExecutionContext): Promise<EvidenceAssessment> {
   const invalid: EvidenceAssessment = { freshness: 'INVALID', reasonCodes: ['EVIDENCE_INVALID'] };
-  const stale = (evidence: VerificationRunEvidence, mdChanges?: LatestEvidenceMdChange[]): EvidenceAssessment => ({
-    evidence, freshness: 'STALE', reasonCodes: ['EVIDENCE_STALE'], mdChanges,
+  const stale = (evidence: VerificationRunEvidence, staleReasons: string[], mdChanges?: LatestEvidenceMdChange[]): EvidenceAssessment => ({
+    evidence, freshness: 'STALE', reasonCodes: ['EVIDENCE_STALE'], staleReasons, mdChanges,
   });
   try {
-    if (parsed.contract_revision !== contractRevision || !sameExecutionContext(parsed.execution_context, context)) return stale(parsed);
+    if (parsed.contract_revision !== contractRevision) return stale(parsed, ['CONTRACT_REVISION_MISMATCH']);
+    if (!sameExecutionContext(parsed.execution_context, context)) return stale(parsed, ['EXECUTION_CONTEXT_CHANGED']);
     const snapshot = parsed.input_snapshot;
     if (!snapshot) return { ...invalid, evidence: parsed };
-    if (!snapshot.complete || snapshot.changed_paths.length || snapshot.unavailable_paths.length || requiredInputPaths.some((path) => !snapshot.paths.includes(path))) return stale(parsed);
+    if (!snapshot.complete || snapshot.changed_paths.length || snapshot.unavailable_paths.length) return stale(parsed, ['SNAPSHOT_INCOMPLETE']);
+    if (requiredInputPaths.some((path) => !snapshot.paths.includes(path))) return stale(parsed, ['INPUT_SCOPE_CHANGED']);
     const changedPaths: string[] = [];
     let totalBytes = 0;
     let isStale = false;
@@ -109,7 +112,7 @@ async function compareEvidence(root: string, parsed: VerificationRunEvidence, co
         }
       }
     }
-    if (isStale) return { ...stale(parsed, mdChanges), changedPaths };
+    if (isStale) return { ...stale(parsed, ['INPUT_FILES_CHANGED'], mdChanges), changedPaths };
     return { evidence: parsed, freshness: 'CURRENT', changedPaths, reasonCodes: [], ...(mdChanges.length > 0 ? { mdChanges } : {}) };
   } catch { return { ...invalid, evidence: parsed }; }
 }
@@ -242,6 +245,7 @@ export async function assessFeatureEvidence(root: string, contractPath: string, 
     if (latest.freshness === 'CURRENT') {
       latest.freshness = 'STALE';
       reasonCodes.add('EVIDENCE_STALE');
+      latest.staleReasons = [...(latest.staleReasons ?? []), 'DISCOVERY_INCOMPLETE'];
     }
   }
   const documents = await describeDocumentChanges(root, contract, contractPath, latest);

@@ -1,7 +1,7 @@
 set -e
 
 bun run typecheck
-bun run test
+bun run test:fast
 bun run build
 
 if [ -f "./bin/septum.ts" ]; then

@@ -118,13 +118,21 @@ describe('feature contract v2', () => {
     expect(result.status).toBe('COMPLETE');
   });
 
-  it('requires a review record before an approved contract is complete', () => {
+  it('requires a review record before an approved contract is complete and accepts UTC ISO timestamps without milliseconds', () => {
     const contract = parseFeatureContract(template);
     contract.status = 'approved';
 
     const result = inspectContractCompleteness(contract);
 
     expect(result.issues.map((issue) => issue.code)).toContain('APPROVAL_RECORD_MISSING');
+
+    const approved = parseFeatureContract(
+      template.replace(
+        'status: draft',
+        'status: approved\napproval_review:\n  reviewer: reviewer\n  reviewed_at: "2026-11-13T19:38:48Z"\n  reference: docs/decision.md',
+      ),
+    );
+    expect(approved.approval_review?.reviewed_at).toBe('2026-11-13T19:38:48Z');
   });
 
   it('keeps file I/O failures distinct from malformed contract input', () => {

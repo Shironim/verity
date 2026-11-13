@@ -157,10 +157,13 @@ function readVerifications(value: unknown): FeatureVerification[] {
   });
 }
 
+const UTC_ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
+
 function readApprovalReview(value: unknown): NonNullable<FeatureContract['approval_review']> {
   const review = requireRecord(value, 'approval_review');
   const reviewedAt = requireString(review.reviewed_at, 'approval_review.reviewed_at');
-  if (!Number.isFinite(Date.parse(reviewedAt)) || new Date(reviewedAt).toISOString() !== reviewedAt) {
+  const parsedMs = Date.parse(reviewedAt);
+  if (!UTC_ISO_TIMESTAMP_RE.test(reviewedAt) || !Number.isFinite(parsedMs)) {
     throw new Error("Contract field 'approval_review.reviewed_at' must be a valid UTC ISO timestamp.");
   }
   return {

@@ -22,6 +22,8 @@ export interface ContractGateReport extends GatePolicyResult {
   business_verification?: VerificationStatus | 'NOT_RUN';
   check_status?: VerificationStatus | 'NOT_RUN';
   changed_transitive_files?: Array<{ path: string; imported_by?: string; hop: number }>;
+  stale_reasons?: string[];
+  changed_paths?: string[];
   advisory_signals?: AdvisorySignal[];
   document_diffs?: ContractDocumentDiff[];
 }
@@ -118,6 +120,8 @@ export async function evaluateContractGate(filePath: string, rootDir: string = p
       : checks.some((check) => check.required && check.status === 'FAIL') ? 'FAIL'
         : checks.every((check) => !check.required || check.status === 'PASS') ? 'PASS' : 'UNKNOWN',
     ...(changedTransitiveFiles.length > 0 ? { changed_transitive_files: changedTransitiveFiles } : {}),
+    ...(latest.freshness === 'STALE' && latest.staleReasons?.length ? { stale_reasons: latest.staleReasons } : {}),
+    ...(latest.freshness === 'STALE' && latest.changedPaths?.length ? { changed_paths: latest.changedPaths } : {}),
     ...(advisorySignals.length > 0 ? { advisory_signals: advisorySignals } : {}),
     ...(documentDiffs.length > 0 ? { document_diffs: documentDiffs } : {}),
   };
