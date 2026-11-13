@@ -1,4 +1,6 @@
+import type { VerificationDiagnostic } from '../verification/types';
 import type { AssessmentReasonCode } from '../results';
+import type { ContractDocumentDiff } from './diff';
 
 export type FeatureContractStatus = 'draft' | 'approved';
 
@@ -170,10 +172,13 @@ export interface ObligationAssessmentReport {
 }
 
 export interface FeatureContractCheck {
+  diagnostics?: VerificationDiagnostic[];
   file_path: string;
   contract: FeatureContract;
   completeness: ContractCompleteness;
   verification_status: 'NOT_RUN';
+  warnings?: ContractIssue[];
+  document_diffs?: ContractDocumentDiff[];
 }
 
 export interface DomainTerm {

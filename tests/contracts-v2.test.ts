@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { ContractReadError, inspectContractCompleteness, parseFeatureContract, readFeatureContract } from '../src/core/contracts';
 
-const template = await readFile(new URL('../templates/contracts/feature-template.md', import.meta.url), 'utf8');
+const template = await readFile(new URL('./fixtures/contracts/yaml-feature-template.md', import.meta.url), 'utf8');
 
 describe('feature contract v2', () => {
   it('parses explicit invariant scope, scenario oracle, and scenario-verifier relations', () => {
@@ -93,7 +93,7 @@ describe('feature contract v2', () => {
   });
 
   it('keeps required adapter support separate in the query/filter/pagination/count example', async () => {
-    const example = await readFile(new URL('../docs/examples/query-feature-contract-v2.md', import.meta.url), 'utf8');
+    const example = await readFile(new URL('./fixtures/contracts/query-feature-contract-v2.md', import.meta.url), 'utf8');
     const contract = parseFeatureContract(example);
     const issues = inspectContractCompleteness(contract).issues;
 

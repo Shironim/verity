@@ -1,7 +1,13 @@
 import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
-import { readContractCatalog } from '../contracts/catalog';
+import { readContractCatalog, type ContractCatalog } from '../contracts/catalog';
 import { analyzeSource } from '../parser/tree-sitter';
+import {
+  isExcludedRelativePath,
+  isIgnoredByScopes,
+  loadDirectoryIgnoreScope,
+  type GitIgnoreScope,
+} from './ignore';
 import type {
   DiscoveredDocument,
   DiscoveredPackage,
@@ -15,10 +21,6 @@ import type {
 
 interface FileRecord { absolute: string; path: string; size: number; }
 
-const EXCLUDED = new Set([
-  '.git', '.hg', '.svn', 'node_modules', 'vendor', 'dist', 'build', 'coverage',
-  '.next', '.nuxt', '.output', '.turbo', '.cache', 'target', 'out', 'bin', 'obj',
-]);
 const MANIFESTS = ['package.json', 'pyproject.toml', 'requirements.txt', 'go.mod', 'Cargo.toml', 'composer.json', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'Gemfile', 'Package.swift'];
 const SOURCE_LANGUAGES: Record<string, string> = {
   '.ts': 'TypeScript', '.tsx': 'TypeScript', '.mts': 'TypeScript', '.cts': 'TypeScript',
@@ -74,16 +76,28 @@ function positiveOption(value: number | undefined, fallback: number, max: number
   return value;
 }
 
-async function inventory(root: string, maxFiles: number, diagnostics: DiscoveryDiagnostic[], ignorePatterns: string[] = []) {
+async function inventory(
+  root: string,
+  maxFiles: number,
+  diagnostics: DiscoveryDiagnostic[],
+  ignorePatterns: string[] = [],
+  respectGitignore = true,
+) {
   const files: FileRecord[] = [];
   const excludedDirectories: string[] = [];
   let truncated = false;
-  const visit = async (directory: string): Promise<void> => {
+  const visit = async (directory: string, scopes: GitIgnoreScope[]): Promise<void> => {
+    const dirRel = relativePath(root, directory);
+    let nextScopes = scopes;
+    if (respectGitignore) {
+      const localScope = await loadDirectoryIgnoreScope(directory, dirRel);
+      if (localScope) nextScopes = [...scopes, localScope];
+    }
     let entries;
     try {
       entries = await readdir(directory, { withFileTypes: true });
     } catch (error) {
-      diagnostics.push({ code: 'UNREADABLE', path: relativePath(root, directory), message: error instanceof Error ? error.message : String(error) });
+      diagnostics.push({ code: 'UNREADABLE', path: dirRel, message: error instanceof Error ? error.message : String(error) });
       return;
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -94,21 +108,29 @@ async function inventory(root: string, maxFiles: number, diagnostics: DiscoveryD
         continue;
       }
       if (entry.isDirectory()) {
-        if (EXCLUDED.has(entry.name.toLowerCase()) || isPatternMatch(entryRelPath, ignorePatterns, true)) {
+        if (
+          isExcludedRelativePath(entryRelPath, true)
+          || isPatternMatch(entryRelPath, ignorePatterns, true)
+          || (respectGitignore && isIgnoredByScopes(entryRelPath, true, nextScopes))
+        ) {
           excludedDirectories.push(entryRelPath);
           continue;
         }
-        await visit(resolve(directory, entry.name));
+        await visit(resolve(directory, entry.name), nextScopes);
         if (truncated) return;
         continue;
       }
       if (!entry.isFile()) continue;
-      if (isPatternMatch(entryRelPath, ignorePatterns, false)) {
+      if (
+        isExcludedRelativePath(entryRelPath, false)
+        || isPatternMatch(entryRelPath, ignorePatterns, false)
+        || (respectGitignore && isIgnoredByScopes(entryRelPath, false, nextScopes))
+      ) {
         continue;
       }
       if (files.length >= maxFiles) {
         truncated = true;
-        diagnostics.push({ code: 'FILE_LIMIT_REACHED', path: relativePath(root, directory), message: `Inventory stopped at the configured ${maxFiles}-file limit.` });
+        diagnostics.push({ code: 'FILE_LIMIT_REACHED', path: dirRel, message: `Inventory stopped at the configured ${maxFiles}-file limit.` });
         return;
       }
       const absolute = resolve(directory, entry.name);
@@ -120,7 +142,7 @@ async function inventory(root: string, maxFiles: number, diagnostics: DiscoveryD
       }
     }
   };
-  await visit(root);
+  await visit(root, []);
   return { files, excludedDirectories, truncated };
 }
 
@@ -284,7 +306,7 @@ function packageManifestKind(path: string): DiscoveredPackage['manifest_kind'] |
   return MANIFESTS.includes(name ?? '') ? name as DiscoveredPackage['manifest_kind'] : undefined;
 }
 
-export async function discoverProject(rootDir: string, options: ProjectDiscoveryOptions = {}): Promise<ProjectDiscoveryReport> {
+export async function discoverProject(rootDir: string, options: ProjectDiscoveryOptions = {}, catalogContext?: ContractCatalog): Promise<ProjectDiscoveryReport> {
   let root: string;
   try { root = await realpath(rootDir); }
   catch (error) { throw new Error(`Project discovery root cannot be resolved: ${error instanceof Error ? error.message : String(error)}`); }
@@ -326,7 +348,8 @@ export async function discoverProject(rootDir: string, options: ProjectDiscovery
   }
 
   const ignorePatterns = options.ignore_patterns ? [...options.ignore_patterns] : configuredIgnorePatterns;
-  const index = await inventory(root, maxFiles, diagnostics, ignorePatterns);
+  const respectGitignore = options.respect_gitignore ?? true;
+  const index = await inventory(root, maxFiles, diagnostics, ignorePatterns, respectGitignore);
   for (const file of index.files) {
     const extension = extname(file.path).toLowerCase();
     if (PARTIAL_SOURCE_EXTENSIONS.has(extension)) diagnostics.push({
@@ -527,7 +550,7 @@ export async function discoverProject(rootDir: string, options: ProjectDiscovery
 
   let contractSummary: ProjectDiscoveryReport['contract_catalog'] = null;
   try {
-    const catalog = await readContractCatalog(root, options.contract_roots, options.domain_roots);
+    const catalog = catalogContext ?? await readContractCatalog(root, options.contract_roots, options.domain_roots);
     contractSummary = { active_contracts: catalog.contracts.filter((entry) => entry.active).length, diagnostics: catalog.diagnostics.length };
     for (const entry of catalog.contracts.filter((item) => item.active)) {
       const sourcePaths = [...entry.contract.implementation.key_files, ...entry.contract.implementation.test_files];

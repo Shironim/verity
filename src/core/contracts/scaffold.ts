@@ -1,3 +1,5 @@
+import { stringify } from 'yaml';
+
 export interface ScaffoldContractOptions {
   featureId: string;
   domain: string;
@@ -11,32 +13,18 @@ export function scaffoldFeatureContract(options: ScaffoldContractOptions): strin
   const { featureId, domain, owner = 'team', title = featureId, keyFiles = [], testFiles = [] } = options;
   const shortPrefix = featureId.split('.').at(-1)?.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4) || 'FEAT';
 
-  const keyFilesYaml = keyFiles.length > 0 ? keyFiles.map((f) => `    - ${f}`).join('\n') : '    # - src/path/to/source.ts';
-  const testFilesYaml = testFiles.length > 0 ? testFiles.map((f) => `    - ${f}`).join('\n') : '    # - tests/path/to/test.test.ts';
-
+  const frontmatter = stringify({
+    contract_schema: 'verity.feature.v2',
+    feature_id: featureId,
+    domain,
+    owner,
+    status: 'draft',
+    revision: 1,
+    implementation: { key_files: keyFiles, test_files: testFiles },
+    verifications: [{ id: `VER-${shortPrefix}-01`, covers_scenarios: ['SCN-01', 'SCN-02'], kind: 'junit', test_case_ids: [], required: true }],
+  });
   return `---
-contract_schema: verity.feature.v2
-feature_id: ${featureId}
-domain: ${domain}
-owner: ${owner}
-status: draft
-revision: 1
-purpose: Describe the intended business outcome for ${title}.
-implementation:
-  key_files:
-${keyFilesYaml}
-  test_files:
-${testFilesYaml}
-verifications:
-  - id: VER-${shortPrefix}-01
-    covers_scenarios:
-      - SCN-01
-      - SCN-02
-      - SCN-03
-    kind: junit
-    test_case_ids: []
-    required: true
----
+${frontmatter}---
 
 # ${title}
 
@@ -49,6 +37,10 @@ Owner: ${owner}
 
 Describe why this feature exists, who the actors are, and the business problem it solves.
 
+## Ruang lingkup dan batasan
+
+Describe scope boundaries, cross-domain dependencies, and explicit non-goals.
+
 ## Kebutuhan dan perilaku yang diharapkan
 
 | ID | Kebutuhan | Sumber |
@@ -57,19 +49,18 @@ Describe why this feature exists, who the actors are, and the business problem i
 
 ## Invariant yang diketahui
 
-| ID | Kebutuhan Terkait | Invariant & Kondisi Berlaku |
-| --- | --- | --- |
-| ${shortPrefix}-INV-01 | ${shortPrefix}-01 | State a condition that must strictly hold true across happy, unhappy, and edge cases. |
+| ID | Kebutuhan Terkait | Invariant | Kondisi Berlaku |
+| --- | --- | --- | --- |
+| ${shortPrefix}-INV-01 | ${shortPrefix}-01 | State a condition that must strictly hold true. | State when the invariant applies. |
 
 ## Skenario penerimaan
 
-| ID | Invariant | Tipe | Kondisi | Hasil yang diharapkan |
+| ID | Invariant | Tipe | Kondisi & Aksi | Hasil yang diharapkan |
 | --- | --- | --- | --- | --- |
 | SCN-01 | ${shortPrefix}-INV-01 | happy | Valid input within normal operating boundaries | Expected business outcome occurs. |
 | SCN-02 | ${shortPrefix}-INV-01 | unhappy | Invalid, unauthorized, or malformed input | Actionable rejection occurs without state corruption. |
-| SCN-03 | ${shortPrefix}-INV-01 | edge | Boundary limit, empty state, or concurrent mutation | System preserves invariant and reports explicit bounds. |
 
-## Kondisi implementasi dan pekerjaan berikutnya
+## Pertanyaan terbuka dan catatan implementasi
 
 Describe current technical status, entry points, and verification notes.
 `;

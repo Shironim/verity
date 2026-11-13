@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { parseDocument } from 'yaml';
+import { compileBusinessMarkdown } from './markdown';
 import type {
   FeatureContract,
   FeatureInvariant,
@@ -184,260 +185,20 @@ function readOpenQuestions(value: unknown): FeatureContract['open_questions'] {
   });
 }
 
-function parseMarkdownTableRows(sectionText: string): Array<Record<string, string>> {
-  const lines = sectionText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const tableLines = lines.filter((l) => l.startsWith('|') && l.endsWith('|'));
-  if (tableLines.length < 2) return [];
-
-  const headers = tableLines[0]
-    .slice(1, -1)
-    .split('|')
-    .map((h) => h.trim().toLowerCase());
-
-  const rows: Array<Record<string, string>> = [];
-  for (let i = 1; i < tableLines.length; i++) {
-    const line = tableLines[i];
-    if (/^\|(?:\s*:?-+:?\s*\|)+$/.test(line)) continue;
-    const cells = line.slice(1, -1).split('|').map((c) => c.trim());
-    const row: Record<string, string> = {};
-    headers.forEach((header, idx) => {
-      row[header] = cells[idx] ?? '';
-    });
-    rows.push(row);
-  }
-  return rows;
-}
-
-function extractRequirementsFromMarkdown(markdownBody: string): FeatureRequirement[] {
-  const section = markdownBody.match(/##\s*(?:Kebutuhan[^#\r\n]*|Requirements)\r?\n+([\s\S]*?)(?=\r?\n##|$)/i);
-  if (!section) return [];
-  const rows = parseMarkdownTableRows(section[1]);
-  if (rows.length > 0) {
-    return rows.map((row, idx) => {
-      const id = (row.id || row.kode || `REQ-${idx + 1}`).trim().replace(/^`|`$/g, '');
-      const statement = row.kebutuhan || row.statement || row.perilaku || row.description || `Requirement ${id}`;
-      return {
-        id,
-        statement,
-        source: row.sumber || row.source || 'business requirements',
-      };
-    });
-  }
-  const bullets = [...section[1].matchAll(/^[*-]\s*(?:`([^`]+)`|([A-Z0-9_.-]+))[:\s-]+(.*)$/gm)];
-  return bullets.map((b, idx) => ({
-    id: (b[1] || b[2] || `REQ-${idx + 1}`).trim().replace(/^`|`$/g, ''),
-    statement: b[3].trim(),
-    source: 'business requirements',
-  }));
-}
-
-function extractInvariantsFromMarkdown(markdownBody: string, requirementIds: string[]): FeatureInvariant[] {
-  const section = markdownBody.match(/##\s*(?:Invariant[^#\r\n]*|Invariants)\r?\n+([\s\S]*?)(?=\r?\n##|$)/i);
-  if (!section) return [];
-
-  const parseReqLinks = (text: string): string[] => {
-    const linkedReqs: string[] = [];
-    for (const token of text.split(/[,;\s]+/)) {
-      const t = token.trim().replace(/^`|`$/g, '');
-      if (t && !linkedReqs.includes(t)) linkedReqs.push(t);
-    }
-    return linkedReqs;
-  };
-
-  const rows = parseMarkdownTableRows(section[1]);
-  if (rows.length > 0) {
-    return rows.map((row, idx) => {
-      const id = (row.id || row['invariant id'] || `INV-${idx + 1}`).trim().replace(/^`|`$/g, '');
-      const statement = (row.statement || row.invariant || row['invariant & kondisi berlaku'] || row.description || `Invariant ${id}`).trim();
-      const rawReqs = row['kebutuhan terkait'] || row.kebutuhan || row.requirements || row.requirement_ids || '';
-      let linkedReqs = rawReqs ? parseReqLinks(rawReqs) : [];
-      if (linkedReqs.length === 0) {
-        for (const reqId of requirementIds) {
-          if (statement.includes(reqId) && !linkedReqs.includes(reqId)) linkedReqs.push(reqId);
-        }
-      }
-      return {
-        id,
-        statement,
-        applies_when: row.applies_when || row['applies when'] || row.kondisi || 'always',
-        requirement_ids: linkedReqs,
-        scope_cases: [{ id: `CASE-${id}`, description: statement }],
-      };
-    });
-  }
-
-  const bullets = [...section[1].matchAll(/^[*-]\s*(?:`([^`]+)`|([A-Z0-9_.-]+))[:\s-]+([\s\S]*?)(?=(?:^[*-]\s*`|[*-]\s*[A-Z0-9_.-]+:|$))/gm)];
-  return bullets.map((b, idx) => {
-    const id = (b[1] || b[2] || `INV-${idx + 1}`).trim();
-    const rawStatement = b[3].trim().replace(/\r?\n\s*/g, ' ');
-
-    const linkedReqs: string[] = [];
-    const linkMatch = rawStatement.match(/(?:\((?:Links|Kebutuhan(?:\s+Terkait)?|Requirements?|REQ)[:\s]+([^)]+)\)|\[(?:Links|Kebutuhan(?:\s+Terkait)?|Requirements?|REQ)[:\s]+([^\]]+)\])/i);
-    if (linkMatch) {
-      const foundStr = linkMatch[1] || linkMatch[2];
-      for (const token of foundStr.split(/[,;\s]+/)) {
-        const t = token.trim().replace(/^`|`$/g, '');
-        if (t && !linkedReqs.includes(t)) linkedReqs.push(t);
-      }
-    }
-
-    if (linkedReqs.length === 0) {
-      for (const reqId of requirementIds) {
-        if (rawStatement.includes(reqId) && !linkedReqs.includes(reqId)) linkedReqs.push(reqId);
-      }
-    }
-
-    return {
-      id,
-      statement: rawStatement,
-      applies_when: 'always',
-      requirement_ids: linkedReqs,
-      scope_cases: [{ id: `CASE-${id}`, description: rawStatement }],
-    };
-  });
-}
-
-function extractScenariosFromMarkdown(markdownBody: string, invariants: FeatureInvariant[]): FeatureScenario[] {
-  const section = markdownBody.match(/##\s*(?:Skenario[^#\r\n]*|Scenarios)\r?\n+([\s\S]*?)(?=\r?\n##|$)/i);
-  if (!section) return [];
-  const rows = parseMarkdownTableRows(section[1]);
-  if (rows.length === 0) return [];
-
-  const invariantById = new Map(invariants.map((inv) => [inv.id, inv]));
-
-  return rows.map((row, idx) => {
-    const id = (row.id || `SCN-${String(idx + 1).padStart(2, '0')}`).trim().replace(/^`|`$/g, '');
-    const rawKind = (row.tipe || row.kind || row.type || '').trim().toLowerCase();
-    const kind = rawKind === 'happy' || rawKind === 'unhappy' || rawKind === 'edge' ? rawKind : undefined;
-    const given = row.kondisi || row['kondisi (given/when)'] || row.given || row['initial condition'] || 'Given condition';
-    const when = row.aksi || row.when || row.action || 'dieksekusi';
-    const then = row['hasil yang diharapkan'] || row['hasil yang diharapkan (then)'] || row['hasil yang diharapkan (then / oracle)'] || row.then || row['expected outcome'] || row['expected result'] || 'Expected outcome';
-
-    const rawInv = row.invariant || row['invariant terkait'] || row.invariants || row.invariant_id || '';
-    const coverage: FeatureScenario['coverage'] = [];
-    if (rawInv.trim()) {
-      for (const token of rawInv.split(/[,;\s]+/)) {
-        const invId = token.trim().replace(/^`|`$/g, '');
-        if (!invId) continue;
-        const matchedInv = invariantById.get(invId);
-        const scopeCaseIds = matchedInv ? matchedInv.scope_cases.map((sc) => sc.id) : [`CASE-${invId}`];
-        coverage.push({ invariant_id: invId, scope_case_ids: scopeCaseIds });
-      }
-    } else {
-      for (const inv of invariants) {
-        if (given.includes(inv.id) || then.includes(inv.id)) {
-          coverage.push({ invariant_id: inv.id, scope_case_ids: inv.scope_cases.map((sc) => sc.id) });
-        }
-      }
-    }
-
-    return {
-      id,
-      ...(kind ? { kind } : {}),
-      given,
-      when,
-      then,
-      coverage,
-      oracle: {
-        reference: row.sumber || row.reference || 'docs/feature',
-        expected_result_source: then,
-      },
-    };
-  });
-}
-
-function extractImplementationLinks(markdownBody: string): { key_files: string[]; test_files: string[] } {
-  const keyFiles: string[] = [];
-  const testFiles: string[] = [];
-
-  const traceMatch = markdownBody.match(/Titik penelusuran:\s*(.*?)(?=\.?\s*Bahan verifikasi:|\r?\n|$)/i);
-  if (traceMatch) {
-    const links = [...traceMatch[1].matchAll(/\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)/g)];
-    for (const link of links) {
-      const rawPath = link[1].replace(/^\.\.\/\.\.\//, '').replace(/^\.\//, '');
-      if (rawPath && !rawPath.startsWith('../') && !keyFiles.includes(rawPath)) keyFiles.push(rawPath);
-    }
-  }
-
-  const verifyMatch = markdownBody.match(/Bahan verifikasi:\s*(.*?)(?=\.\s+[A-Z]|\r?\n|$)/i);
-  if (verifyMatch) {
-    const links = [...verifyMatch[1].matchAll(/\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)/g)];
-    for (const link of links) {
-      const rawPath = link[1].replace(/^\.\.\/\.\.\//, '').replace(/^\.\//, '');
-      if (rawPath && !rawPath.startsWith('../') && !testFiles.includes(rawPath)) testFiles.push(rawPath);
-    }
-  }
-
-  return { key_files: keyFiles, test_files: testFiles };
-}
-
 export function parseFeatureContract(markdown: string): FeatureContract {
   const frontmatterMatch = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
-  let root: Record<string, unknown> = {};
-  let markdownBody = markdown;
-
-  if (frontmatterMatch) {
-    const document = parseDocument(frontmatterMatch[1], { uniqueKeys: true });
-    if (document.errors.length > 0) {
-      throw new Error(`Invalid contract YAML: ${document.errors.map((error) => error.message).join('; ')}`);
-    }
-    root = requireRecord(document.toJS({ maxAliasCount: 20 }), 'frontmatter');
-    markdownBody = markdown.slice(frontmatterMatch[0].length);
-  } else {
-    // Check if markdown contains contract identity in header
-    const hasFeatureIdHeader = /Feature ID:\s*`?[a-zA-Z0-9_.-]+`?/i.test(markdown);
-    if (!hasFeatureIdHeader) {
-      throw new Error('Feature contract must start with a YAML frontmatter block or declare Feature ID.');
-    }
-  }
-
-  const schema = root.contract_schema !== undefined
-    ? requireString(root.contract_schema, 'contract_schema')
-    : 'verity.feature.v2';
-  if (schema !== 'verity.feature.v2') {
-    throw new Error("Contract field 'contract_schema' must equal 'verity.feature.v2'.");
-  }
-
-  // Feature ID
-  let featureId: string;
-  if (root.feature_id !== undefined) {
-    featureId = requireString(root.feature_id, 'feature_id');
-  } else {
-    const m = markdownBody.match(/Feature ID:\s*`?([a-zA-Z0-9_.-]+)`?/i);
-    if (!m) throw new Error("Contract field 'feature_id' must be specified in frontmatter or Markdown header.");
-    featureId = m[1].trim();
-  }
-
-  // Domain
-  let domain: string;
-  if (root.domain !== undefined) {
-    domain = requireString(root.domain, 'domain');
-  } else {
-    const m = markdownBody.match(/Domain:\s*(?:[^(]*\(`?([a-zA-Z0-9_.-]+)`?\)?|`?([a-zA-Z0-9_.-]+)`?)/i);
-    if (!m) throw new Error("Contract field 'domain' must be specified in frontmatter or Markdown header.");
-    domain = (m[1] || m[2]).trim();
-  }
-
-  // Owner
-  let owner: string;
-  if (root.owner !== undefined) {
-    owner = requireString(root.owner, 'owner');
-  } else {
-    const m = markdownBody.match(/Pemilik[^:]*:\s*([^\r\n;]+)/i);
-    owner = m ? m[1].trim() : 'team';
-  }
-
-  // Status
-  let status: 'draft' | 'approved';
-  if (root.status !== undefined) {
-    if (root.status !== 'draft' && root.status !== 'approved') {
-      throw new Error("Contract field 'status' must be 'draft' or 'approved'.");
-    }
-    status = root.status;
-  } else {
-    const m = markdownBody.match(/Status[^:]*:\s*(draft|approved)/i);
-    status = m ? (m[1].toLowerCase() as 'draft' | 'approved') : 'draft';
-  }
+  if (!frontmatterMatch) throw new Error('Feature contract must start with a YAML frontmatter block.');
+  const document = parseDocument(frontmatterMatch[1], { uniqueKeys: true });
+  if (document.errors.length > 0) throw new Error(`Invalid contract YAML: ${document.errors.map((error) => error.message).join('; ')}`);
+  const root = requireRecord(document.toJS({ maxAliasCount: 20 }), 'frontmatter');
+  const markdownBody = markdown.slice(frontmatterMatch[0].length);
+  const schema = requireString(root.contract_schema, 'contract_schema');
+  if (schema !== 'verity.feature.v2') throw new Error("Contract field 'contract_schema' must equal 'verity.feature.v2'.");
+  const featureId = requireString(root.feature_id, 'feature_id');
+  const domain = requireString(root.domain, 'domain');
+  const owner = requireString(root.owner, 'owner');
+  if (root.status !== 'draft' && root.status !== 'approved') throw new Error("Contract field 'status' must be 'draft' or 'approved'.");
+  const status = root.status;
 
   // Revision
   let revision: string | number;
@@ -454,7 +215,7 @@ export function parseFeatureContract(markdown: string): FeatureContract {
       throw new Error("Contract field 'revision' must be a non-empty string or positive safe integer.");
     }
   } else {
-    revision = 1;
+    throw new Error("Contract field 'revision' must be declared explicitly.");
   }
 
   // Purpose
@@ -463,7 +224,7 @@ export function parseFeatureContract(markdown: string): FeatureContract {
     purpose = requireString(root.purpose, 'purpose');
   } else {
     const m = markdownBody.match(/##\s*(?:Tujuan[^#\r\n]*|Purpose)\r?\n+([\s\S]*?)(?=\r?\n##|$)/i);
-    purpose = m ? m[1].trim().replace(/\r?\n+/g, ' ') : `Business specification for ${featureId}`;
+    purpose = m ? m[1].trim().replace(/\r?\n+/g, ' ') : '';
   }
 
   // Scope
@@ -474,7 +235,7 @@ export function parseFeatureContract(markdown: string): FeatureContract {
     scopeIncludes = requireStringArray(scopeObj.includes, 'scope.includes');
     scopeExcludes = readScopeExclusions(scopeObj.excludes, 'scope.excludes');
   } else {
-    scopeIncludes = [`Core functionality for ${featureId}`];
+    scopeIncludes = [];
   }
 
   // Integrations
@@ -497,7 +258,14 @@ export function parseFeatureContract(markdown: string): FeatureContract {
       test_files: requireStringArray(rawImpl.test_files, 'implementation.test_files'),
     };
   } else {
-    implementationObj = extractImplementationLinks(markdownBody);
+    implementationObj = { key_files: [], test_files: [] };
+  }
+
+  const compiled = compileBusinessMarkdown(markdownBody, frontmatterMatch ? frontmatterMatch[0].split('\n').length - 1 : 0);
+  for (const field of ['requirements', 'invariants', 'scenarios'] as const) {
+    if (root[field] !== undefined && compiled.sections.has(field)) {
+      throw new Error(`Contract field '${field}' is declared in YAML and Markdown at line ${compiled.sections.get(field)!.line}; use one owner.`);
+    }
   }
 
   // Requirements
@@ -505,7 +273,7 @@ export function parseFeatureContract(markdown: string): FeatureContract {
   if (root.requirements !== undefined) {
     requirements = readRequirements(root.requirements);
   } else {
-    requirements = extractRequirementsFromMarkdown(markdownBody);
+    requirements = compiled.requirements;
   }
 
   // Invariants
@@ -513,7 +281,7 @@ export function parseFeatureContract(markdown: string): FeatureContract {
   if (root.invariants !== undefined) {
     invariants = readInvariants(root.invariants);
   } else {
-    invariants = extractInvariantsFromMarkdown(markdownBody, requirements.map((r) => r.id));
+    invariants = compiled.invariants;
   }
 
   // Scenarios
@@ -521,7 +289,7 @@ export function parseFeatureContract(markdown: string): FeatureContract {
   if (root.scenarios !== undefined) {
     scenarios = readScenarios(root.scenarios);
   } else {
-    scenarios = extractScenariosFromMarkdown(markdownBody, invariants);
+    scenarios = compiled.scenarios;
   }
 
   // Verifications

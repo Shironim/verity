@@ -28,6 +28,16 @@ export function inspectContractCompleteness(contract: FeatureContract): Contract
   const requirementIds = new Set(contract.requirements.map((item) => item.id));
   const invariantById = new Map(contract.invariants.map((item) => [item.id, item]));
   const scenarioById = new Map(contract.scenarios.map((item) => [item.id, item]));
+  for (const [kind, entities] of [
+    ['requirement', contract.requirements], ['invariant', contract.invariants], ['scenario', contract.scenarios],
+  ] as const) {
+    for (const entity of entities) {
+      if (!entity.id.trim()) issues.push({ code: 'DECLARATION_MISSING', message: `${kind} has no explicit ID.` });
+    }
+  }
+  for (const requirement of contract.requirements) {
+    if (!requirement.statement.trim() || !requirement.source.trim()) issues.push({ code: 'DECLARATION_MISSING', message: 'Requirement must declare its statement and decision source.', entity_id: requirement.id });
+  }
 
   for (const [kind, ids] of [
     ['requirement', contract.requirements.map((item) => item.id)],
@@ -52,6 +62,9 @@ export function inspectContractCompleteness(contract: FeatureContract): Contract
 
   const linkedRequirementIds = new Set<string>();
   for (const invariant of contract.invariants) {
+    if (!invariant.statement.trim() || !invariant.applies_when.trim() || invariant.scope_cases.some((item) => !item.id.trim() || !item.description.trim())) {
+      issues.push({ code: 'DECLARATION_MISSING', message: 'Invariant must explicitly declare its statement, applicability and scope-case descriptions.', entity_id: invariant.id });
+    }
     if (invariant.requirement_ids.length === 0) {
       issues.push({ code: 'INVARIANT_WITHOUT_REQUIREMENT', message: 'Invariant has no linked requirement.', entity_id: invariant.id });
     }
@@ -95,6 +108,7 @@ export function inspectContractCompleteness(contract: FeatureContract): Contract
   }
 
   for (const scenario of contract.scenarios) {
+    if (!scenario.given.trim() || !scenario.then.trim()) issues.push({ code: 'DECLARATION_MISSING', message: 'Scenario must declare its condition and expected result.', entity_id: scenario.id });
     if (!scenario.oracle) {
       issues.push({ code: 'SCENARIO_ORACLE_MISSING', message: 'Scenario has no oracle record.', entity_id: scenario.id });
     } else {

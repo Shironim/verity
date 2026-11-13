@@ -79,6 +79,7 @@ export interface ProjectDiscoveryOptions {
   contract_roots?: readonly string[];
   domain_roots?: readonly string[];
   ignore_patterns?: readonly string[];
+  respect_gitignore?: boolean;
 }
 
 export type TestDiscoveryStatus = 'complete' | 'partial' | 'unsupported';
@@ -116,8 +117,10 @@ export interface DiscoveredTestCase {
   parameterized: boolean;
   conditional: boolean;
   assertion_signals: string[];
+  assertion_count?: number;
   action_signals: string[];
   mock_signals: string[];
+  mock_count?: number;
   environment_signals: string[];
   context_classification: 'mock_oriented' | 'integration_oriented' | 'mixed_signals' | 'unknown';
   helper_references: Array<{ name: string; resolution: 'resolved' | 'ambiguous' | 'unresolved'; source_path?: string; source_slice?: string }>;

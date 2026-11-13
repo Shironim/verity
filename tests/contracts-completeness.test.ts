@@ -7,7 +7,7 @@ import {
 } from '../src/core/contracts';
 import type { ContractCatalog, FeatureContract, ObligationTestEvidence } from '../src/core/contracts';
 
-const queryExample = await readFile(new URL('../docs/examples/query-feature-contract-v2.md', import.meta.url), 'utf8');
+const queryExample = await readFile(new URL('./fixtures/contracts/query-feature-contract-v2.md', import.meta.url), 'utf8');
 
 function catalogFor(contract: FeatureContract, active = true): ContractCatalog {
   return {
