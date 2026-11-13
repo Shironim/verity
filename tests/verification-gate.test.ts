@@ -141,13 +141,63 @@ describe('current evidence gate assembly', () => {
       evidence_freshness: 'CURRENT',
     });
 
-    // Pillar 1: Contract file itself mutated
+    // Pillar 1a: Non-normative context prose & formatting edits do NOT invalidate evidence
     const contractContent = await readFile(contractPath, 'utf8');
     await writeFile(contractPath, contractContent + '\n<!-- updated note -->\n');
     expect(await evaluateContractGate(contractPath, root)).toMatchObject({
+      gate: 'ALLOW',
+      evidence_freshness: 'CURRENT',
+    });
+
+    await writeFile(
+      contractPath,
+      contractContent + '\n## Catatan Tambahan\n\nClarifying engineering context note without changing behavioral rules.\n',
+    );
+    const proseGate = await evaluateContractGate(contractPath, root);
+    expect(proseGate).toMatchObject({
+      gate: 'ALLOW',
+      evidence_freshness: 'CURRENT',
+    });
+    expect(proseGate.reason_codes).not.toContain('EVIDENCE_STALE');
+    expect(proseGate.advisory_signals).toContainEqual(
+      expect.objectContaining({
+        code: 'PROSE_CONTEXT_CHANGED',
+        path: '.verity/contracts/feature.md',
+      }),
+    );
+    expect(proseGate.document_diffs).toContainEqual(
+      expect.objectContaining({
+        file_path: '.verity/contracts/feature.md',
+        doc_kind: 'contract',
+        classification: 'CONTEXT_PROSE_CHANGED',
+        normative_changed: false,
+        context_changed: true,
+        requires_reverification: false,
+      }),
+    );
+
+    // Pillar 1b: Normative contract edits MUST invalidate evidence (BLOCK + STALE + diff triage)
+    await writeFile(
+      contractPath,
+      contractContent.replace('State a property that must remain true.', 'Every search enforces tenant boundary.'),
+    );
+    const normativeGate = await evaluateContractGate(contractPath, root);
+    expect(normativeGate).toMatchObject({
       gate: 'BLOCK',
       evidence_freshness: 'STALE',
     });
+    expect(normativeGate.reason_codes).toContain('EVIDENCE_STALE');
+    expect(normativeGate.document_diffs).toContainEqual(
+      expect.objectContaining({
+        file_path: '.verity/contracts/feature.md',
+        classification: 'NORMATIVE_CHANGED',
+        normative_changed: true,
+        requires_reverification: true,
+        changed_sections: expect.arrayContaining([
+          expect.objectContaining({ section: 'Table: Invariants', zone: 'normative' }),
+        ]),
+      }),
+    );
     // Fresh re-verification restores CURRENT
     await runVerification(contractPath, root);
     expect(await evaluateContractGate(contractPath, root)).toMatchObject({
@@ -180,5 +230,113 @@ describe('current evidence gate assembly', () => {
       gate: 'ALLOW',
       evidence_freshness: 'CURRENT',
     });
+  });
+
+  it('keeps gate CURRENT on Domain .md narrative prose edits and BLOCKs on domain YAML rule edits', async () => {
+    const { root, contractPath } = await fixture();
+    const domainPath = join(root, '.verity/domains/gate.md');
+    expect((await runVerification(contractPath, root)).status).toBe('PASS');
+
+    const originalDomain = await readFile(domainPath, 'utf8');
+    await writeFile(
+      domainPath,
+      originalDomain + '\n## Domain Rationale\n\nHuman engineering notes explaining domain history.\n',
+    );
+    const proseGate = await evaluateContractGate(contractPath, root);
+    expect(proseGate).toMatchObject({ gate: 'ALLOW', evidence_freshness: 'CURRENT' });
+    expect(proseGate.reason_codes).not.toContain('EVIDENCE_STALE');
+    expect(proseGate.advisory_signals).toContainEqual(
+      expect.objectContaining({ code: 'PROSE_CONTEXT_CHANGED', path: '.verity/domains/gate.md' }),
+    );
+    expect(proseGate.document_diffs).toContainEqual(
+      expect.objectContaining({
+        file_path: '.verity/domains/gate.md',
+        doc_kind: 'domain',
+        classification: 'CONTEXT_PROSE_CHANGED',
+        requires_reverification: false,
+      }),
+    );
+
+    await writeFile(
+      domainPath,
+      originalDomain.replace('shared_rules: []', 'shared_rules:\n  - id: rule-1\n    statement: Must preserve boundary.\n    source: policy.md'),
+    );
+    const normGate = await evaluateContractGate(contractPath, root);
+    expect(normGate).toMatchObject({ gate: 'BLOCK', evidence_freshness: 'STALE' });
+    expect(normGate.reason_codes).toContain('EVIDENCE_STALE');
+    expect(normGate.document_diffs).toContainEqual(
+      expect.objectContaining({
+        file_path: '.verity/domains/gate.md',
+        doc_kind: 'domain',
+        classification: 'NORMATIVE_CHANGED',
+        requires_reverification: true,
+        changed_sections: expect.arrayContaining([
+          expect.objectContaining({ section: 'Domain YAML', zone: 'normative' }),
+        ]),
+      }),
+    );
+  });
+
+  it('surfaces SECTION_NOTES_OUTSIDE_TABLE without breaking ALLOW when prose notes sit beside a normative table', async () => {
+    const { root, contractPath } = await fixture();
+    expect((await runVerification(contractPath, root)).status).toBe('PASS');
+
+    const content = await readFile(contractPath, 'utf8');
+    const updated = content.replace(
+      '## Invariant yang diketahui',
+      '- Clarifying note beside requirements table (no new rule).\n\n## Invariant yang diketahui',
+    );
+    expect(updated).not.toBe(content);
+    await writeFile(contractPath, updated);
+
+    const gate = await evaluateContractGate(contractPath, root);
+    expect(gate).toMatchObject({ gate: 'ALLOW', evidence_freshness: 'CURRENT' });
+    expect(gate.advisory_signals).toContainEqual(
+      expect.objectContaining({ code: 'SECTION_NOTES_OUTSIDE_TABLE', path: '.verity/contracts/feature.md' }),
+    );
+    expect(gate.advisory_signals).toContainEqual(
+      expect.objectContaining({ code: 'PROSE_CONTEXT_CHANGED', path: '.verity/contracts/feature.md' }),
+    );
+  });
+
+  it('computes document_diffs when contract revision bumps alongside edits and reports missing domain file diffs', async () => {
+    const { root, contractPath } = await fixture();
+    expect((await runVerification(contractPath, root)).status).toBe('PASS');
+
+    const original = await readFile(contractPath, 'utf8');
+    await writeFile(
+      contractPath,
+      original.replace('revision: 1', 'revision: 2') + '\n## Extra Context\n\nRevision rationale.\n',
+    );
+    const bumpedGate = await evaluateContractGate(contractPath, root);
+    expect(bumpedGate).toMatchObject({ gate: 'BLOCK', evidence_freshness: 'STALE' });
+    expect(bumpedGate.document_diffs).toContainEqual(
+      expect.objectContaining({
+        file_path: '.verity/contracts/feature.md',
+        classification: 'NORMATIVE_CHANGED',
+        normative_changed: true,
+        context_changed: true,
+        changed_sections: expect.arrayContaining([
+          expect.objectContaining({ section: 'YAML Frontmatter', zone: 'normative' }),
+          expect.objectContaining({ section: 'Extra Context', zone: 'context' }),
+        ]),
+      }),
+    );
+
+    // Restore original, re-verify, then delete domain file to verify missing doc reporting
+    await writeFile(contractPath, original);
+    expect((await runVerification(contractPath, root)).status).toBe('PASS');
+    await rm(join(root, '.verity/domains/gate.md'));
+    const missingDomainGate = await evaluateContractGate(contractPath, root);
+    expect(missingDomainGate).toMatchObject({ gate: 'BLOCK', evidence_freshness: 'STALE' });
+    expect(missingDomainGate.document_diffs).toContainEqual(
+      expect.objectContaining({
+        file_path: '.verity/domains/gate.md',
+        classification: 'NORMATIVE_CHANGED',
+        changed_sections: [
+          expect.objectContaining({ section: 'Domain YAML', removed: ['<file missing or unreadable>'] }),
+        ],
+      }),
+    );
   });
 });

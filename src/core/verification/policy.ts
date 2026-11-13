@@ -23,6 +23,7 @@ export interface ObligationAssessment {
 }
 
 export interface GatePolicyInput {
+  reason_codes?: AssessmentReasonCode[];
   contract_status: ContractAssessmentStatus;
   contract_state: FeatureContractStatus;
   approval_review_present: boolean;
@@ -54,7 +55,7 @@ function addCompletenessIssues(issues: ContractIssue[], reasonCodes: Set<Assessm
 }
 
 export function evaluateGate(input: GatePolicyInput): GatePolicyResult {
-  const reasonCodes = new Set<AssessmentReasonCode>();
+  const reasonCodes = new Set<AssessmentReasonCode>(input.reason_codes);
   if (input.contract_status === 'NOT_FOUND') reasonCodes.add('CONTRACT_NOT_FOUND');
   if (input.contract_status === 'INVALID') reasonCodes.add('CONTRACT_INVALID');
   if (input.contract_status === 'INCOMPLETE') reasonCodes.add('CONTRACT_INCOMPLETE');

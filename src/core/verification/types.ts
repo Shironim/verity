@@ -1,6 +1,14 @@
 import type { AssessmentFailure, AssessmentReasonCode } from '../results';
+import type { DocumentKind } from '../contracts/diff';
+import type { ExecutionContext } from './context';
+import type { DependencyDiagnostic } from '../storage/dependency-graph';
 
 export type VerificationStatus = 'PASS' | 'FAIL' | 'UNKNOWN';
+export type EvidenceFreshness = 'CURRENT' | 'STALE' | 'NOT_RUN' | 'INVALID';
+export interface VerificationDiagnostic {
+  code: 'INDEX_UNAVAILABLE' | 'INDEX_SYNC_FAILED' | 'AUDIT_INCOMPLETE';
+  message: string;
+}
 export type JUnitCaseStatus = 'PASSED' | 'FAILED' | 'SKIPPED';
 
 export interface JUnitCaseResult {
@@ -54,7 +62,16 @@ export interface VerificationContractSnapshot {
   }>;
 }
 
+export interface MdDocumentZoneSnapshot {
+  kind: DocumentKind;
+  raw_sha256: string;
+  normative_sha256: string;
+  context_sha256: string;
+}
+
 export interface VerificationRunEvidence {
+  evidence_schema?: 'verity.run.v2';
+  execution_context?: ExecutionContext;
   execution_id: string;
   feature_id?: string;
   contract_revision?: string | number;
@@ -69,6 +86,10 @@ export interface VerificationRunEvidence {
   persistence_error?: { message: string; path: string };
   contract_snapshot?: VerificationContractSnapshot;
   input_snapshot?: VerificationInputSnapshot;
+  md_snapshots?: Record<string, MdDocumentZoneSnapshot>;
+  dependency_diagnostics?: DependencyDiagnostic[];
+  dependency_files?: Array<{ path: string; imported_by?: string; hop: number }>;
+  diagnostics?: VerificationDiagnostic[];
   bun_version: string;
   verity_version: string;
   runner_version: string | null;
@@ -137,4 +158,5 @@ export interface RunnerConfig {
   env: Record<string, string>;
   config_sha256: string;
   version?: string;
+  inputs?: string[];
 }

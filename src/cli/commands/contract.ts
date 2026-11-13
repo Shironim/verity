@@ -1,13 +1,13 @@
-import { checkFeatureContractFile } from '../../core/contracts';
+import { checkFeatureContractWithAudit } from '../../core/contracts';
 import { toAdapterErrorReport } from '../../core/adapter-error';
 
 export interface ContractCheckOptions {
   json?: boolean;
 }
 
-export function runContractCheckCommand(filePath: string, options: ContractCheckOptions = {}): void {
+export async function runContractCheckCommand(filePath: string, options: ContractCheckOptions = {}): Promise<void> {
   try {
-    const result = checkFeatureContractFile(filePath);
+    const result = await checkFeatureContractWithAudit(filePath);
     if (options.json) {
       console.log(JSON.stringify(result, null, 2));
     } else {
@@ -17,6 +17,17 @@ export function runContractCheckCommand(filePath: string, options: ContractCheck
       for (const issue of result.completeness.issues) {
         const entity = issue.entity_id ? ` [${issue.entity_id}]` : '';
         console.log(`- ${issue.code}${entity}: ${issue.message}`);
+      }
+      for (const warning of result.warnings ?? []) {
+        const entity = warning.entity_id ? ` [${warning.entity_id}]` : '';
+        console.log(`- [WARNING] ${warning.code}${entity}: ${warning.message}`);
+      }
+      for (const diff of result.document_diffs ?? []) {
+        const sections = diff.changed_sections.map((s) => `${s.zone}:${s.section}`).join(', ') || 'metadata';
+        console.log(`- [DIFF] ${diff.classification} [${diff.file_path}]: ${sections}`);
+      }
+      for (const diagnostic of result.diagnostics ?? []) {
+        console.log(`- [DIAGNOSTIC] ${diagnostic.code}: ${diagnostic.message}`);
       }
     }
     if (result.completeness.status !== 'COMPLETE') process.exitCode = 2;

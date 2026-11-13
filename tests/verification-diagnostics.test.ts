@@ -52,9 +52,9 @@ describe('verification diagnostics', () => {
       const cli = Bun.spawnSync([process.execPath, cliEntry, 'gate', 'evaluate', contractPath], { cwd: root });
       expect(cli.exitCode).toBe(mode === 'failed' ? 1 : 2);
       expect(JSON.parse(cli.stdout.toString())).toEqual(gate);
-      const mcp = await findTool('verity_gate_evaluate')!.handler({ filePath: contractPath, rootDir: root });
+      const mcp = await findTool('verity_check')!.handler({ filePath: contractPath, rootDir: root });
       expect(mcp.isError).toBeUndefined();
-      expect(JSON.parse(mcp.content[0].text)).toEqual(gate);
+      expect(JSON.parse(mcp.content[0].text)).toMatchObject(gate);
     });
   }
 
@@ -102,8 +102,8 @@ describe('verification diagnostics', () => {
     const cli = Bun.spawnSync([process.execPath, cliEntry, 'gate', 'evaluate', contractPath], { cwd: root });
     expect(cli.exitCode).toBe(2);
     expect(JSON.parse(cli.stdout.toString())).toEqual(gate);
-    const mcp = await findTool('verity_gate_evaluate')!.handler({ filePath: contractPath, rootDir: root });
-    expect(JSON.parse(mcp.content[0].text)).toEqual(gate);
+    const mcp = await findTool('verity_check')!.handler({ filePath: contractPath, rootDir: root });
+    expect(JSON.parse(mcp.content[0].text)).toMatchObject(gate);
   });
 
   it('does not block a valid contract because an unrelated domain is malformed', async () => {

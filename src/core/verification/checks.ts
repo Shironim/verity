@@ -2,11 +2,10 @@ import { lstat, readdir } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { CommandCheckConfig, CommandCheckEvidence } from './types';
 import { executeRunner, redactKnownSecrets, safeCommand } from './process';
-
-const EXCLUDED = new Set(['.git', 'node_modules', 'vendor', 'dist', 'build', 'coverage', '.cache', '.next', '.nuxt', 'target', '__pycache__']);
+import { isExcludedDirectoryName, isExcludedRelativePath } from '../discovery/ignore';
 
 /** Expand declared scopes before/after execution and at gate evaluation, including new files. */
-export async function commandCheckInputPaths(root: string, checks: CommandCheckConfig[]): Promise<string[]> {
+export async function commandCheckInputPaths(root: string, checks: Array<Pick<CommandCheckConfig, 'inputs'>>): Promise<string[]> {
   const paths = new Set<string>();
   let visited = 0;
   const visit = async (path: string): Promise<void> => {
@@ -25,9 +24,10 @@ export async function commandCheckInputPaths(root: string, checks: CommandCheckC
       if (!info.isDirectory()) throw new Error('Unsupported input');
       for (const entry of (await readdir(absolute, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
         if (visited >= 2_000 || paths.size >= 500) { paths.add('<command check scope exceeds limits>'); break; }
-        if (entry.isDirectory() && EXCLUDED.has(entry.name)) continue;
         const child = rel ? rel + '/' + entry.name : entry.name;
+        if (entry.isDirectory() && (isExcludedDirectoryName(entry.name) || isExcludedRelativePath(child, true))) continue;
         if (child === '.verity/runs') continue;
+        if (/^\.verity\/verity\.db(?:-wal|-shm)?$/.test(child)) continue;
         await visit(child);
       }
     } catch { paths.add(rel || '<command check input unavailable>'); }

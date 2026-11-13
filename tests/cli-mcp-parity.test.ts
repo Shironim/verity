@@ -28,7 +28,7 @@ function addContract(root: string): string {
   const featureId = 'PARITY-FEATURE';
   mkdirSync(join(root, '.verity/contracts'), { recursive: true });
   mkdirSync(join(root, '.verity/domains'), { recursive: true });
-  let contract = readFileSync(new URL('../templates/contracts/feature-template.md', import.meta.url), 'utf8')
+  let contract = readFileSync(new URL('./fixtures/contracts/yaml-feature-template.md', import.meta.url), 'utf8')
     .replace('replace.with.stable-feature-id', featureId)
     .replace('replace-with-domain-id', 'parity-domain')
     .replace('replace-with-owner', 'team')
@@ -97,14 +97,23 @@ describe('CLI and MCP discovery parity', () => {
     expect(feature.structural_completeness.issues).toContainEqual(expect.objectContaining({ code: 'SCENARIO_MISSING' }));
     expect(feature.test_candidates).toHaveLength(1);
     expect(feature.test_candidates[0].relevance_review).toBe('UNREVIEWED');
+    expect(feature.test_candidates[0].verification_mapping).toBe('UNVERIFIED');
+    expect(feature.candidate_verification_mapping).toBe('UNVERIFIED');
+    expect(feature.scenario_mappings).toHaveLength(feature.business_context.scenarios.length);
+    expect(feature.scenario_mappings[0]).toMatchObject({ scenario_id: 'SCN-1', status: 'NO_JUNIT_TEST_IDS' });
     expect(feature.review_status).toBe('UNREVIEWED');
     expect(review.tests_without_declared_feature).toEqual([]);
     const mcp = await findTool('verity_discover')!.handler({ rootDir: root });
     expect(JSON.parse(mcp.content[0].text)).toEqual(value);
+
+    const filteredById = await findTool('verity_discover')!.handler({ rootDir: root, featureId: 'PARITY-FEATURE' });
+    expect(JSON.parse(filteredById.content[0].text).review_context.features).toHaveLength(1);
+    const filteredEmpty = await findTool('verity_discover')!.handler({ rootDir: root, featureId: 'non.existent' });
+    expect(JSON.parse(filteredEmpty.content[0].text).review_context.features).toHaveLength(0);
   });
 
   it('rejects malformed MCP paths rather than coercing objects to strings', async () => {
-    const mcp = await findTool('verity_gate_evaluate')!.handler({ filePath: { path: 'contract.md' } });
+    const mcp = await findTool('verity_check')!.handler({ filePath: { path: 'contract.md' } });
     expect(mcp.isError).toBe(true);
     expect(mcp.content[0].text).toContain("Argument 'filePath' must be a non-empty string.");
   });
@@ -118,8 +127,11 @@ describe('CLI and MCP discovery parity', () => {
     expect(cli.exitCode).toBe(2);
     expect(cliValue.gate).toBe('BLOCK');
     expect(cliValue.scope.invariant_ids).toEqual(['INV-1']);
-    const mcp = await findTool('verity_gate_evaluate')!.handler({ filePath: contractPath, rootDir: root });
+    const mcp = await findTool('verity_check')!.handler({ filePath: contractPath, rootDir: root });
     expect(mcp.isError).toBeUndefined();
-    expect(JSON.parse(mcp.content[0].text)).toEqual(cliValue);
+    const mcpValue = JSON.parse(mcp.content[0].text);
+    expect(mcpValue).toMatchObject(cliValue);
+    expect(mcpValue.completeness.status).toBe('INCOMPLETE');
+    expect(mcpValue.action_required).toContainEqual(expect.objectContaining({ code: 'RESOLVE_CONTRACT_GAPS' }));
   });
 });

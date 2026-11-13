@@ -1,17 +1,26 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, open, realpath } from 'node:fs/promises';
+import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import packageMetadata from '../../../package.json';
-import { inspectContractCompleteness, parseFeatureContract, readContractCatalog } from '../contracts';
+import { inspectContractCompleteness } from '../contracts/completeness';
+import { parseFeatureContract } from '../contracts/reader';
+import { readContractCatalog } from '../contracts/catalog';
+import { analyzeDocumentZonesSafe, type DocumentKind } from '../contracts/diff';
 import type { FeatureContract } from '../contracts/types';
 import type { AssessmentFailure, AssessmentReasonCode } from '../results';
 import { readVerificationConfig, materializeRunnerCommand } from './config';
 import { parseJUnitDocument } from './junit';
-import { domainInputPaths } from './inputs';
+import { buildVerificationInputs, captureInputs, makeInputSnapshot, SNAPSHOT_FILE_MAX_BYTES, readBoundedWorkspaceFile as readBoundedFile } from './inputs';
 import { executeRunner, redactKnownSecrets, safeCommand } from './process';
-import { commandCheckInputPaths, runCommandChecks } from './checks';
+import { runCommandChecks } from './checks';
+import { EVIDENCE_SCHEMA, executionContext, sameExecutionContext } from './context';
+import { featureEvidencePrefix, publishEvidence } from './evidence-store';
+import type { DocBaselineRecord } from '../storage/db';
+import { indexVerificationEvidence } from '../storage/projection';
+import type { FeatureDependencyNode } from '../storage/dependency-graph';
 import type {
   JUnitCaseResult,
+  MdDocumentZoneSnapshot,
   RequiredTestResult,
   RunnerConfig,
   VerificationContractSnapshot,
@@ -22,9 +31,7 @@ import type {
 } from './types';
 
 const MAX_JUNIT_BYTES = 5_000_000;
-const MAX_SNAPSHOT_FILES = 500;
-const MAX_SNAPSHOT_BYTES = 50_000_000;
-const SNAPSHOT_FILE_MAX_BYTES = 5_000_000;
+const MAX_DOC_BASELINE_BYTES = 256_000;
 
 function inside(rootDir: string, path: string): boolean {
   const pathFromRoot = relative(rootDir, path);
@@ -70,31 +77,6 @@ function digest(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-async function readBoundedFile(path: string, root: string, maxBytes: number): Promise<Buffer> {
-  const expectedPath = await realpath(path);
-  if (!inside(root, expectedPath)) throw new Error('Input file resolves outside its allowed root.');
-  const file = await open(path, 'r');
-  try {
-    const info = await file.stat();
-    if (!info.isFile()) throw new Error('Expected a regular file.');
-    if (info.size > maxBytes) throw new Error(`Input file exceeds its ${maxBytes}-byte limit.`);
-    const buffer = Buffer.alloc(info.size + 1);
-    let offset = 0;
-    while (offset < buffer.byteLength) {
-      const result = await file.read(buffer, offset, buffer.byteLength - offset, offset);
-      if (result.bytesRead === 0) break;
-      offset += result.bytesRead;
-    }
-    const finalInfo = await file.stat();
-    const actualPath = await realpath(path);
-    if (offset !== info.size || finalInfo.size !== info.size || actualPath !== expectedPath) {
-      throw new Error('Input file changed while it was being fingerprinted.');
-    }
-    return buffer.subarray(0, offset);
-  } finally {
-    await file.close();
-  }
-}
 
 function mappedRequiredTests(contract: FeatureContract): Array<{
   id: string;
@@ -151,75 +133,6 @@ function contractSnapshot(contract: FeatureContract, sha256: string | null): Ver
   };
 }
 
-interface DigestSet { digests: Record<string, string>; unavailable: string[]; complete: boolean; }
-
-async function captureInputs(root: string, paths: string[]): Promise<DigestSet> {
-  const digests: Record<string, string> = {};
-  const unavailable: string[] = [];
-  let totalBytes = 0;
-  let complete = true;
-  const uniquePaths = [...new Set(paths)].sort();
-  if (uniquePaths.length > MAX_SNAPSHOT_FILES) {
-    complete = false;
-    unavailable.push(`<scope exceeds ${MAX_SNAPSHOT_FILES} files>`);
-  }
-  for (const path of uniquePaths.slice(0, MAX_SNAPSHOT_FILES)) {
-    try {
-      const absolute = safeWorkspacePath(root, path);
-      if (await hasSymlinkComponent(root, absolute)) throw new Error('Symbolic link in the input path.');
-      const info = await lstat(absolute);
-      if (info.isSymbolicLink() || !info.isFile()) throw new Error('Expected a regular, non-symlink file.');
-      if (info.size > SNAPSHOT_FILE_MAX_BYTES || totalBytes + info.size > MAX_SNAPSHOT_BYTES) {
-        throw new Error('Input fingerprint size limit was reached.');
-      }
-      const actual = await realpath(absolute);
-      if (!inside(root, actual)) throw new Error('Input path resolves outside the project root.');
-      const bytes = await readBoundedFile(actual, root, SNAPSHOT_FILE_MAX_BYTES);
-      totalBytes += bytes.byteLength;
-      digests[path] = digest(bytes);
-    } catch {
-      complete = false;
-      unavailable.push(path);
-    }
-  }
-  return { digests, unavailable, complete };
-}
-
-async function optionalRuntimeInputs(root: string, runnerCwd: string): Promise<string[]> {
-  const directories = [...new Set([runnerCwd, root])];
-  const files = ['package.json', 'bun.lock', 'bun.lockb', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'deno.lock'];
-  const paths: string[] = [];
-  for (const directory of directories) {
-    if (!inside(root, directory)) continue;
-    for (const file of files) {
-      const absolute = resolve(directory, file);
-      try {
-        await lstat(absolute);
-        paths.push(relative(root, absolute).split(sep).join('/'));
-      } catch (error) {
-        if (error !== null && typeof error === 'object' && 'code' in error && error.code !== 'ENOENT') {
-          paths.push(relative(root, absolute).split(sep).join('/'));
-        }
-      }
-    }
-  }
-  return [...new Set(paths)].sort();
-}
-
-function makeInputSnapshot(paths: string[], before: DigestSet, after: DigestSet): VerificationInputSnapshot {
-  const allPaths = [...new Set([...paths, ...before.unavailable, ...after.unavailable])].sort();
-  const keys = new Set([...Object.keys(before.digests), ...Object.keys(after.digests)]);
-  const changed = [...keys].filter((path) => before.digests[path] !== after.digests[path]).sort();
-  return {
-    complete: before.complete && after.complete,
-    paths: allPaths,
-    before_sha256: before.digests,
-    after_sha256: after.digests,
-    changed_paths: changed,
-    unavailable_paths: [...new Set([...before.unavailable, ...after.unavailable])].sort(),
-  };
-}
-
 function setFailure(evidence: VerificationRunEvidence, failure: AssessmentFailure): void {
   if (!evidence.failure) evidence.failure = failure;
 }
@@ -227,19 +140,118 @@ function setFailure(evidence: VerificationRunEvidence, failure: AssessmentFailur
 async function writeEvidence(rootDir: string, evidence: VerificationRunEvidence): Promise<void> {
   const { workspaceRoot } = await ensureRunDirectory(rootDir);
   const evidencePath = safeWorkspacePath(workspaceRoot, evidence.evidence_path);
-  const file = await open(evidencePath, 'wx', 0o600);
-  try {
-    await file.writeFile(`${JSON.stringify(evidence, null, 2)}\n`, 'utf8');
-  } finally {
-    await file.close();
-  }
+  await publishEvidence(evidencePath, evidence);
 }
 
-async function finalizeEvidence(rootDir: string, evidence: VerificationRunEvidence): Promise<VerificationRunEvidence> {
+async function collectMdBaselines(
+  workspaceRoot: string,
+  featureId: string,
+  contractRelPath: string,
+  domainPaths: string[],
+  snapshot?: VerificationInputSnapshot,
+  timestamp?: string,
+): Promise<{
+  mdSnapshots: Record<string, MdDocumentZoneSnapshot>;
+  docBaselines: DocBaselineRecord[];
+}> {
+  const mdSnapshots: Record<string, MdDocumentZoneSnapshot> = {};
+  const docBaselines: DocBaselineRecord[] = [];
+  if (!snapshot) return { mdSnapshots, docBaselines };
+
+  const targets: Array<{ relPath: string; kind: DocumentKind }> = [
+    { relPath: contractRelPath, kind: 'contract' },
+    ...domainPaths.map((relPath) => ({ relPath, kind: 'domain' as const })),
+  ];
+  const seen = new Set<string>();
+  const now = timestamp ?? new Date().toISOString();
+
+  for (const target of targets) {
+    if (seen.has(target.relPath)) continue;
+    seen.add(target.relPath);
+    if (snapshot.changed_paths.includes(target.relPath) || snapshot.unavailable_paths.includes(target.relPath)) continue;
+    const recordedRawSha = snapshot.after_sha256[target.relPath];
+    if (!recordedRawSha || snapshot.before_sha256[target.relPath] !== recordedRawSha) continue;
+
+    try {
+      const abs = safeWorkspacePath(workspaceRoot, target.relPath);
+      if (await hasSymlinkComponent(workspaceRoot, abs)) continue;
+      const info = await lstat(abs);
+      if (info.isSymbolicLink() || !info.isFile() || info.size > SNAPSHOT_FILE_MAX_BYTES) continue;
+      const actual = await realpath(abs);
+      if (!inside(workspaceRoot, actual)) continue;
+      const bytes = await readBoundedFile(actual, workspaceRoot, SNAPSHOT_FILE_MAX_BYTES);
+      if (digest(bytes) !== recordedRawSha) continue;
+      const text = bytes.toString('utf8');
+      const analyzed = analyzeDocumentZonesSafe(target.kind, text);
+      if (!analyzed.ok) continue;
+
+      mdSnapshots[target.relPath] = {
+        kind: target.kind,
+        raw_sha256: analyzed.analysis.raw_sha256,
+        normative_sha256: analyzed.analysis.normative_sha256,
+        context_sha256: analyzed.analysis.context_sha256,
+      };
+      if (bytes.byteLength <= MAX_DOC_BASELINE_BYTES) {
+        docBaselines.push({
+          feature_id: featureId,
+          file_path: target.relPath,
+          doc_kind: target.kind,
+          raw_sha256: analyzed.analysis.raw_sha256,
+          normative_sha256: analyzed.analysis.normative_sha256,
+          context_sha256: analyzed.analysis.context_sha256,
+          baseline_text: text,
+          updated_at: now,
+        });
+      }
+    } catch {
+      // Non-fatal: omitting an unreadable file keeps strict raw SHA staleness fallback active.
+    }
+  }
+
+  return { mdSnapshots, docBaselines };
+}
+
+async function finalizeEvidence(
+  rootDir: string,
+  evidence: VerificationRunEvidence,
+  depGraph?: Map<string, FeatureDependencyNode>,
+  contract?: FeatureContract,
+  domainPaths: string[] = [],
+): Promise<VerificationRunEvidence> {
   evidence.completed_at = new Date().toISOString();
   evidence.evidence_persisted = true;
   try {
+    let docBaselines: DocBaselineRecord[] = [];
+    if (evidence.feature_id && evidence.input_snapshot) {
+      try {
+        const { workspaceRoot } = await ensureRunDirectory(rootDir);
+        const contractRelPath = relative(workspaceRoot, resolve(workspaceRoot, evidence.contract_path)).split(sep).join('/');
+        const collected = await collectMdBaselines(
+          workspaceRoot,
+          evidence.feature_id,
+          contractRelPath,
+          domainPaths.map((p) => relative(workspaceRoot, resolve(workspaceRoot, p)).split(sep).join('/')),
+          evidence.input_snapshot,
+          evidence.completed_at,
+        );
+        if (Object.keys(collected.mdSnapshots).length > 0) {
+          evidence.md_snapshots = collected.mdSnapshots;
+        }
+        docBaselines = collected.docBaselines;
+      } catch {
+        // Non-fatal: raw input_snapshot remains the baseline.
+      }
+    }
+
+    evidence.reason_codes = [...new Set(evidence.reason_codes)];
     await writeEvidence(rootDir, evidence);
+    try {
+      const { workspaceRoot } = await ensureRunDirectory(rootDir);
+      await indexVerificationEvidence(workspaceRoot, evidence, depGraph, contract, domainPaths, docBaselines);
+    } catch (error) {
+      evidence.diagnostics = [...(evidence.diagnostics ?? []), { code: 'INDEX_SYNC_FAILED',
+        message: error instanceof Error ? error.message.slice(0, 1_000) : 'SQLite projection could not be updated.' }];
+    }
   } catch (error) {
     evidence.evidence_persisted = false;
     evidence.reason_codes = [...new Set<AssessmentReasonCode>([...evidence.reason_codes, 'EVIDENCE_WRITE_FAILED'])];
@@ -313,6 +325,7 @@ export async function runVerification(
   const junitRelativePath = `.verity/runs/${executionId}.junit.xml`;
   const startedAt = new Date().toISOString();
   const base: VerificationRunEvidence = {
+    evidence_schema: EVIDENCE_SCHEMA,
     execution_id: executionId,
     contract_path: contractPath,
     started_at: startedAt,
@@ -359,17 +372,22 @@ export async function runVerification(
   }
   const contractCompleteness = inspectContractCompleteness(contract);
   base.feature_id = contract.feature_id;
+  base.evidence_path = `.verity/runs/${featureEvidencePrefix(contract.feature_id)}${executionId}.json`;
   base.contract_revision = contract.revision;
   const contractRelativePath = relative(workspaceRoot, contractAbsolutePath).split(sep).join('/');
   const catalog = await readContractCatalog(workspaceRoot);
-  let snapshotPaths = [...new Set([
-    contractRelativePath,
-    '.verity/config.json',
-    ...contract.implementation.key_files,
-    ...contract.implementation.test_files,
-    ...domainInputPaths(contract, catalog),
-  ])].sort();
+  const initialScope = await buildVerificationInputs(workspaceRoot, contractAbsolutePath, contract, catalog);
+  const depGraph = initialScope.graph.nodes;
+  const domainPaths = initialScope.domainPaths;
+  let snapshotPaths = initialScope.paths;
+  base.dependency_diagnostics = initialScope.graph.diagnostics;
+  base.dependency_files = [...depGraph.values()].filter((node) => node.role === 'transitive_dep')
+    .map((node) => ({ path: node.file_path, imported_by: node.imported_by, hop: node.hop_distance }));
   const before = await captureInputs(workspaceRoot, snapshotPaths);
+  if (initialScope.graph.diagnostics.some((item) => item.blocking)) {
+    before.complete = false;
+    base.reason_codes.push('DISCOVERY_INCOMPLETE');
+  }
   const contractDigest = digest(contractBytes);
   if (before.digests[contractRelativePath] !== contractDigest) {
     before.complete = false;
@@ -380,7 +398,7 @@ export async function runVerification(
     base.reason_codes.push('CONTRACT_INCOMPLETE');
     base.input_snapshot = makeInputSnapshot(snapshotPaths, before, before);
     if (!base.input_snapshot.complete) base.reason_codes.push('DISCOVERY_INCOMPLETE');
-    return finalizeEvidence(rootDir, base);
+    return finalizeEvidence(rootDir, base, depGraph, contract, domainPaths);
   }
 
   const hasUnsupportedRequiredVerifier = contract.verifications.some((verification) => verification.required && verification.kind !== 'junit');
@@ -399,14 +417,11 @@ export async function runVerification(
     base.input_snapshot = makeInputSnapshot(snapshotPaths, before, after);
     if (!base.input_snapshot.complete) base.reason_codes.push('DISCOVERY_INCOMPLETE');
     if (base.input_snapshot.changed_paths.length) base.reason_codes.push('INPUT_CHANGED_DURING_RUN');
-    return finalizeEvidence(rootDir, base);
+    return finalizeEvidence(rootDir, base, depGraph, contract, domainPaths);
   }
 
-  const runtimePaths = [...new Set([
-    ...await optionalRuntimeInputs(workspaceRoot, runner.cwd),
-    ...await commandCheckInputPaths(workspaceRoot, settings.checks),
-    ...(await Promise.all(settings.checks.map((check) => optionalRuntimeInputs(workspaceRoot, check.cwd)))).flat(),
-  ])].filter((path) => !snapshotPaths.includes(path));
+  const runtimeScope = await buildVerificationInputs(workspaceRoot, contractAbsolutePath, contract, catalog, settings);
+  const runtimePaths = runtimeScope.paths.filter((path) => !snapshotPaths.includes(path));
   if (runtimePaths.length > 0) {
     const runtimeBefore = await captureInputs(workspaceRoot, runtimePaths);
     snapshotPaths = [...new Set([...snapshotPaths, ...runtimePaths])].sort();
@@ -416,6 +431,7 @@ export async function runVerification(
   }
 
   base.runner_config_sha256 = runner.config_sha256;
+  base.execution_context = executionContext(settings);
   base.runner_version = runner.version ?? null;
   base.runner_version_source = runner.version ? 'config_declared' : 'not_captured';
   base.runner_command = safeCommand(materializeRunnerCommand(runner.command, junitRelativePath), { ...process.env as Record<string, string>, ...runner.env });
@@ -428,7 +444,7 @@ export async function runVerification(
     base.reason_codes.push('EVIDENCE_WRITE_FAILED');
     setFailure(base, { kind: 'IO', message: error instanceof Error ? error.message : 'Run directory is unavailable.', path: '.verity/runs' });
     base.input_snapshot = makeInputSnapshot(snapshotPaths, before, await captureInputs(workspaceRoot, snapshotPaths));
-    return finalizeEvidence(rootDir, base);
+    return finalizeEvidence(rootDir, base, depGraph, contract, domainPaths);
   }
 
   base.checks = await runCommandChecks(workspaceRoot, settings.checks, options.signal);
@@ -439,7 +455,13 @@ export async function runVerification(
   if (checkUnknown) base.reason_codes.push('REQUIRED_CHECK_UNKNOWN');
   for (const check of requiredChecks.filter((check) => check.status !== 'PASS')) base.reason_codes.push(...check.reason_codes);
   const captureAfter = async (): Promise<VerificationInputSnapshot> => {
-    const currentPaths = [...new Set([...snapshotPaths, ...await commandCheckInputPaths(workspaceRoot, settings.checks)])].sort();
+    if (!sameExecutionContext(base.execution_context, executionContext(settings))) {
+      before.complete = false;
+      base.reason_codes.push('INPUT_CHANGED_DURING_RUN');
+    }
+    const currentScope = await buildVerificationInputs(workspaceRoot, contractAbsolutePath, contract, catalog, settings);
+    if (currentScope.graph.diagnostics.some((item) => item.blocking)) before.complete = false;
+    const currentPaths = [...new Set([...snapshotPaths, ...currentScope.paths])].sort();
     return makeInputSnapshot(currentPaths, before, await captureInputs(workspaceRoot, currentPaths));
   };
 
@@ -458,7 +480,7 @@ export async function runVerification(
     base.reason_codes.push('RUNNER_START_FAILED');
     setFailure(base, { kind: 'INFRASTRUCTURE', message: redactKnownSecrets(error instanceof Error ? error.message : 'Unable to start runner.', { ...process.env as Record<string, string>, ...runner.env }).slice(0, 1_000) });
     base.input_snapshot = await captureAfter();
-    return finalizeEvidence(rootDir, base);
+    return finalizeEvidence(rootDir, base, depGraph, contract, domainPaths);
   }
 
   base.input_snapshot = await captureAfter();
@@ -467,7 +489,7 @@ export async function runVerification(
   if (processResult.termination_reason) {
     base.reason_codes.push(processResult.termination_reason === 'timeout' ? 'RUNNER_TIMED_OUT' : 'RUNNER_CANCELLED');
     setFailure(base, { kind: 'INFRASTRUCTURE', message: processResult.termination_reason === 'timeout' ? 'Runner exceeded its configured deadline.' : 'Runner execution was cancelled.' });
-    return finalizeEvidence(rootDir, base);
+    return finalizeEvidence(rootDir, base, depGraph, contract, domainPaths);
   }
   if (processResult.signal_code) base.reason_codes.push('RUNNER_SIGNALLED');
 
@@ -480,7 +502,7 @@ export async function runVerification(
     base.reason_codes.push(missing ? 'JUNIT_REPORT_MISSING' : 'JUNIT_REPORT_INVALID');
     if (processResult.exit_code !== 0) base.reason_codes.push('RUNNER_NONZERO_EXIT');
     setFailure(base, { kind: missing ? 'INFRASTRUCTURE' : 'IO', message: error instanceof Error ? error.message.slice(0, 1_000) : 'JUnit report could not be read.', path: junitRelativePath });
-    return finalizeEvidence(rootDir, base);
+    return finalizeEvidence(rootDir, base, depGraph, contract, domainPaths);
   }
 
   const activeEnvironment = { ...process.env as Record<string, string>, ...runner.env };
@@ -503,5 +525,5 @@ export async function runVerification(
       : 'UNKNOWN';
   base.status = base.business_status === 'FAIL' || checkFailure ? 'FAIL'
     : base.business_status === 'PASS' && !checkUnknown ? 'PASS' : 'UNKNOWN';
-  return finalizeEvidence(rootDir, base);
+  return finalizeEvidence(rootDir, base, depGraph, contract, domainPaths);
 }

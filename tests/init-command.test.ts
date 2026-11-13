@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { runInitCommand } from '../src/cli/commands/init';
+import {
+  detectExistingHarnesses,
+  formatInitSummary,
+  parseHarnessChoice,
+  runInitCommand,
+} from '../src/cli/commands/init';
 import { findTool } from '../src/mcp/tools';
 
 const cliEntry = resolve(import.meta.dir, '../src/cli/index.ts');
@@ -85,18 +90,21 @@ describe('contract initialization', () => {
     expect(readFileSync(join(root, 'AGENTS.md'), 'utf8')).toBe(installed);
   });
 
-  it('installs the skill through plain CLI init and default MCP init', async () => {
-    for (const surface of ['cli', 'mcp']) {
+  it('installs the skill through plain CLI init and core API', async () => {
+    for (const surface of ['cli', 'core'] as const) {
       const root = mkdtempSync(join(tmpdir(), 'verity-init-surface-'));
       roots.push(root);
       if (surface === 'cli') {
         const result = Bun.spawnSync([process.execPath, cliEntry, 'init'], { cwd: root });
         expect(result.exitCode).toBe(0);
-        expect(JSON.parse(result.stdout.toString()).skillsInstalled).toBe(true);
+        const parsed = JSON.parse(result.stdout.toString());
+        expect(parsed.skillsInstalled).toBe(true);
+        expect(parsed.recommendedPrompt).toContain('verity_discover');
+        expect(parsed.recommendedPrompt).toContain('.verity/config.json');
       } else {
-        const result = await findTool('verity_init')!.handler({ cwd: root });
-        expect(result.isError).toBeUndefined();
-        expect(JSON.parse(result.content[0].text).result.skillsInstalled).toBe(true);
+        const result = await runInitCommand({ cwd: root });
+        expect(result.skillsInstalled).toBe(true);
+        expect(result.recommendedPrompt).toContain('verity_discover');
       }
       expect(existsSync(join(root, '.agents/skills/feature-contract/assets/domain-template.md'))).toBe(true);
     }
@@ -112,25 +120,38 @@ describe('contract initialization', () => {
   });
 
   it('installs only the selected target using shared skill content and preserves reruns', async () => {
+    const expectedLayout: Record<string, { baseDir: string; instructions: string; mcpConfig: string }> = {
+      agents: { baseDir: '.agents', instructions: 'AGENTS.md', mcpConfig: '.agents/mcp.json' },
+      'claude-code': { baseDir: '.claude', instructions: 'CLAUDE.md', mcpConfig: '.mcp.json' },
+      codex: { baseDir: '.codex', instructions: 'AGENTS.md', mcpConfig: '.codex/config.toml' },
+      opencode: { baseDir: 'opencode', instructions: 'AGENTS.md', mcpConfig: 'opencode.json' },
+      antigravity: { baseDir: '.gemini', instructions: 'AGENTS.md', mcpConfig: '.gemini/mcp_config.json' },
+    };
     for (const agent of ['agents', 'claude-code', 'codex', 'opencode', 'antigravity'] as const) {
       const root = mkdtempSync(join(tmpdir(), 'verity-init-agent-'));
       roots.push(root);
       const cli = Bun.spawnSync([process.execPath, cliEntry, 'init', '--agent', agent], { cwd: root });
       expect(cli.exitCode).toBe(0);
       const result = JSON.parse(cli.stdout.toString());
-      const skillDir = agent === 'claude-code' ? '.claude/skills/feature-contract' : '.agents/skills/feature-contract';
-      const instructions = agent === 'claude-code' ? 'CLAUDE.md' : 'AGENTS.md';
+      const layout = expectedLayout[agent]!;
+      const skillDir = `${layout.baseDir}/skills/feature-contract`;
+      const useVerityDir = `${layout.baseDir}/skills/use-verity`;
+      const instructions = layout.instructions;
       expect(result.agent).toBe(agent);
       expect(result.skillDirectory).toBe(skillDir);
+      expect(result.mcpConfigPath).toBe(layout.mcpConfig);
+      expect(result.mcpConfigUpdated).toBe(true);
+      expect(existsSync(join(root, layout.mcpConfig))).toBe(true);
       expect(readFileSync(join(root, skillDir, 'SKILL.md'), 'utf8')).toBe(readFileSync(resolve(import.meta.dir, '../templates/skills/feature-contract/SKILL.md'), 'utf8'));
+      expect(readFileSync(join(root, useVerityDir, 'SKILL.md'), 'utf8')).toBe(readFileSync(resolve(import.meta.dir, '../templates/skills/use-verity/SKILL.md'), 'utf8'));
       expect(existsSync(join(root, skillDir, 'assets/domain-template.md'))).toBe(true);
       expect(existsSync(join(root, instructions))).toBe(true);
       expect(existsSync(join(root, agent === 'claude-code' ? '.agents' : '.claude'))).toBe(false);
-      expect(readFileSync(join(root, '.gitignore'), 'utf8')).toBe('.verity/runs/\n');
-      const repeated = await findTool('verity_init')!.handler({ cwd: root, agent });
-      expect(repeated.isError).toBeUndefined();
-      expect(JSON.parse(repeated.content[0].text).result.skillsInstalled).toBe(false);
-      expect(JSON.parse(repeated.content[0].text).result.instructionsInstalled).toBe(false);
+      expect(readFileSync(join(root, '.gitignore'), 'utf8')).toBe('.verity/runs/\n.verity/verity.db\n.verity/verity.db-wal\n.verity/verity.db-shm\n');
+      const repeated = await runInitCommand({ cwd: root, agent });
+      expect(repeated.skillsInstalled).toBe(false);
+      expect(repeated.instructionsInstalled).toBe(false);
+      expect(repeated.mcpConfigUpdated).toBe(false);
     }
   });
 
@@ -141,9 +162,45 @@ describe('contract initialization', () => {
       expect(Bun.spawnSync([process.execPath, cliEntry, 'init', ...args], { cwd: root }).exitCode).toBe(1);
       expect(existsSync(join(root, '.verity'))).toBe(false);
     }
-    for (const args of [{ agent: 'cursor' }, { skills: false }, { yes: true }]) {
-      expect((await findTool('verity_init')!.handler({ cwd: root, ...args })).isError).toBe(true);
-      expect(existsSync(join(root, '.verity'))).toBe(false);
-    }
+  });
+
+  it('skips appending .gitignore entries when git check-ignore already covers them', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'verity-init-gitignore-'));
+    roots.push(root);
+    Bun.spawnSync(['git', 'init'], { cwd: root, stdout: 'ignore', stderr: 'ignore' });
+    writeFileSync(join(root, '.gitignore'), '.verity/\n');
+    const result = await runInitCommand({ cwd: root });
+    expect(result.gitignoreUpdated).toBe(false);
+    expect(readFileSync(join(root, '.gitignore'), 'utf8')).toBe('.verity/\n');
+  });
+
+  it('supports interactive harness choice parsing, detection, and formatted init summary', async () => {
+    expect(parseHarnessChoice('1')).toBe('agents');
+    expect(parseHarnessChoice('2')).toBe('claude-code');
+    expect(parseHarnessChoice('claude')).toBe('claude-code');
+    expect(parseHarnessChoice('5')).toBe('antigravity');
+    expect(() => parseHarnessChoice('99')).toThrow('Unsupported agent');
+
+    const root = mkdtempSync(join(tmpdir(), 'verity-init-summary-'));
+    roots.push(root);
+    writeFileSync(join(root, 'CLAUDE.md'), '# Claude\n');
+    expect(detectExistingHarnesses(root)).toContain('claude-code');
+
+    const result = await runInitCommand({ cwd: root, agent: 'claude-code' });
+    const summary = formatInitSummary(root, result);
+    expect(summary).toContain('verity init v');
+    expect(summary).toContain('AI Harness:');
+    expect(summary).toContain('claude-code');
+    expect(summary).toContain('Tip — Paste this prompt to Claude Code');
+    expect(summary).toContain('verity_discover');
+
+    const rerunSummary = formatInitSummary(root, { ...result, recommendedPrompt: undefined });
+    expect(rerunSummary).toContain('Tip — Paste this prompt to Claude Code');
+    expect(rerunSummary).toContain('verity_discover');
+    expect(rerunSummary).toContain('.verity/config.json');
+
+    const generalSummary = formatInitSummary(root, { ...result, agent: 'agents' });
+    expect(generalSummary).toContain('Tip — Paste this prompt to your AI Agent Harness:');
+    expect(generalSummary).not.toContain('to .agents (General)');
   });
 });

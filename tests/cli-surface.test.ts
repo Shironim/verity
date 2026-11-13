@@ -32,4 +32,19 @@ describe('verification CLI surface', () => {
       expect(result.stderr.toString()).toContain('Unknown init options');
     }
   });
+
+  it('supports per-command help and flexible flag ordering', () => {
+    for (const args of [
+      ['discover', '--help'],
+      ['help', 'contract'],
+      ['init', '-h'],
+    ]) {
+      const result = Bun.spawnSync([process.execPath, entry, ...args]);
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.toString()).toContain('Usage:');
+    }
+
+    const badDiscoverFlag = Bun.spawnSync([process.execPath, entry, 'discover', '--unknown-flag']);
+    expect(badDiscoverFlag.exitCode).toBe(1);
+  });
 });

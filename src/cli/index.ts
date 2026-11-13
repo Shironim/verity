@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { runMcpCommand } from './commands/mcp';
-import { runInitCommand } from './commands/init';
+import { handleInitCliCommand } from './commands/init';
 import type { AgentTarget } from '../core/init';
 import { runContractCheckCommand } from './commands/contract';
 import { runVerifyCommand } from './commands/verify';
@@ -9,135 +9,146 @@ import { runGateCommand } from './commands/gate';
 import { runSourceInspectCommand } from './commands/source';
 import packageMetadata from '../../package.json';
 import { AdapterInputError, toAdapterErrorReport } from '../core/adapter-error';
+import {
+  hasDisallowedFlags,
+  parseArgs,
+  parsePositiveIntFlag,
+  parseStringFlag,
+  parseStringList,
+} from './arguments';
+import { printCommandHelp, printRootHelp } from './help';
 
-const args = process.argv.slice(2);
-const command = args[0];
-
-function printHelp() {
-  console.log(`
-Verity — Cross-Language Verification Engine
-
-Usage:
-  verity init [--agent agents|claude-code|codex|opencode|antigravity]
-    Create feature/domain templates, agent instructions, and the feature-contract skill.
-    Default: agents. Existing files are preserved; no runner or client config is written.
-
-  verity contract check <feature-file.md> [--json]
-    Check contract structure and verification relationships without executing tests.
-
-  verity verify <feature-file.md>
-    Execute configured command checks and business tests; record fresh evidence.
-
-  verity source inspect <source-file>
-    Inspect available Tree-sitter symbols, relations, and support limits.
-
-  verity discover [root]
-    Inventory project context and tests together without executing project commands.
-
-  verity gate evaluate <feature-file.md>
-    Evaluate current contract obligations against fresh persisted evidence.
-
-  verity mcp
-    Start the MCP server over stdio.
-
-Options:
-  --help, -h       Show this help
-  --version, -v    Show the package version
-`);
+function failInput(message: string): never {
+  console.error(JSON.stringify(toAdapterErrorReport(new AdapterInputError(message))));
+  process.exit(1);
 }
 
-async function main() {
-  if (!command || command === '--help' || command === '-h' || command === 'help') {
-    printHelp();
-    return;
-  }
+async function main(): Promise<void> {
+  const { flags, duplicateFlags, positional } = parseArgs(process.argv.slice(2));
+  const command = positional[0];
 
-  if (command === '--version' || command === '-v') {
+  if (flags.version) {
     console.log(`verity v${packageMetadata.version}`);
     return;
   }
 
-  if (command === 'init') {
-    if (args.length !== 1 && !(args.length === 3 && args[1] === '--agent' && args[2])) {
-      throw new AdapterInputError('Unknown init options. Usage: verity init [--agent agents|claude-code|codex|opencode|antigravity]');
-    }
-    const result = await runInitCommand({
-      agent: args[2] as AgentTarget | undefined,
-    });
-    console.log(JSON.stringify(result, null, 2));
-    return;
-  }
-
-  if (command === 'mcp') {
-    await runMcpCommand();
-    return;
-  }
-
-  if (command === 'contract') {
-    const subcommand = args[1];
-    const filePath = args[2];
-    const extraArgs = args.slice(3).filter((arg) => arg !== '--json');
-    if (subcommand !== 'check' || !filePath || extraArgs.length > 0 || args.slice(3).filter((arg) => arg === '--json').length > 1) {
-      console.error(JSON.stringify(toAdapterErrorReport(new AdapterInputError('Usage: verity contract check <feature-file.md> [--json]'))));
-      process.exitCode = 1;
+  if (flags.help || !command || command === 'help') {
+    const helpTarget = command === 'help' ? positional[1] : command;
+    if (helpTarget && printCommandHelp(helpTarget)) {
       return;
     }
-    runContractCheckCommand(filePath, { json: args.includes('--json') });
+    printRootHelp();
     return;
   }
 
-  if (command === 'verify') {
-    const filePath = args[1];
-    if (!filePath || args.length > 2) {
-      console.error(JSON.stringify(toAdapterErrorReport(new AdapterInputError('Usage: verity verify <feature-file.md>'))));
-      process.exitCode = 1;
+  switch (command) {
+    case 'init': {
+      const badFlag = hasDisallowedFlags(flags, new Set(['agent', 'path', 'p', 'json', 'help', 'h']));
+      if (badFlag || duplicateFlags.size > 0 || positional.length > 2) {
+        throw new AdapterInputError('Unknown init options. Usage: verity init [--agent agents|claude-code|codex|opencode|antigravity] [-p, --path <dir>] [--json]');
+      }
+      if ('agent' in flags && !parseStringFlag(flags.agent)) {
+        throw new AdapterInputError('Unknown init options. Flag --agent requires a non-empty target.');
+      }
+      const cwd = positional[1] ?? parseStringFlag(flags.path);
+      if (('path' in flags || 'p' in flags) && !parseStringFlag(flags.path)) {
+        throw new AdapterInputError('Unknown init options. Flag --path requires a non-empty directory.');
+      }
+      await handleInitCliCommand({
+        cwd,
+        agent: parseStringFlag(flags.agent) as AgentTarget | undefined,
+        json: Boolean(flags.json),
+      });
       return;
     }
-    await runVerifyCommand(filePath);
-    return;
-  }
 
-  if (command === 'source') {
-    const subcommand = args[1];
-    const filePath = args[2];
-    if (subcommand !== 'inspect' || !filePath || args.length > 3) {
-      console.error(JSON.stringify(toAdapterErrorReport(new AdapterInputError('Usage: verity source inspect <source-file>'))));
-      process.exitCode = 1;
+    case 'mcp':
+    case 'serve': {
+      const badFlag = hasDisallowedFlags(flags, new Set(['help', 'h']));
+      if (badFlag || positional.length > 1) {
+        failInput('Usage: verity mcp');
+      }
+      await runMcpCommand();
       return;
     }
-    await runSourceInspectCommand(filePath);
-    return;
-  }
 
-  if (command === 'discover') {
-    const rootDir = args[1] || process.cwd();
-    if (args.length > 2 || rootDir.startsWith('-')) {
-      console.error(JSON.stringify(toAdapterErrorReport(new AdapterInputError('Usage: verity discover [root]'))));
-      process.exitCode = 1;
+    case 'contract': {
+      const badFlag = hasDisallowedFlags(flags, new Set(['json', 'help', 'h']));
+      const subcommand = positional[1];
+      const filePath = positional[2];
+      if (badFlag || subcommand !== 'check' || !filePath || positional.length > 3) {
+        failInput('Usage: verity contract check <feature-file.md> [--json]');
+      }
+      await runContractCheckCommand(filePath, { json: Boolean(flags.json) });
       return;
     }
-    await runDiscoveryCommand(rootDir);
-    return;
-  }
 
-  if (command === 'gate') {
-    const subcommand = args[1];
-    const filePath = args[2];
-    if (subcommand !== 'evaluate' || !filePath || args.length > 3) {
-      console.error(JSON.stringify(toAdapterErrorReport(new AdapterInputError('Usage: verity gate evaluate <feature-file.md>'))));
-      process.exitCode = 1;
+    case 'verify': {
+      const badFlag = hasDisallowedFlags(flags, new Set(['json', 'help', 'h']));
+      const filePath = positional[1];
+      if (badFlag || !filePath || positional.length > 2) {
+        failInput('Usage: verity verify <feature-file.md> [--json]');
+      }
+      await runVerifyCommand(filePath);
       return;
     }
-    await runGateCommand(filePath);
-    return;
-  }
 
-  console.error(JSON.stringify(toAdapterErrorReport(new AdapterInputError(`Error: Perintah '${command}' tidak dikenali.`))));
-  printHelp();
-  process.exit(1);
+    case 'source': {
+      const badFlag = hasDisallowedFlags(flags, new Set(['json', 'help', 'h']));
+      const subcommand = positional[1];
+      const filePath = positional[2];
+      if (badFlag || subcommand !== 'inspect' || !filePath || positional.length > 3) {
+        failInput('Usage: verity source inspect <source-file> [--json]');
+      }
+      await runSourceInspectCommand(filePath);
+      return;
+    }
+
+    case 'discover': {
+      const badFlag = hasDisallowedFlags(
+        flags,
+        new Set(['json', 'path', 'p', 'ignore', 'max-files', 'maxFiles', 'gitignore', 'no-gitignore', 'noGitignore', 'help', 'h']),
+      );
+      if (badFlag || positional.length > 2) {
+        failInput('Usage: verity discover [root] [-p, --path <dir>] [--ignore <patterns>] [--max-files <n>] [--no-gitignore] [--json]');
+      }
+      if (('path' in flags || 'p' in flags) && !parseStringFlag(flags.path)) {
+        failInput('Flag --path requires a non-empty directory.');
+      }
+      const rootDir = positional[1] ?? parseStringFlag(flags.path) ?? process.cwd();
+      const ignorePatterns = parseStringList(flags.ignore);
+      const maxFiles = parsePositiveIntFlag(flags['max-files'] ?? flags.maxFiles, 'max-files');
+      const respectGitignore = flags.gitignore === false || flags['no-gitignore'] === true ? false : undefined;
+      await runDiscoveryCommand(rootDir, {
+        ...(ignorePatterns ? { ignore_patterns: ignorePatterns } : {}),
+        ...(maxFiles !== undefined ? { max_files: maxFiles } : {}),
+        ...(respectGitignore !== undefined ? { respect_gitignore: respectGitignore } : {}),
+      });
+      return;
+    }
+
+    case 'gate': {
+      const badFlag = hasDisallowedFlags(flags, new Set(['json', 'help', 'h']));
+      const subcommand = positional[1];
+      const filePath = positional[2];
+      if (badFlag || subcommand !== 'evaluate' || !filePath || positional.length > 3) {
+        failInput('Usage: verity gate evaluate <feature-file.md> [--json]');
+      }
+      await runGateCommand(filePath);
+      return;
+    }
+
+    default: {
+      console.error(JSON.stringify(toAdapterErrorReport(new AdapterInputError(`Error: Perintah '${command}' tidak dikenali.`))));
+      printRootHelp();
+      process.exit(1);
+    }
+  }
 }
 
-main().catch((err) => {
-  console.error(JSON.stringify(toAdapterErrorReport(err)));
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error(JSON.stringify(toAdapterErrorReport(err)));
+    process.exit(1);
+  });
+}

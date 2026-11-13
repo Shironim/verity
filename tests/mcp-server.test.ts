@@ -6,28 +6,28 @@ import { fileURLToPath } from 'node:url';
 describe('verification MCP surface', () => {
   it('registers only the current product tools', () => {
     expect(VERITY_TOOLS.map((tool) => tool.name).sort()).toEqual([
-      'verity_contract_check', 'verity_discover', 'verity_gate_evaluate', 'verity_init',
-      'verity_scaffold_contract', 'verity_source_inspect', 'verity_verify',
+      'verity_check', 'verity_discover', 'verity_verify',
     ]);
     expect(createMcpServer()).toBeDefined();
-    for (const name of ['verity_project_discover', 'verity_test_discover', 'verity_check', 'verity_link', 'verity_status', 'verity_diff', 'verity_reconcile_diff', 'verity_preflight', 'verity_sync_manifest', 'verity_find', 'unknown_tool']) {
+    for (const name of [
+      'verity_contract_check', 'verity_gate_evaluate', 'verity_init', 'verity_source_inspect', 'verity_scaffold_contract',
+      'verity_project_discover', 'verity_test_discover', 'verity_link', 'verity_status',
+      'verity_diff', 'verity_reconcile_diff', 'verity_preflight', 'verity_sync_manifest', 'verity_find', 'unknown_tool',
+    ]) {
       expect(findTool(name)).toBeUndefined();
     }
-    expect(findTool('verity_contract_check')?.inputSchema.required).toEqual(['filePath']);
-    expect(findTool('verity_init')?.inputSchema.properties).not.toHaveProperty('hook');
-    expect(findTool('verity_init')?.inputSchema.properties).not.toHaveProperty('agentHooks');
+    expect(findTool('verity_check')?.inputSchema.required).toEqual(['filePath']);
   });
 
-  it('returns explicit errors for missing contracts and invalid source input', async () => {
-    const contract = await findTool('verity_contract_check')!.handler({ filePath: '' });
+  it('returns explicit errors for missing contracts and malformed arguments', async () => {
+    const contract = await findTool('verity_check')!.handler({ filePath: '' });
     expect(contract.isError).toBe(true);
-    const source = await findTool('verity_source_inspect')!.handler({ filePath: '' });
-    expect(source.isError).toBe(true);
-    const malformed = await findTool('verity_contract_check')!.handler({ filePath: { nested: 'path' } });
+    const malformed = await findTool('verity_check')!.handler({ filePath: { nested: 'path' } });
     expect(malformed.isError).toBe(true);
     expect(malformed.content[0].text).toContain("Argument 'filePath' must be a non-empty string.");
-    const invalidInit = await findTool('verity_init')!.handler({ cwd: '.', agent: 'cursor' });
-    expect(invalidInit.isError).toBe(true);
+    const malformedFilter = await findTool('verity_discover')!.handler({ featureId: '' });
+    expect(malformedFilter.isError).toBe(true);
+    expect(malformedFilter.content[0].text).toContain("Argument 'featureId' must be a non-empty string.");
   });
 
   it('keeps stdio stdout parseable as JSON-RPC and sends startup diagnostics to stderr', async () => {

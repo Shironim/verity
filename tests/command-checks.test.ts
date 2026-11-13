@@ -53,8 +53,8 @@ describe('command checks and business verification', () => {
     const output = Bun.spawnSync([process.execPath, cli, 'gate', 'evaluate', contract], { cwd: root });
     expect(output.exitCode).toBe(1);
     expect(JSON.parse(output.stdout.toString())).toEqual(core);
-    const mcp = await findTool('verity_gate_evaluate')!.handler({ filePath: contract, rootDir: root });
-    expect(JSON.parse(mcp.content[0].text)).toEqual(core);
+    const mcp = await findTool('verity_check')!.handler({ filePath: contract, rootDir: root });
+    expect(JSON.parse(mcp.content[0].text)).toMatchObject(core);
   });
 
   it('keeps required startup failures and timeouts UNKNOWN without erasing passed business results', async () => {

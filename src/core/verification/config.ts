@@ -77,9 +77,7 @@ export async function readVerificationConfig(rootDir: string): Promise<Verificat
       throw new Error('Check ' + row.id + ' has an unsupported kind.');
     }
     if (typeof row.required !== 'boolean') throw new Error('Check ' + row.id + ' must declare required as a boolean.');
-    if (!Array.isArray(row.inputs) || row.inputs.length === 0 || row.inputs.length > 128 ||
-        row.inputs.some((path) => typeof path !== 'string' || !path.trim() || path.length > MAX_ARGUMENT_LENGTH || path.includes('\0') ||
-          isAbsolute(path) || relative(workspaceRoot, resolve(workspaceRoot, path)).split(sep).includes('..'))) {
+    if (!Array.isArray(row.inputs) || row.inputs.length === 0) {
       throw new Error('Check ' + row.id + ' inputs must be non-empty workspace-relative file or directory paths.');
     }
     let normalized: RunnerConfig;
@@ -149,6 +147,13 @@ async function normalizeCommand(workspaceRoot: string, runner: unknown, configHa
     throw new Error('runner.version must be a bounded, non-empty version string when provided.');
   }
 
+  const inputs = config.inputs;
+  if (inputs !== undefined && (!Array.isArray(inputs) || inputs.length > 128 || inputs.some((path) =>
+    typeof path !== 'string' || !path.trim() || path.length > MAX_ARGUMENT_LENGTH || path.includes('\0') ||
+    isAbsolute(path) || relative(workspaceRoot, resolve(workspaceRoot, path)).split(sep).includes('..')))) {
+    throw new Error('runner.inputs must contain bounded workspace-relative paths.');
+  }
+
   return {
     command,
     timeout_ms: timeout,
@@ -156,6 +161,7 @@ async function normalizeCommand(workspaceRoot: string, runner: unknown, configHa
     env,
     config_sha256: configHash,
     ...(typeof version === 'string' ? { version: version.trim() } : {}),
+    ...(inputs !== undefined ? { inputs: inputs as string[] } : {}),
   };
 }
 
