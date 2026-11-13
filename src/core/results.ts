@@ -1,5 +1,6 @@
 /** Stable reason codes shared by contract, discovery, execution, and gate reports. */
 export type AssessmentReasonCode =
+  | 'DECLARATION_MISSING'
   | 'DUPLICATE_ID'
   | 'NO_INVARIANTS'
   | 'INVARIANT_WITHOUT_REQUIREMENT'
@@ -50,6 +51,10 @@ export type AssessmentReasonCode =
   | 'VERIFIER_NOT_RUN'
   | 'EVIDENCE_MISSING'
   | 'EVIDENCE_STALE'
+  | 'TRANSITIVE_DEPENDENCY_CHANGED'
+  | 'WEAK_TEST_ORACLE_SUSPECTED'
+  | 'PROSE_CONTEXT_CHANGED'
+  | 'SECTION_NOTES_OUTSIDE_TABLE'
   | 'EVIDENCE_INVALID'
   | 'EXECUTION_UNKNOWN'
   | 'REQUIRED_TEST_FAILED'

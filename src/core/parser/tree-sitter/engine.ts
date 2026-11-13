@@ -1,3 +1,4 @@
+import { moduleCandidates } from '../module-resolution';
 import Parser from 'web-tree-sitter';
 import { readFile, realpath } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -274,9 +275,17 @@ function moduleMetadata(root: Parser.SyntaxNode, symbols: SourceSymbol[]): Pick<
     if (statement.type === 'import_statement') {
       const source = stringValue(statement.childForFieldName('source'));
       const clause = statement.namedChildren.find((child) => child.type === 'import_clause');
-      if (!source || !clause) continue;
+      if (!source) continue;
+      if (!clause) {
+        imports.push({ source, imported_name: '*', local_name: '', shadowed: false });
+        continue;
+      }
       for (const child of clause.namedChildren) {
         if (child.type === 'identifier') imports.push({ source, imported_name: 'default', local_name: child.text, shadowed: false });
+        if (child.type === 'namespace_import') {
+          const local = child.namedChildren.at(-1);
+          if (local) imports.push({ source, imported_name: '*', local_name: local.text, shadowed: false });
+        }
         if (child.type === 'named_imports') {
           for (const specifier of child.namedChildren.filter((item) => item.type === 'import_specifier')) {
             const imported = specifier.childForFieldName('name');
@@ -297,7 +306,11 @@ function moduleMetadata(root: Parser.SyntaxNode, symbols: SourceSymbol[]): Pick<
       }
       continue;
     }
-    if (statement.childForFieldName('source')) continue;
+    const reexportSource = stringValue(statement.childForFieldName('source'));
+    if (reexportSource) {
+      imports.push({ source: reexportSource, imported_name: '*', local_name: '', shadowed: false });
+      continue;
+    }
     for (const clause of statement.namedChildren.filter((item) => item.type === 'export_clause')) {
       for (const specifier of clause.namedChildren.filter((item) => item.type === 'export_specifier')) {
         const exported = specifier.childForFieldName('alias') ?? specifier.childForFieldName('name');
@@ -307,21 +320,24 @@ function moduleMetadata(root: Parser.SyntaxNode, symbols: SourceSymbol[]): Pick<
       }
     }
   }
+  const visitDynamicCalls = (node: Parser.SyntaxNode): void => {
+    if (node.type === 'call_expression') {
+      const fn = node.childForFieldName('function');
+      if (fn && (fn.type === 'import' || (fn.type === 'identifier' && fn.text === 'require'))) {
+        const firstArg = node.childForFieldName('arguments')?.namedChildren[0];
+        const source = stringValue(firstArg ?? null);
+        if (source && !imports.some((item) => item.source === source && item.local_name === '')) {
+          imports.push({ source, imported_name: '*', local_name: '', shadowed: false });
+        }
+      }
+    }
+    for (const child of node.namedChildren) visitDynamicCalls(child);
+  };
+  visitDynamicCalls(root);
   return {
     imports: imports.map((binding) => ({ ...binding, shadowed: shadowedNames.has(binding.local_name) })),
     exports: [...exports].map(([name, symbol_id]) => ({ name, symbol_id })),
   };
-}
-
-function moduleCandidates(importer: string, source: string): string[] {
-  if (!source.startsWith('.')) return [];
-  const target = posix.normalize(posix.join(posix.dirname(importer), source));
-  const extensions = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
-  return [...new Set([
-    target,
-    ...extensions.map((extension) => `${target}${extension}`),
-    ...extensions.map((extension) => `${target}/index${extension}`),
-  ])];
 }
 
 export async function analyzeWorkspaceSources(files: WorkspaceSourceFile[]): Promise<SourceAnalysis[]> {
@@ -331,7 +347,7 @@ export async function analyzeWorkspaceSources(files: WorkspaceSourceFile[]): Pro
     for (const relation of analysis.relations) {
       const binding = analysis.imports.find((item) => item.local_name === relation.target_name && !item.shadowed);
       if (!binding) continue;
-      const modules = moduleCandidates(analysis.file_path, binding.source)
+      const modules = (binding.source.startsWith('.') ? moduleCandidates(posix.normalize(posix.join(posix.dirname(analysis.file_path), binding.source))) : [])
         .map((path) => byPath.get(path)).filter((item): item is SourceAnalysis => !!item);
       const targets = modules.flatMap((module) => {
         const entry = module.exports.find((item) => item.name === binding.imported_name);
@@ -359,7 +375,7 @@ function unsupported(filePath: string, language: string | null, diagnostic: Pars
   };
 }
 
-async function analyzeSourceInternal(filePath: string, content: string, resolveImports = false): Promise<SourceAnalysis> {
+async function analyzeSourceInternal(filePath: string, content: string, resolveImports = false, inspectSyntax?: (root: Parser.SyntaxNode) => void): Promise<SourceAnalysis> {
   const capability = getTreeSitterCapability(filePath);
   if (!capability) return unsupported(filePath, null, {
     code: 'grammar_unsupported',
@@ -377,6 +393,7 @@ async function analyzeSourceInternal(filePath: string, content: string, resolveI
     parser = new Parser();
     parser.setLanguage(language);
     tree = parser.parse(content);
+    inspectSyntax?.(tree.rootNode);
     const pythonAnalysis = capability.extractor === 'python' ? extractPythonAnalysis(filePath, tree.rootNode) : null;
     const polyglotAnalysis = ['go', 'rust', 'php', 'java', 'csharp'].includes(capability.extractor)
       ? extractPolyglotAnalysis(filePath, capability.extractor as 'go' | 'rust' | 'php' | 'java' | 'csharp', tree.rootNode)
@@ -415,6 +432,11 @@ async function analyzeSourceInternal(filePath: string, content: string, resolveI
 
 export async function analyzeSource(filePath: string, content: string): Promise<SourceAnalysis> {
   return analyzeSourceInternal(filePath, content);
+}
+
+/** Inspect syntax within the same bounded parse; nodes must not escape this callback. */
+export async function analyzeSourceWithSyntax(filePath: string, content: string, inspectSyntax: (root: Parser.SyntaxNode) => void): Promise<SourceAnalysis> {
+  return analyzeSourceInternal(filePath, content, false, inspectSyntax);
 }
 
 export async function inspectWorkspaceSource(filePath: string, rootDir: string = process.cwd()): Promise<SourceAnalysis> {

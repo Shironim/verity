@@ -1,4 +1,4 @@
-export { analyzeSource, analyzeWorkspaceSources, inspectWorkspaceSource, loadLanguage } from './engine';
+export { analyzeSource, analyzeSourceWithSyntax, analyzeWorkspaceSources, inspectWorkspaceSource, loadLanguage } from './engine';
 export { getTreeSitterCapability, listTreeSitterCapabilities } from './capabilities';
 export type { TreeSitterCapability } from './capabilities';
 export type {
