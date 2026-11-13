@@ -44,6 +44,8 @@
     "start": "bun run src/cli/index.ts",
     "build": "bun build ./src/cli/index.ts --target bun --outfile ./dist/verity.js --external @modelcontextprotocol/sdk --external web-tree-sitter --external tree-sitter-wasms && bun build ./src/index.ts --target bun --outfile ./dist/index.js --external @modelcontextprotocol/sdk --external web-tree-sitter --external tree-sitter-wasms && bun run scripts/clean-package-types.ts && tsc -p tsconfig.build.json && bun run scripts/fix-declaration-imports.ts",
     "test": "bun test",
+    "test:fast": "bun run scripts/test-fast.ts",
+    "test:e2e": "bun test tests/dogfooding-e2e.test.ts",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "bun run build && bun test",
     "contract": "bun run src/cli/index.ts contract",
@@ -54,6 +56,9 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
+    "mdast-util-from-markdown": "^2.1.0",
+    "mdast-util-gfm": "^3.1.0",
+    "micromark-extension-gfm": "^3.0.0",
     "tree-sitter-wasms": "0.1.13",
     "web-tree-sitter": "0.24.7",
     "yaml": "^2.7.0"
