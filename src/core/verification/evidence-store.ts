@@ -1,141 +1,201 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { link, lstat, open, readdir, realpath, unlink } from 'node:fs/promises';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
-import type { DocumentDiffClassification, DocumentKind, DocumentZoneAnalysis } from '../contracts/diff';
-import type { MdDocumentZoneSnapshot, VerificationRunEvidence } from './types';
-import { EVIDENCE_SCHEMA } from './context';
-import { readBoundedWorkspaceFile } from './inputs';
+import { randomUUID } from 'node:crypto';
+import { link, lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { DriftFinding, LayerResult, UiVerificationTarget } from '../adapters/types';
+import type { NormalizedSpectorEvidence } from '../adapters/spector';
+import type { ChangedFileEntry } from '../git-diff';
+import type { MatchedInvariant } from '../invariants';
+import { withEngineLock } from '../lock';
+import { isWithin, readBoundedWorkspaceFile } from '../workspace-files';
+import type { StackedGateResult, WaiverRecord } from './policy';
 
-export interface LatestEvidenceMdChange {
-  path: string;
-  kind: DocumentKind;
-  classification: DocumentDiffClassification;
-  recorded: MdDocumentZoneSnapshot;
-  current?: DocumentZoneAnalysis;
-  parseError?: string;
+export const RUN_SCHEMA = 'verity.run.v2' as const;
+const MAX_RUN_BYTES = 10_000_000;
+const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+export interface VerityRunRecord {
+  schema: typeof RUN_SCHEMA;
+  run_id: string;
+  verity_version: string;
+  created_at: string;
+  updated_at: string;
+  workspace_root: string;
+  base_ref: string;
+  base_sha: string;
+  candidate: string;
+  candidate_sha: string | null;
+  diff_fingerprint: string;
+  changed_files: ChangedFileEntry[];
+  matched_invariants: MatchedInvariant[];
+  layers: LayerResult[];
+  correlated_findings: DriftFinding[];
+  ui_plan: UiVerificationTarget[];
+  spector_evidence: NormalizedSpectorEvidence[];
+  waivers: WaiverRecord[];
+  gate: StackedGateResult;
+  evidence_path: string;
 }
 
-const MAX_EVIDENCE_BYTES = 10_000_000;
-
-export function featureEvidencePrefix(featureId: string): string {
-  return createHash('sha256').update(featureId).digest('hex').slice(0, 32) + '--';
+export async function ensureRunsDirectory(rootDir: string): Promise<{ workspaceRoot: string; runDirectory: string }> {
+  const workspaceRoot = await realpath(rootDir);
+  const verityDir = resolve(workspaceRoot, '.verity');
+  await mkdir(verityDir, { recursive: true });
+  const verityInfo = await lstat(verityDir);
+  if (verityInfo.isSymbolicLink() || !verityInfo.isDirectory()) {
+    throw new Error('.verity must be a regular, non-symlink directory.');
+  }
+  const runDir = resolve(verityDir, 'runs');
+  await mkdir(runDir, { recursive: true });
+  const runInfo = await lstat(runDir);
+  if (runInfo.isSymbolicLink() || !runInfo.isDirectory()) {
+    throw new Error('.verity/runs must be a regular, non-symlink directory.');
+  }
+  const realRunDir = await realpath(runDir);
+  if (!isWithin(workspaceRoot, realRunDir)) {
+    throw new Error('.verity/runs must stay inside the workspace root.');
+  }
+  return { workspaceRoot, runDirectory: realRunDir };
 }
 
-/** Pending files are never loadable evidence; an exclusive link publishes one complete record. */
-export async function publishEvidence(path: string, evidence: VerificationRunEvidence): Promise<void> {
-  const pending = path + '.' + randomUUID() + '.pending';
+export function validRunRecord(value: unknown): value is VerityRunRecord {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const r = value as VerityRunRecord;
+  if (r.schema !== RUN_SCHEMA) return false;
+  if (typeof r.run_id !== 'string' || !UUID_RE.test(r.run_id)) return false;
+  if (typeof r.diff_fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(r.diff_fingerprint)) return false;
+  if (typeof r.base_sha !== 'string' || !r.base_sha) return false;
+  if (typeof r.candidate !== 'string' || !r.candidate) return false;
+  if (!Array.isArray(r.changed_files) || !Array.isArray(r.layers) || !Array.isArray(r.correlated_findings)) return false;
+  if (!Array.isArray(r.ui_plan) || !Array.isArray(r.spector_evidence) || !Array.isArray(r.waivers)) return false;
+  if (!r.gate || (r.gate.gate !== 'ALLOW' && r.gate.gate !== 'BLOCK')) return false;
+  return true;
+}
+
+export async function publishRunRecord(rootDir: string, record: VerityRunRecord): Promise<string> {
+  const { workspaceRoot, runDirectory } = await ensureRunsDirectory(rootDir);
+  const rel = record.evidence_path;
+  const targetPath = resolve(workspaceRoot, rel);
+  if (!isWithin(runDirectory, targetPath) || targetPath === runDirectory) {
+    throw new Error('Evidence path must stay inside .verity/runs.');
+  }
+
+  const pending = `${targetPath}.${randomUUID()}.pending`;
   const file = await open(pending, 'wx', 0o600);
   try {
-    await file.writeFile(JSON.stringify(evidence, null, 2) + '\n');
+    await file.writeFile(JSON.stringify(record, null, 2) + '\n', 'utf8');
     await file.sync();
   } catch (error) {
-    await file.close();
+    await file.close().catch(() => {});
     await unlink(pending).catch(() => {});
     throw error;
   }
   await file.close();
-  try { await link(pending, path); }
-  catch (error) { await unlink(pending).catch(() => {}); throw error; }
-  // A committed record remains valid if cleanup of its ignored pending name fails.
-  await unlink(pending).catch(() => {});
-}
 
-function stringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.length <= 2_000 && value.every((item) => typeof item === 'string');
-}
-
-/** Decode persisted input at its boundary; TypeScript casts are not validation. */
-function validEvidence(value: unknown): value is VerificationRunEvidence {
-  if (!value || typeof value !== 'object') return false;
-  const row = value as VerificationRunEvidence;
-  const date = (value: unknown) => typeof value === 'string' && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
-  if (row.evidence_schema !== EVIDENCE_SCHEMA || typeof row.execution_id !== 'string' || !row.execution_id || typeof row.evidence_persisted !== 'boolean' ||
-      typeof row.contract_path !== 'string' || !date(row.started_at) || !date(row.completed_at) ||
-      Date.parse(row.completed_at) < Date.parse(row.started_at) || !['PASS', 'FAIL', 'UNKNOWN'].includes(row.status) ||
-      row.business_status !== undefined && !['PASS', 'FAIL', 'UNKNOWN'].includes(row.business_status) ||
-      !stringArray(row.reason_codes) || !Array.isArray(row.required_tests) || row.required_tests.length > 10_000 ||
-      row.required_tests.some((test) => !test || typeof test.id !== 'string' || !['PASSED', 'FAILED', 'SKIPPED', 'MISSING', 'AMBIGUOUS'].includes(test.status))) return false;
-  if (new Set(row.required_tests.map((test) => test.id)).size !== row.required_tests.length) return false;
-  if (row.dependency_files !== undefined && (!Array.isArray(row.dependency_files) || row.dependency_files.length > 500 ||
-    row.dependency_files.some((item) => !item || typeof item.path !== 'string' || !Number.isSafeInteger(item.hop) || item.hop < 0 ||
-      item.imported_by !== undefined && typeof item.imported_by !== 'string'))) return false;
-  if (row.checks !== undefined && (!Array.isArray(row.checks) || row.checks.length > 16 || row.checks.some((check) =>
-    !check || typeof check.id !== 'string' || !['PASS', 'FAIL', 'UNKNOWN', 'NOT_RUN'].includes(check.status) || !stringArray(check.reason_codes)))) return false;
-  const snapshot = row.input_snapshot;
-  if (snapshot && (typeof snapshot.complete !== 'boolean' || !stringArray(snapshot.paths) || snapshot.paths.length > 500 ||
-    new Set(snapshot.paths).size !== snapshot.paths.length || !stringArray(snapshot.changed_paths) || !stringArray(snapshot.unavailable_paths) ||
-    !snapshot.after_sha256 || typeof snapshot.after_sha256 !== 'object' || !snapshot.before_sha256 || typeof snapshot.before_sha256 !== 'object' ||
-    Object.values(snapshot.after_sha256).some((hash) => typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)))) return false;
-  if (row.md_snapshots !== undefined) {
-    if (!row.md_snapshots || typeof row.md_snapshots !== 'object' || Array.isArray(row.md_snapshots)) return false;
-    const mdEntries = Object.values(row.md_snapshots);
-    if (mdEntries.length > 100) return false;
-    const isSha = (hash: unknown) => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash);
-    if (mdEntries.some((entry) =>
-      !entry || typeof entry !== 'object'
-      || (entry.kind !== 'contract' && entry.kind !== 'domain')
-      || !isSha(entry.raw_sha256)
-      || !isSha(entry.normative_sha256)
-      || !isSha(entry.context_sha256)
-    )) return false;
-  }
-  const context = row.execution_context;
-  if (context && (context.verity_version !== row.verity_version || context.bun_version !== row.bun_version)) return false;
-  return !context || typeof context === 'object' && typeof context.evaluation_revision === 'string' && typeof context.verity_version === 'string' &&
-    typeof context.bun_version === 'string' && typeof context.environment_sha256 === 'string' && /^[a-f0-9]{64}$/.test(context.environment_sha256);
-}
-
-export async function loadLatestEvidence(root: string, featureId: string, contractPath: string): Promise<VerificationRunEvidence | 'NOT_RUN' | 'INVALID'> {
-  const directory = resolve(root, '.verity/runs');
   try {
-    for (const path of [resolve(root, '.verity'), directory]) {
-      const info = await lstat(path);
-      if (info.isSymbolicLink() || !info.isDirectory()) return 'INVALID';
+    await link(pending, targetPath);
+  } catch (error) {
+    await unlink(pending).catch(() => {});
+    throw error;
+  }
+  await unlink(pending).catch(() => {});
+  return targetPath;
+}
+
+export async function updateRunRecordAtomic(
+  rootDir: string,
+  runId: string,
+  updater: (current: VerityRunRecord) => VerityRunRecord,
+): Promise<VerityRunRecord> {
+  if (!UUID_RE.test(runId)) throw new Error(`Invalid run ID '${runId}'.`);
+  return withEngineLock(rootDir, 'ledger', async () => {
+    const existing = await loadRunById(rootDir, runId);
+    if (existing === 'NOT_FOUND' || existing === 'INVALID') {
+      throw new Error(`Verification run '${runId}' was not found or is invalid.`);
+    }
+    const updated = updater(existing);
+    const { workspaceRoot, runDirectory } = await ensureRunsDirectory(rootDir);
+    const targetPath = resolve(workspaceRoot, existing.evidence_path);
+    if (!isWithin(runDirectory, targetPath)) {
+      throw new Error('Run path resolves outside .verity/runs.');
+    }
+    const pending = `${targetPath}.${randomUUID()}.pending`;
+    const file = await open(pending, 'wx', 0o600);
+    try {
+      await file.writeFile(JSON.stringify(updated, null, 2) + '\n', 'utf8');
+      await file.sync();
+    } catch (error) {
+      await file.close().catch(() => {});
+      await unlink(pending).catch(() => {});
+      throw error;
+    }
+    await file.close();
+    await rename(pending, targetPath);
+    return updated;
+  });
+}
+
+export async function loadRunById(rootDir: string, runId: string): Promise<VerityRunRecord | 'NOT_FOUND' | 'INVALID'> {
+  if (!UUID_RE.test(runId)) return 'INVALID';
+  const workspaceRoot = await realpath(rootDir);
+  const runDir = resolve(workspaceRoot, '.verity/runs');
+  const filePath = join(runDir, `${runId}.json`);
+  try {
+    const dirInfo = await lstat(runDir);
+    if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return 'INVALID';
+    const fileInfo = await lstat(filePath);
+    if (fileInfo.isSymbolicLink() || !fileInfo.isFile()) return 'INVALID';
+    const parsed: unknown = JSON.parse((await readBoundedWorkspaceFile(filePath, workspaceRoot, MAX_RUN_BYTES)).toString('utf8'));
+    if (!validRunRecord(parsed) || parsed.run_id !== runId) return 'INVALID';
+    return parsed;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'NOT_FOUND' : 'INVALID';
+  }
+}
+
+export async function loadLatestRun(rootDir: string): Promise<VerityRunRecord | 'NOT_FOUND' | 'INVALID'> {
+  const workspaceRoot = await realpath(rootDir);
+  const runDir = resolve(workspaceRoot, '.verity/runs');
+  try {
+    const verityInfo = await lstat(resolve(workspaceRoot, '.verity'));
+    const runInfo = await lstat(runDir);
+    if (verityInfo.isSymbolicLink() || !verityInfo.isDirectory() || runInfo.isSymbolicLink() || !runInfo.isDirectory()) {
+      return 'INVALID';
     }
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'NOT_RUN' : 'INVALID';
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'NOT_FOUND' : 'INVALID';
   }
-  const candidates: VerificationRunEvidence[] = [];
-  const prefix = featureEvidencePrefix(featureId);
+
   try {
-    const entries = (await readdir(directory)).filter((name) => name.startsWith(prefix) && name.endsWith('.json'));
-    if (entries.length > 2_000) return 'INVALID';
+    const entries = (await readdir(runDir)).filter((n) => n.endsWith('.json') && UUID_RE.test(n.slice(0, -5)));
+    if (entries.length === 0) return 'NOT_FOUND';
+
+    const stated: Array<{ name: string; path: string; mtimeMs: number }> = [];
     for (const name of entries) {
-      const path = resolve(directory, name);
+      const path = join(runDir, name);
       const info = await lstat(path);
-      if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_EVIDENCE_BYTES) return 'INVALID';
-      const parsed: unknown = JSON.parse((await readBoundedWorkspaceFile(path, root, MAX_EVIDENCE_BYTES)).toString('utf8'));
-      // Corrupt evidence in this scope blocks reuse; it must never fall back to an older PASS.
-      if (!validEvidence(parsed) || parsed.feature_id !== featureId || !parsed.evidence_persisted) return 'INVALID';
-      if (resolve(parsed.contract_path) === contractPath) candidates.push(parsed);
+      if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_RUN_BYTES) return 'INVALID';
+      stated.push({ name, path, mtimeMs: info.mtimeMs });
     }
-    candidates.sort((a, b) => b.completed_at.localeCompare(a.completed_at) || b.started_at.localeCompare(a.started_at) || b.execution_id.localeCompare(a.execution_id));
-    const parsed = candidates[0];
-    if (!parsed) return 'NOT_RUN';
-    if (candidates[1]?.completed_at === parsed.completed_at && candidates[1]?.started_at === parsed.started_at && candidates[1]?.status !== parsed.status) return 'INVALID';
-    return parsed;
-  } catch { return 'INVALID'; }
-}
+    stated.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
 
-function inside(root: string, path: string): boolean {
-  const rel = relative(root, path);
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
-}
-
-export async function checkedContractPath(root: string, filePath: string): Promise<string> {
-  const candidate = isAbsolute(filePath) ? resolve(filePath) : resolve(root, filePath);
-  if (!inside(root, candidate) || candidate === root) throw new Error('Feature contract path must stay inside the project root.');
-  const pathParts = relative(root, candidate).split(sep).filter(Boolean);
-  let cursor = root;
-  for (let index = 0; index < pathParts.length; index += 1) {
-    cursor = resolve(cursor, pathParts[index]);
-    const info = await lstat(cursor);
-    if (info.isSymbolicLink()) throw new Error('Feature contract path must not contain a symlink.');
-    if (index === pathParts.length - 1 && !info.isFile()) throw new Error('Feature contract must be a regular file.');
-    if (index < pathParts.length - 1 && !info.isDirectory()) throw new Error('Feature contract parent path must be a directory.');
+    const records: VerityRunRecord[] = [];
+    for (const item of stated.slice(0, 25)) {
+      const parsed: unknown = JSON.parse((await readBoundedWorkspaceFile(item.path, workspaceRoot, MAX_RUN_BYTES)).toString('utf8'));
+      if (!validRunRecord(parsed)) return 'INVALID';
+      records.push(parsed);
+    }
+    records.sort((a, b) => b.created_at.localeCompare(a.created_at) || b.run_id.localeCompare(a.run_id));
+    return records[0] ?? 'NOT_FOUND';
+  } catch {
+    return 'INVALID';
   }
-  const actual = await realpath(candidate);
-  if (!inside(root, actual)) throw new Error('Feature contract path resolves outside the project root.');
-  return actual;
 }
 
+export function checkedWorkspacePath(root: string, filePath: string): string {
+  const candidate = isAbsolute(filePath) ? resolve(filePath) : resolve(root, filePath);
+  const rel = relative(root, candidate);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`Path '${filePath}' must stay inside the workspace root.`);
+  }
+  return candidate;
+}

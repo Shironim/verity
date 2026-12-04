@@ -1,21 +1,20 @@
 #!/usr/bin/env bun
-import { runMcpCommand } from './commands/mcp';
-import { handleInitCliCommand } from './commands/init';
-import type { AgentTarget } from '../core/init';
-import { runContractCheckCommand } from './commands/contract';
-import { runVerifyCommand, runVerifyAllCommand } from './commands/verify';
-import { runDiscoveryCommand } from './commands/discovery';
-import { runGateCommand } from './commands/gate';
-import { runSourceInspectCommand } from './commands/source';
 import packageMetadata from '../../package.json';
 import { AdapterInputError, toAdapterErrorReport } from '../core/adapter-error';
+import type { AgentTarget } from '../core/init';
 import {
   hasDisallowedFlags,
+  hasEmptyStringFlags,
   parseArgs,
-  parsePositiveIntFlag,
   parseStringFlag,
   parseStringList,
 } from './arguments';
+import { runDossierCommand } from './commands/dossier';
+import { handleInitCliCommand } from './commands/init';
+import { runMcpCommand } from './commands/mcp';
+import { runPlanCommand } from './commands/plan';
+import { runRecordCommand } from './commands/record';
+import { runVerifyCommand } from './commands/verify';
 import { printCommandHelp, printRootHelp } from './help';
 
 function failInput(message: string): never {
@@ -45,15 +44,13 @@ async function main(): Promise<void> {
     case 'init': {
       const badFlag = hasDisallowedFlags(flags, new Set(['agent', 'path', 'p', 'json', 'help', 'h']));
       if (badFlag || duplicateFlags.size > 0 || positional.length > 2) {
-        throw new AdapterInputError('Unknown init options. Usage: verity init [--agent agents|claude-code|codex|opencode|antigravity] [-p, --path <dir>] [--json]');
+        failInput('Unknown init options. Usage: verity init [--agent agents|claude-code|codex|opencode|antigravity] [-p, --path <dir>] [--json]');
       }
-      if ('agent' in flags && !parseStringFlag(flags.agent)) {
-        throw new AdapterInputError('Unknown init options. Flag --agent requires a non-empty target.');
+      const emptyOpt = hasEmptyStringFlags(flags, ['agent', 'path', 'p']);
+      if (emptyOpt) {
+        failInput(`Flag --${emptyOpt} requires a non-empty value.`);
       }
       const cwd = positional[1] ?? parseStringFlag(flags.path);
-      if (('path' in flags || 'p' in flags) && !parseStringFlag(flags.path)) {
-        throw new AdapterInputError('Unknown init options. Flag --path requires a non-empty directory.');
-      }
       await handleInitCliCommand({
         cwd,
         agent: parseStringFlag(flags.agent) as AgentTarget | undefined,
@@ -72,80 +69,74 @@ async function main(): Promise<void> {
       return;
     }
 
-    case 'contract': {
-      const badFlag = hasDisallowedFlags(flags, new Set(['json', 'help', 'h']));
-      const subcommand = positional[1];
-      const filePath = positional[2];
-      if (badFlag || subcommand !== 'check' || !filePath || positional.length > 3) {
-        failInput('Usage: verity contract check <feature-file.md> [--json]');
+    case 'plan': {
+      const stringOpts = ['files', 'query', 'root'];
+      const badFlag = hasDisallowedFlags(flags, new Set([...stringOpts, 'json', 'help', 'h']));
+      const emptyOpt = hasEmptyStringFlags(flags, stringOpts);
+      if (badFlag || duplicateFlags.size > 0 || positional.length > 1 || emptyOpt) {
+        failInput('Usage: verity plan [--files <a,b>] [--query <text>] [--root <dir>] [--json]');
       }
-      await runContractCheckCommand(filePath, { json: Boolean(flags.json) });
-      return;
-    }
-
-    case 'verify': {
-      const badFlag = hasDisallowedFlags(flags, new Set(['json', 'all', 'help', 'h']));
-      const filePath = positional[1];
-      const verifyAll = flags.all === true;
-      if (badFlag || positional.length > 2 || (verifyAll && filePath) || (!verifyAll && !filePath)) {
-        failInput('Usage: verity verify <feature-file.md> [--json] | verity verify --all [--json]');
-      }
-      if (verifyAll) {
-        await runVerifyAllCommand(process.cwd());
-      } else {
-        await runVerifyCommand(filePath!);
-      }
-      return;
-    }
-
-    case 'source': {
-      const badFlag = hasDisallowedFlags(flags, new Set(['json', 'help', 'h']));
-      const subcommand = positional[1];
-      const filePath = positional[2];
-      if (badFlag || subcommand !== 'inspect' || !filePath || positional.length > 3) {
-        failInput('Usage: verity source inspect <source-file> [--json]');
-      }
-      await runSourceInspectCommand(filePath);
-      return;
-    }
-
-    case 'discover': {
-      const badFlag = hasDisallowedFlags(
-        flags,
-        new Set(['json', 'summary', 'path', 'p', 'ignore', 'max-files', 'maxFiles', 'gitignore', 'no-gitignore', 'noGitignore', 'help', 'h']),
-      );
-      if (badFlag || positional.length > 2) {
-        failInput('Usage: verity discover [root] [-p, --path <dir>] [--ignore <patterns>] [--max-files <n>] [--no-gitignore] [--summary] [--json]');
-      }
-      if (('path' in flags || 'p' in flags) && !parseStringFlag(flags.path)) {
-        failInput('Flag --path requires a non-empty directory.');
-      }
-      const rootDir = positional[1] ?? parseStringFlag(flags.path) ?? process.cwd();
-      const ignorePatterns = parseStringList(flags.ignore);
-      const maxFiles = parsePositiveIntFlag(flags['max-files'] ?? flags.maxFiles, 'max-files');
-      const respectGitignore = flags.gitignore === false || flags['no-gitignore'] === true ? false : undefined;
-      await runDiscoveryCommand(rootDir, {
-        ...(ignorePatterns ? { ignore_patterns: ignorePatterns } : {}),
-        ...(maxFiles !== undefined ? { max_files: maxFiles } : {}),
-        ...(respectGitignore !== undefined ? { respect_gitignore: respectGitignore } : {}),
-        ...(flags.summary === true ? { summary: true } : {}),
+      await runPlanCommand({
+        rootDir: parseStringFlag(flags.root),
+        files: parseStringList(flags.files),
+        query: parseStringFlag(flags.query),
       });
       return;
     }
 
-    case 'gate': {
-      const badFlag = hasDisallowedFlags(flags, new Set(['json', 'help', 'h']));
-      const subcommand = positional[1];
-      const filePath = positional[2];
-      if (badFlag || subcommand !== 'evaluate' || !filePath || positional.length > 3) {
-        failInput('Usage: verity gate evaluate <feature-file.md> [--json]');
+    case 'verify': {
+      const stringOpts = ['base', 'candidate', 'engines', 'root'];
+      const badFlag = hasDisallowedFlags(flags, new Set([...stringOpts, 'json', 'help', 'h']));
+      const emptyOpt = hasEmptyStringFlags(flags, stringOpts);
+      if (badFlag || duplicateFlags.size > 0 || positional.length > 1 || emptyOpt) {
+        failInput('Usage: verity verify [--base <ref>] [--candidate <ref|working-tree>] [--engines <list>] [--root <dir>] [--json]');
       }
-      await runGateCommand(filePath);
+      await runVerifyCommand({
+        rootDir: parseStringFlag(flags.root),
+        base: parseStringFlag(flags.base),
+        candidate: parseStringFlag(flags.candidate),
+        engines: parseStringList(flags.engines),
+      });
+      return;
+    }
+
+    case 'record': {
+      const stringOpts = ['run-id', 'runId', 'spector-file', 'spectorFile', 'spector-json', 'spectorJson', 'finding-id', 'findingId', 'reason', 'reviewer', 'root'];
+      const badFlag = hasDisallowedFlags(flags, new Set([...stringOpts, 'json', 'help', 'h']));
+      const emptyOpt = hasEmptyStringFlags(flags, stringOpts);
+      const runId = parseStringFlag(flags.runId);
+      if (badFlag || duplicateFlags.size > 0 || positional.length > 1 || emptyOpt || !runId) {
+        failInput('Usage: verity record --run-id <uuid> [--spector-file <path> | --spector-json <json>] [--finding-id <id> --reason <text> --reviewer <name>] [--root <dir>] [--json]');
+      }
+      await runRecordCommand({
+        rootDir: parseStringFlag(flags.root),
+        runId,
+        spectorFile: parseStringFlag(flags.spectorFile),
+        spectorJson: parseStringFlag(flags.spectorJson),
+        waiverFindingId: parseStringFlag(flags.findingId),
+        waiverReason: parseStringFlag(flags.reason),
+        waiverReviewer: parseStringFlag(flags.reviewer),
+      });
+      return;
+    }
+
+    case 'dossier': {
+      const stringOpts = ['run-id', 'runId', 'root'];
+      const badFlag = hasDisallowedFlags(flags, new Set([...stringOpts, 'json', 'help', 'h']));
+      const emptyOpt = hasEmptyStringFlags(flags, stringOpts);
+      if (badFlag || duplicateFlags.size > 0 || positional.length > 1 || emptyOpt) {
+        failInput('Usage: verity dossier [--run-id <uuid>] [--root <dir>] [--json]');
+      }
+      await runDossierCommand({
+        rootDir: parseStringFlag(flags.root),
+        runId: parseStringFlag(flags.runId),
+        json: Boolean(flags.json),
+      });
       return;
     }
 
     default: {
-      console.error(JSON.stringify(toAdapterErrorReport(new AdapterInputError(`Error: Perintah '${command}' tidak dikenali.`))));
+      console.error(JSON.stringify(toAdapterErrorReport(new AdapterInputError(`Error: Unknown command '${command}'.`))));
       printRootHelp();
       process.exit(1);
     }

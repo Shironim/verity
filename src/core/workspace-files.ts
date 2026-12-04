@@ -6,22 +6,41 @@ export function isWithin(parent: string, child: string): boolean {
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-export function hasSymlinkSegment(rootDir: string, absPath: string): Promise<boolean> {
-  return (async () => {
-    const rel = relative(rootDir, absPath);
-    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
-    let cursor = rootDir;
-    for (const part of rel.split(sep).filter(Boolean)) {
-      cursor = resolve(cursor, part);
+export function normalizeWorkspaceRelPath(rootDir: string, targetPath: string): string {
+  const abs = isAbsolute(targetPath) ? resolve(targetPath) : resolve(rootDir, targetPath);
+  return relative(rootDir, abs).split(sep).join('/');
+}
+
+/**
+ * Checks every existing path segment under `rootDir` for symbolic links.
+ * Returns `true` if a symlink is found or if `absPath` escapes `rootDir`.
+ */
+export async function hasSymlinkSegment(rootDir: string, absPath: string): Promise<boolean> {
+  const rel = relative(rootDir, absPath);
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return true;
+  if (!rel) return (await lstat(rootDir)).isSymbolicLink();
+
+  let cursor = rootDir;
+  for (const part of rel.split(sep).filter(Boolean)) {
+    cursor = resolve(cursor, part);
+    try {
       if ((await lstat(cursor)).isSymbolicLink()) return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
     }
-    return false;
-  })();
+  }
+  return false;
 }
 
 export async function readBoundedWorkspaceFile(path: string, root: string, maxBytes: number): Promise<Buffer> {
+  if (await hasSymlinkSegment(root, path)) {
+    throw new Error('Input file path must not contain a symbolic link or escape the workspace.');
+  }
   const expectedPath = await realpath(path);
-  if (isAbsolute(relative(root, expectedPath)) || relative(root, expectedPath).split(sep).includes('..')) throw new Error('Input file resolves outside its allowed root.');
+  if (!isWithin(root, expectedPath)) {
+    throw new Error('Input file resolves outside its allowed root.');
+  }
   const file = await open(path, 'r');
   try {
     const info = await file.stat();

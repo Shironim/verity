@@ -1,9 +1,12 @@
-import { existsSync } from 'node:fs';
-import { dirname, relative, resolve, sep } from 'node:path';
-import { checkFeatureContractWithAudit, type ContractIssue } from '../core/contracts';
-import { discoverWorkspaceTests, stripDiscoverySourceSlices } from '../core/discovery';
-import { evaluateContractGate, runVerification, runBatchVerification } from '../core/verification';
 import { AdapterInputError, toAdapterErrorReport } from '../core/adapter-error';
+import { renderDossierMarkdown } from '../core/dossier';
+import {
+  getRunDossier,
+  planVerification,
+  recordRunEvidence,
+  runDiffVerification,
+} from '../core/verification';
+import type { SpectorEvidenceInput } from '../core/adapters/spector';
 
 export interface McpToolDefinition {
   name: string;
@@ -20,133 +23,79 @@ export interface McpToolDefinition {
   }>;
 }
 
-function requiredString(args: unknown, key: string): string {
-  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new AdapterInputError('Tool arguments must be an object.');
-  const value = (args as Record<string, unknown>)[key];
-  if (typeof value !== 'string' || value.trim().length === 0) throw new AdapterInputError(`Argument '${key}' must be a non-empty string.`);
-  return value;
+function asObject(args: unknown): Record<string, unknown> {
+  if (args === undefined || args === null) return {};
+  if (typeof args !== 'object' || Array.isArray(args)) {
+    throw new AdapterInputError('Tool arguments must be an object.');
+  }
+  return args as Record<string, unknown>;
 }
 
-function optionalString(args: unknown, key: string, fallback: string): string {
-  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new AdapterInputError('Tool arguments must be an object.');
-  const value = (args as Record<string, unknown>)[key];
-  if (value === undefined) return fallback;
-  if (typeof value !== 'string' || value.trim().length === 0) throw new AdapterInputError(`Argument '${key}' must be a non-empty string.`);
-  return value;
+function assertAllowedKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>, toolName: string): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      throw new AdapterInputError(`Unknown argument '${key}' for ${toolName}.`);
+    }
+  }
+}
+
+function requiredString(obj: Record<string, unknown>, key: string): string {
+  const val = obj[key];
+  if (typeof val !== 'string' || !val.trim()) {
+    throw new AdapterInputError(`Argument '${key}' must be a non-empty string.`);
+  }
+  return val.trim();
+}
+
+function optionalString(obj: Record<string, unknown>, key: string): string | undefined {
+  const val = obj[key];
+  if (val === undefined) return undefined;
+  if (typeof val !== 'string' || !val.trim()) {
+    throw new AdapterInputError(`Argument '${key}' must be a non-empty string when provided.`);
+  }
+  return val.trim();
+}
+
+function optionalStringArray(obj: Record<string, unknown>, key: string): string[] | undefined {
+  const val = obj[key];
+  if (val === undefined) return undefined;
+  if (!Array.isArray(val) || val.some((i) => typeof i !== 'string' || !i.trim())) {
+    throw new AdapterInputError(`Argument '${key}' must be an array of non-empty strings.`);
+  }
+  return (val as string[]).map((s) => s.trim());
 }
 
 function toolError(error: unknown) {
-  return { isError: true, content: [{ type: 'text' as const, text: JSON.stringify(toAdapterErrorReport(error)) }] };
-}
-
-function inferCheckRoot(contractFilePath: string): string {
-  let cursor = dirname(resolve(contractFilePath));
-  while (true) {
-    if (existsSync(resolve(cursor, '.verity')) || existsSync(resolve(cursor, 'package.json')) || existsSync(resolve(cursor, '.git'))) {
-      return cursor;
-    }
-    const parent = dirname(cursor);
-    if (parent === cursor) break;
-    cursor = parent;
-  }
-  return process.cwd();
-}
-
-function buildActionRequired(
-  completenessIssues: ContractIssue[],
-  warnings: ContractIssue[] | undefined,
-  gate: Awaited<ReturnType<typeof evaluateContractGate>>,
-): Array<{ code: string; message: string }> {
-  const actions: Array<{ code: string; message: string }> = [];
-  if (completenessIssues.length > 0) {
-    actions.push({
-      code: 'RESOLVE_CONTRACT_GAPS',
-      message: 'Fix structural completeness issues or record unresolved behavior in open_questions.',
-    });
-  }
-  if (warnings?.some((w) => w.code === 'WEAK_TEST_ORACLE_SUSPECTED')) {
-    actions.push({
-      code: 'STRENGTHEN_WEAK_TESTS',
-      message: 'Replace zero-assertion or skipped tests mapped to scenarios with objective assertions before verifying.',
-    });
-  }
-  const normativeChanged = gate.document_diffs?.some((diff) => diff.requires_reverification) ?? false;
-  if (gate.evidence_freshness === 'STALE' && (!normativeChanged || (gate.changed_transitive_files?.length ?? 0) > 0)) {
-    actions.push({
-      code: 'VERIFY_SEMANTIC_SYNC',
-      message: 'Implementation or dependency files changed since last verification. Verify that .md requirements, invariants, and scenarios still match code behavior before re-running verity_verify.',
-    });
-  }
-  return actions;
+  return {
+    isError: true,
+    content: [{ type: 'text' as const, text: JSON.stringify(toAdapterErrorReport(error)) }],
+  };
 }
 
 export const VERITY_TOOLS: McpToolDefinition[] = [
   {
-    name: 'verity_discover',
+    name: 'verity_plan',
     description:
-      'Start here before changing feature behavior or auditing tests: inventories contracts, test candidates, AST assertion/mock quality signals, freshness, and document_diffs. Supports optional featureId or contractPath filter to minimize context size. Read-only; does not execute tests.',
+      'Pre-edit verification triage: inspects target files (or working-tree diff) for matched .verity/invariants.yml rules, clone/duplicate risks, and blast-radius consumers via septum/strata without running tests.',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
-        rootDir: { type: 'string', description: 'Project root; defaults to the current working directory.' },
-        featureId: { type: 'string', description: 'Optional feature_id to filter review_context.features.' },
-        contractPath: { type: 'string', description: 'Optional workspace-relative or absolute contract path to filter review_context.features.' },
-        summary: { type: 'boolean', description: 'Omit inline source_slice payloads to reduce output size.' },
+        rootDir: { type: 'string', description: 'Workspace root directory (defaults to cwd).' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Target workspace-relative files to inspect.' },
+        query: { type: 'string', description: 'Optional task summary for context.' },
       },
     },
     handler: async (args) => {
       try {
-        const rootDir = optionalString(args, 'rootDir', process.cwd());
-        const rawArgs = (args && typeof args === 'object' && !Array.isArray(args) ? args : {}) as Record<string, unknown>;
-        const featureId = rawArgs.featureId !== undefined ? requiredString(rawArgs, 'featureId') : undefined;
-        const contractPath = rawArgs.contractPath !== undefined ? requiredString(rawArgs, 'contractPath') : undefined;
-        const rawReport = await discoverWorkspaceTests(rootDir);
-        const report = rawArgs.summary === true ? stripDiscoverySourceSlices(rawReport) : rawReport;
-        if (featureId || contractPath) {
-          const normalizedTarget = contractPath
-            ? relative(resolve(rootDir), resolve(rootDir, contractPath)).split(sep).join('/')
-            : undefined;
-          report.review_context.features = report.review_context.features.filter((feature) =>
-            (!featureId || feature.business_context.feature_id === featureId)
-            && (!normalizedTarget || feature.contract_path === normalizedTarget),
-          );
-        }
+        const obj = asObject(args);
+        assertAllowedKeys(obj, new Set(['rootDir', 'files', 'query']), 'verity_plan');
+        const report = await planVerification({
+          rootDir: optionalString(obj, 'rootDir'),
+          files: optionalStringArray(obj, 'files'),
+          query: optionalString(obj, 'query'),
+        });
         return { content: [{ type: 'text', text: JSON.stringify(report, null, 2) }] };
-      } catch (error) {
-        return toolError(error);
-      }
-    },
-  },
-  {
-    name: 'verity_check',
-    description:
-      'Read-only contract validation and readiness gate (ALLOW/BLOCK): validates Markdown/YAML structure, relationship completeness, static weak-test warnings (WEAK_TEST_ORACLE_SUSPECTED), normative vs prose document_diffs, contract approval, and evidence freshness (CURRENT vs STALE including transitive dependencies). Does not run tests.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        filePath: { type: 'string', description: 'Path to one feature contract Markdown file.' },
-        rootDir: { type: 'string', description: 'Optional project root; defaults to inferred contract workspace root.' },
-      },
-      required: ['filePath'],
-    },
-    handler: async (args) => {
-      try {
-        const filePath = requiredString(args, 'filePath');
-        const rawArgs = (args && typeof args === 'object' && !Array.isArray(args) ? args : {}) as Record<string, unknown>;
-        const hasRoot = rawArgs.rootDir !== undefined;
-        const explicitRoot = hasRoot ? optionalString(args, 'rootDir', '') : undefined;
-        const audit = await checkFeatureContractWithAudit(filePath, explicitRoot);
-        const gateRoot = explicitRoot ?? inferCheckRoot(audit.file_path);
-        const gate = await evaluateContractGate(audit.file_path, gateRoot);
-        const actionRequired = buildActionRequired(audit.completeness.issues, audit.warnings, gate);
-        const combined = {
-          file_path: audit.file_path,
-          ...gate,
-          completeness: audit.completeness,
-          ...(audit.warnings?.length ? { warnings: audit.warnings } : {}),
-          ...(actionRequired.length ? { action_required: actionRequired } : {}),
-        };
-        return { content: [{ type: 'text', text: JSON.stringify(combined, null, 2) }] };
       } catch (error) {
         return toolError(error);
       }
@@ -155,27 +104,122 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
   {
     name: 'verity_verify',
     description:
-      'Execute configured command checks and business tests, reconcile required test IDs with fresh JUnit XML, and store atomic check/business evidence under .verity/runs and .verity/verity.db. Set all=true to verify all active contracts in one shared pass.',
+      'Diff-first verification orchestrator: inspects git diff (base..candidate), runs relevant engines (septum, strata, openapi, command checks, junit), correlates cross-engine drift (clones, FE-BE contract drift, untouched consumers), emits ui_verification_plan for spector, and stores atomic evidence under .verity/runs/.',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
-        filePath: { type: 'string', description: 'Path to one feature contract Markdown file (omit when all=true).' },
-        all: { type: 'boolean', description: 'Verify all active contracts in one shared runner/checks pass.' },
-        rootDir: { type: 'string', description: 'Project root; defaults to the current working directory.' },
+        rootDir: { type: 'string', description: 'Workspace root directory (defaults to cwd).' },
+        base: { type: 'string', description: 'Git base ref/SHA (defaults to HEAD).' },
+        candidate: { type: 'string', description: "Git candidate ref/SHA or 'working-tree' (defaults to working-tree)." },
+        engines: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional subset of engines to run: septum, strata, openapi, spector, checks, junit.',
+        },
       },
     },
     handler: async (args) => {
       try {
-        const rawArgs = (args && typeof args === 'object' && !Array.isArray(args) ? args : {}) as Record<string, unknown>;
-        const rootDir = optionalString(args, 'rootDir', process.cwd());
-        const all = rawArgs.all === true;
-        if (all && rawArgs.filePath !== undefined) {
-          throw new AdapterInputError('Provide either filePath or all=true, not both.');
-        }
-        const result = all
-          ? await runBatchVerification(rootDir)
-          : await runVerification(requiredString(args, 'filePath'), rootDir);
+        const obj = asObject(args);
+        assertAllowedKeys(obj, new Set(['rootDir', 'base', 'candidate', 'engines']), 'verity_verify');
+        const result = await runDiffVerification({
+          rootDir: optionalString(obj, 'rootDir'),
+          base: optionalString(obj, 'base'),
+          candidate: optionalString(obj, 'candidate'),
+          engines: optionalStringArray(obj, 'engines'),
+        });
         return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  },
+  {
+    name: 'verity_record_evidence',
+    description:
+      'Attach live Spector UI verification evidence or a structured waiver to an existing runId. Strictly enforces diff_fingerprint match against the current workspace diff and re-evaluates the stacked gate.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['runId'],
+      properties: {
+        rootDir: { type: 'string', description: 'Workspace root directory (defaults to cwd).' },
+        runId: { type: 'string', description: 'Existing run UUID from verity_verify.' },
+        spector: {
+          type: 'object',
+          description: 'Normalized Spector UI verification evidence for an affected route.',
+        },
+        waiver: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['finding_id', 'reason', 'reviewer'],
+          properties: {
+            finding_id: { type: 'string' },
+            reason: { type: 'string' },
+            reviewer: { type: 'string' },
+          },
+        },
+      },
+    },
+    handler: async (args) => {
+      try {
+        const obj = asObject(args);
+        assertAllowedKeys(obj, new Set(['rootDir', 'runId', 'spector', 'waiver']), 'verity_record_evidence');
+        const waiverRaw = obj.waiver;
+        let waiver: { finding_id: string; reason: string; reviewer: string } | undefined;
+        if (waiverRaw !== undefined) {
+          if (!waiverRaw || typeof waiverRaw !== 'object' || Array.isArray(waiverRaw)) {
+            throw new AdapterInputError('Argument waiver must be an object.');
+          }
+          const w = waiverRaw as Record<string, unknown>;
+          waiver = {
+            finding_id: requiredString(w, 'finding_id'),
+            reason: requiredString(w, 'reason'),
+            reviewer: requiredString(w, 'reviewer'),
+          };
+        }
+        const updated = await recordRunEvidence({
+          rootDir: optionalString(obj, 'rootDir'),
+          runId: requiredString(obj, 'runId'),
+          spector: obj.spector as SpectorEvidenceInput | undefined,
+          waiver,
+        });
+        return { content: [{ type: 'text', text: JSON.stringify(updated, null, 2) }] };
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  },
+  {
+    name: 'verity_dossier',
+    description:
+      'Render a human-first 60-second verification dossier (Markdown or JSON) from the latest or specified verification run, including stacked layer verdicts, cross-engine drift, clone warnings, and live UI status.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        rootDir: { type: 'string', description: 'Workspace root directory (defaults to cwd).' },
+        runId: { type: 'string', description: 'Optional specific run UUID (defaults to latest run).' },
+        format: { type: 'string', enum: ['markdown', 'json'], description: "Output format: 'markdown' (default) or 'json'." },
+      },
+    },
+    handler: async (args) => {
+      try {
+        const obj = asObject(args);
+        assertAllowedKeys(obj, new Set(['rootDir', 'runId', 'format']), 'verity_dossier');
+        const format = optionalString(obj, 'format') ?? 'markdown';
+        if (format !== 'markdown' && format !== 'json') {
+          throw new AdapterInputError("Argument 'format' must be 'markdown' or 'json'.");
+        }
+        const result = await getRunDossier({
+          rootDir: optionalString(obj, 'rootDir'),
+          runId: optionalString(obj, 'runId'),
+        });
+        const text = format === 'json'
+          ? JSON.stringify(result, null, 2)
+          : renderDossierMarkdown(result.run, { currentDiffFingerprint: result.current_diff_fingerprint });
+        return { content: [{ type: 'text', text }] };
       } catch (error) {
         return toolError(error);
       }

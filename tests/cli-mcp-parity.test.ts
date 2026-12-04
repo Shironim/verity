@@ -1,137 +1,124 @@
-import { afterEach, describe, expect, it } from 'bun:test';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { afterEach, describe, expect, test } from 'bun:test';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { findTool } from '../src/mcp/tools';
-import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { initializeWorkspace } from '../src/core/init';
+import { createMcpServer } from '../src/mcp/server';
 
-const roots: string[] = [];
-const cliEntry = fileURLToPath(new URL('../src/cli/index.ts', import.meta.url));
+const tempDirs: string[] = [];
+const cliEntry = resolve(import.meta.dir, '../src/cli/index.ts');
+
+function createGitProject(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'verity-e2e-v2-'));
+  tempDirs.push(dir);
+  execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'ignore' });
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'src/index.ts'), 'export const ok = true;\n');
+  execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+  return dir;
+}
 
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
 });
 
-function workspace(): string {
-  const root = mkdtempSync(join(tmpdir(), 'verity-surface-parity-'));
-  roots.push(root);
-  mkdirSync(join(root, 'src'), { recursive: true });
-  mkdirSync(join(root, 'tests'), { recursive: true });
-  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'parity-fixture', scripts: { test: 'bun test' } }));
-  writeFileSync(join(root, 'src/index.ts'), 'export function answer() { return 42; }');
-  writeFileSync(join(root, 'tests/index.test.ts'), 'import { test, expect } from "bun:test"; import { answer } from "../src/index.js"; test("answer", () => expect(answer()).toBe(42));');
-  return root;
-}
+describe('Init, CLI, and MCP server v2 parity', () => {
+  test('initializeWorkspace installs v2 templates without legacy contracts/', async () => {
+    const dir = createGitProject();
+    const res = await initializeWorkspace({ cwd: dir, agent: 'antigravity' });
+    expect(res.invariantsStarterCreated).toBe(true);
+    expect(res.skillsInstalled).toBe(true);
+    expect(existsSync(join(dir, '.verity/contracts'))).toBe(false);
+    expect(existsSync(join(dir, '.verity/invariants.yml'))).toBe(true);
+    expect(existsSync(join(dir, '.gemini/skills/use-verity/SKILL.md'))).toBe(true);
+    expect(readFileSync(join(dir, '.gitignore'), 'utf8')).toContain('.verity/runs/');
+  });
 
-function addContract(root: string): string {
-  const featureId = 'PARITY-FEATURE';
-  mkdirSync(join(root, '.verity/contracts'), { recursive: true });
-  mkdirSync(join(root, '.verity/domains'), { recursive: true });
-  let contract = readFileSync(new URL('./fixtures/contracts/yaml-feature-template.md', import.meta.url), 'utf8')
-    .replace('replace.with.stable-feature-id', featureId)
-    .replace('replace-with-domain-id', 'parity-domain')
-    .replace('replace-with-owner', 'team')
-    .replace('Describe included behavior.', 'Answer behavior.')
-    .replace('State one expected business behavior.', 'An answer is returned.')
-    .replace('Identify the user decision or authoritative domain rule.', 'Approved product decision.')
-    .replace('State a property that must remain true.', 'Answer remains stable.')
-    .replace('State the relevant conditions.', 'For valid input.')
-    .replace('Name one explicit case within this invariant\'s scope.', 'Valid input case.')
-    .replace('Link to the authoritative rule or decision.', 'docs/decision.md')
-    .replace('Explain where the expected result comes from.', 'Independent expected answer.')
-    .replace('Describe the initial condition.', 'A valid input exists.')
-    .replace('Describe the action.', 'The query runs.')
-    .replace('Describe the expected result.', 'The expected answer is returned.')
-    .replace('Identify files that implement this behavior.', 'src/index.ts')
-    .replace('Identify relevant existing test files.', 'tests/index.test.ts')
-    .replace('  shared_rules:\n    - domain-id#rule-id', '  shared_rules: []');
-  contract = contract.replace('status: draft', 'status: approved\napproval_review:\n  reviewer: reviewer\n  reviewed_at: "2026-10-30T00:00:00.000Z"\n  reference: docs/decision.md')
-    .replace('open_questions:\n  - id: Q-1\n    question: Replace with an unresolved question, or remove this entry.\n    blocks_verification: true', 'open_questions: []');
-  const contractPath = join(root, '.verity/contracts/feature.md');
-  writeFileSync(contractPath, contract);
-  writeFileSync(join(root, '.verity/domains/parity.md'), `---\ndomain_schema: verity.domain.v1\ndomain_id: parity-domain\nowner: team\nterms: []\nfeatures:\n  - ${featureId}\nshared_rules: []\n---\n`);
-  return contractPath;
-}
+  test('CLI and MCP server execute plan -> verify -> record -> dossier cleanly', async () => {
+    const dir = createGitProject();
+    writeFileSync(join(dir, 'src/Page.vue'), '<template><div>Hi</div></template>\n');
 
-describe('CLI and MCP discovery parity', () => {
-  it('returns the same project discovery and test inventory from shared core operations', async () => {
-    const root = workspace();
-    for (const [cliArgs, toolName, mcpArgs] of [
-      [['discover', root], 'verity_discover', { rootDir: root }],
-    ] as const) {
-      const cli = Bun.spawnSync([process.execPath, cliEntry, ...cliArgs], { cwd: root });
-      const cliValue = JSON.parse(cli.stdout.toString());
-      expect(cliValue.project.packages).toHaveLength(1);
-      expect(cliValue.tests.packages).toHaveLength(1);
-      expect(cliValue.review_context.scope).toBe('known_declared_invariants');
-      expect(cliValue.review_context.assertion_assessment).toBe('NOT_ASSESSED');
-      expect(cliValue.review_context.tests_without_declared_feature).toHaveLength(1);
-      expect(cliValue.tests.packages[0].files[0].cases[0].helper_references).toContainEqual(expect.objectContaining({ name: 'answer', resolution: 'resolved', source_path: 'src/index.ts' }));
-      const mcp = await findTool(toolName)!.handler(mcpArgs);
-      expect(mcp.isError).toBeUndefined();
-      expect(JSON.parse(mcp.content[0].text)).toEqual(cliValue);
+    // Run CLI verify
+    const cliVerify = spawnSync(process.execPath, ['run', cliEntry, 'verify', '--root', dir, '--base', 'HEAD'], {
+      cwd: dir,
+      encoding: 'utf8',
+    });
+    expect(cliVerify.status).toBe(0);
+
+    // Missing flag value (--base without argument) must fail explicitly rather than falling back to HEAD
+    const cliMissingBase = spawnSync(process.execPath, ['run', cliEntry, 'verify', '--root', dir, '--base'], {
+      cwd: dir,
+      encoding: 'utf8',
+    });
+    expect(cliMissingBase.status).toBe(1);
+    expect(cliMissingBase.stderr).toContain('INVALID_ARGUMENT');
+    const cliRun = JSON.parse(cliVerify.stdout) as { run_id: string; ui_plan: Array<{ route: string }>; gate: { gate: string } };
+    expect(cliRun.gate.gate).toBe('ALLOW');
+    expect(cliRun.ui_plan.length).toBe(1);
+
+    // Run MCP server over InMemoryTransport
+    const server = createMcpServer();
+    const client = new Client({ name: 'test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const listed = await client.listTools();
+      expect(listed.tools.map((t) => t.name).sort()).toEqual([
+        'verity_dossier',
+        'verity_plan',
+        'verity_record_evidence',
+        'verity_verify',
+      ]);
+
+      const planRes = await client.callTool({
+        name: 'verity_plan',
+        arguments: { rootDir: dir, files: ['src/Page.vue'] },
+      });
+      expect(planRes.isError).toBeFalsy();
+
+      const verifyRes = await client.callTool({
+        name: 'verity_verify',
+        arguments: { rootDir: dir, base: 'HEAD' },
+      });
+      expect(verifyRes.isError).toBeFalsy();
+      const mcpRun = JSON.parse((verifyRes.content[0] as { text: string }).text) as { run_id: string };
+
+      const recordRes = await client.callTool({
+        name: 'verity_record_evidence',
+        arguments: {
+          rootDir: dir,
+          runId: mcpRun.run_id,
+          spector: { route: '<dev-route-for-changed-ui>', status: 'PASS', notes: 'Checked visually' },
+        },
+      });
+      expect(recordRes.isError).toBeFalsy();
+
+      const dossierRes = await client.callTool({
+        name: 'verity_dossier',
+        arguments: { rootDir: dir, runId: mcpRun.run_id, format: 'markdown' },
+      });
+      expect(dossierRes.isError).toBeFalsy();
+      const md = (dossierRes.content[0] as { text: string }).text;
+      expect(md).toContain('# Verity Verification Dossier');
+      expect(md).toContain('**PASS**');
+
+      const badArgs = await client.callTool({
+        name: 'verity_verify',
+        arguments: { unknownFlag: true },
+      });
+      expect(badArgs.isError).toBe(true);
+    } finally {
+      await client.close();
+      await server.close();
     }
-  });
-
-  it('hands business rules and structural gaps to the agent without claiming test coverage', async () => {
-    const root = workspace();
-    const contractPath = addContract(root);
-    // Add a known condition with no scenario; existing green-looking tests do not close it.
-    const source = readFileSync(contractPath, 'utf8').replace(
-      '        description: Valid input case.',
-      '        description: Valid input case.\n      - id: CASE-CONCURRENT\n        description: Two callers request the last item concurrently.',
-    );
-    writeFileSync(contractPath, source);
-    writeFileSync(join(root, '.verity/contracts/rejected.md'), '---\ncontract_schema: broken\n---');
-    const cli = Bun.spawnSync([process.execPath, cliEntry, 'discover', root], { cwd: root });
-    const value = JSON.parse(cli.stdout.toString());
-    const review = value.review_context;
-    expect(review.invariant_discovery).toBe('NOT_EXHAUSTIVE');
-    expect(review.execution_status).toBe('NOT_RUN');
-    expect(review.catalog_diagnostics.length).toBeGreaterThan(0);
-    expect(review.features).toHaveLength(1);
-    const feature = review.features[0];
-    expect(feature.business_context.requirements[0].statement).toBe('An answer is returned.');
-    expect(feature.business_context.invariants[0].scope_cases).toHaveLength(2);
-    expect(feature.structural_completeness.issues).toContainEqual(expect.objectContaining({ code: 'SCENARIO_MISSING' }));
-    expect(feature.test_candidates).toHaveLength(1);
-    expect(feature.test_candidates[0].relevance_review).toBe('UNREVIEWED');
-    expect(feature.test_candidates[0].verification_mapping).toBe('UNVERIFIED');
-    expect(feature.candidate_verification_mapping).toBe('UNVERIFIED');
-    expect(feature.scenario_mappings).toHaveLength(feature.business_context.scenarios.length);
-    expect(feature.scenario_mappings[0]).toMatchObject({ scenario_id: 'SCN-1', status: 'NO_JUNIT_TEST_IDS' });
-    expect(feature.review_status).toBe('UNREVIEWED');
-    expect(review.tests_without_declared_feature).toEqual([]);
-    const mcp = await findTool('verity_discover')!.handler({ rootDir: root });
-    expect(JSON.parse(mcp.content[0].text)).toEqual(value);
-
-    const filteredById = await findTool('verity_discover')!.handler({ rootDir: root, featureId: 'PARITY-FEATURE' });
-    expect(JSON.parse(filteredById.content[0].text).review_context.features).toHaveLength(1);
-    const filteredEmpty = await findTool('verity_discover')!.handler({ rootDir: root, featureId: 'non.existent' });
-    expect(JSON.parse(filteredEmpty.content[0].text).review_context.features).toHaveLength(0);
-  });
-
-  it('rejects malformed MCP paths rather than coercing objects to strings', async () => {
-    const mcp = await findTool('verity_check')!.handler({ filePath: { path: 'contract.md' } });
-    expect(mcp.isError).toBe(true);
-    expect(mcp.content[0].text).toContain("Argument 'filePath' must be a non-empty string.");
-  });
-
-  it('returns the same per-invariant gate report from CLI and MCP', async () => {
-    const root = workspace();
-    const contractPath = addContract(root);
-    const cli = Bun.spawnSync([process.execPath, cliEntry, 'gate', 'evaluate', contractPath], { cwd: root });
-    if (!cli.stdout.toString().trim()) throw new Error(cli.stderr.toString());
-    const cliValue = JSON.parse(cli.stdout.toString());
-    expect(cli.exitCode).toBe(2);
-    expect(cliValue.gate).toBe('BLOCK');
-    expect(cliValue.scope.invariant_ids).toEqual(['INV-1']);
-    const mcp = await findTool('verity_check')!.handler({ filePath: contractPath, rootDir: root });
-    expect(mcp.isError).toBeUndefined();
-    const mcpValue = JSON.parse(mcp.content[0].text);
-    expect(mcpValue).toMatchObject(cliValue);
-    expect(mcpValue.completeness.status).toBe('INCOMPLETE');
-    expect(mcpValue.action_required).toContainEqual(expect.objectContaining({ code: 'RESOLVE_CONTRACT_GAPS' }));
   });
 });

@@ -1,10 +1,10 @@
 import { existsSync } from 'node:fs';
-import { resolve, join } from 'node:path';
-import * as readline from 'node:readline/promises';
+import { join, resolve } from 'node:path';
 import { stdin as input, stdout as output } from 'node:process';
-import { initializeWorkspace, type AgentTarget, type InitResult } from '../../core/init';
-import { AdapterInputError } from '../../core/adapter-error';
+import * as readline from 'node:readline/promises';
 import packageMetadata from '../../../package.json';
+import { AdapterInputError } from '../../core/adapter-error';
+import { initializeWorkspace, type AgentTarget, type InitResult } from '../../core/init';
 
 export { initializeWorkspace as runInitCommand } from '../../core/init';
 export type { InitOptions } from '../../core/init';
@@ -91,11 +91,10 @@ export function formatInitSummary(cwd: string, result: InitResult): string {
     `${cyan}│${reset}  AI Harness: ${bold}${result.agent}${reset} ${dim}(${result.skillDirectory})${reset}`,
     `${cyan}│${reset}`,
     `${cyan}◇${reset}  Workspace artifacts:`,
-    `${cyan}│${reset}  ${statusTag(result.contractsDirectoryCreated, '.verity/contracts/ created', '.verity/contracts/ preserved')}`,
-    `${cyan}│${reset}  ${statusTag(result.featureTemplateCreated, 'feature-template.md created', 'feature-template.md preserved')}`,
-    `${cyan}│${reset}  ${statusTag(result.domainTemplateCreated, 'domain-template.md created', 'domain-template.md preserved')}`,
+    `${cyan}│${reset}  ${statusTag(result.verityDirCreated, '.verity/ created', '.verity/ preserved')}`,
+    `${cyan}│${reset}  ${statusTag(result.invariantsStarterCreated, '.verity/invariants.yml starter created', '.verity/invariants.yml preserved')}`,
     `${cyan}│${reset}  ${statusTag(result.instructionsInstalled, `${instructionsFile} updated`, `${instructionsFile} preserved`)}`,
-    `${cyan}│${reset}  ${statusTag(result.skillsInstalled, 'Skills installed (feature-contract, use-verity)', 'Skills preserved')}`,
+    `${cyan}│${reset}  ${statusTag(result.skillsInstalled, 'Skill installed (use-verity)', 'Skill preserved')}`,
     ...(result.mcpConfigPath
       ? [`${cyan}│${reset}  ${statusTag(Boolean(result.mcpConfigUpdated), `${result.mcpConfigPath} configured`, `${result.mcpConfigPath} preserved`)}`]
       : []),
@@ -103,15 +102,11 @@ export function formatInitSummary(cwd: string, result: InitResult): string {
   ];
 
   const harnessLabel = HARNESS_CHOICES.find((item) => item.id === result.agent)?.tipName ?? 'your AI Agent Harness';
-  const promptText =
-    result.recommendedPrompt
-    ?? 'Use the use-verity and feature-contract skills to run verity_discover, review .verity/config.json and .verity/domains/, and verify or update your feature contracts.';
-
   lines.push(
     `${cyan}│${reset}`,
     `${cyan}◇${reset}  ${yellow}${bold}Tip — Paste this prompt to ${harnessLabel}:${reset}`,
-    `${cyan}│${reset}  "${promptText}"`,
-    `${cyan}└${reset}  ${green}Ready.${reset} Run ${bold}verity discover${reset} to inspect your project.`,
+    `${cyan}│${reset}  "${result.recommendedPrompt}"`,
+    `${cyan}└${reset}  ${green}Ready.${reset} Run ${bold}verity verify${reset} on any git diff with zero .md files required.`,
     '',
   );
   return lines.join('\n');

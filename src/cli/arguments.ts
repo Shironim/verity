@@ -8,10 +8,6 @@ export const BOOLEAN_FLAGS = new Set([
   'v',
   'help',
   'h',
-  'no-gitignore',
-  'noGitignore',
-  'all',
-  'summary',
 ]);
 
 export interface ParsedCliArgs {
@@ -33,24 +29,24 @@ export function parseStringList(val: unknown): string[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
-export function parsePositiveIntFlag(val: unknown, flagName: string): number | undefined {
-  if (val === undefined) return undefined;
-  if (typeof val !== 'string' || !/^\d+$/.test(val.trim())) {
-    throw new Error(`Flag '--${flagName}' requires a positive integer.`);
-  }
-  const parsed = Number.parseInt(val.trim(), 10);
-  if (!Number.isSafeInteger(parsed) || parsed < 1) {
-    throw new Error(`Flag '--${flagName}' requires a positive integer.`);
-  }
-  return parsed;
-}
-
 export function hasDisallowedFlags(
   flags: Record<string, string | boolean>,
   allowed: ReadonlySet<string>,
 ): string | null {
   for (const key of Object.keys(flags)) {
     if (!allowed.has(key)) return key;
+  }
+  return null;
+}
+
+export function hasEmptyStringFlags(
+  flags: Record<string, string | boolean>,
+  stringKeys: ReadonlyArray<string>,
+): string | null {
+  for (const key of stringKeys) {
+    if (key in flags && !parseStringFlag(flags[key])) {
+      return key;
+    }
   }
   return null;
 }

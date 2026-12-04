@@ -1,7 +1,13 @@
 import { createHash } from 'node:crypto';
 import { lstat, open, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
-import type { CommandCheckConfig, CommandCheckKind, RunnerConfig, VerificationConfig } from './types';
+import type {
+  CommandCheckConfig,
+  CommandCheckKind,
+  EnginePreferenceConfig,
+  RunnerConfig,
+  VerificationConfig,
+} from './types';
 
 const RUNNER_CONFIG_PATH = '.verity/config.json';
 const JUNIT_REPORT_TOKEN = '{junit_report}';
@@ -12,6 +18,54 @@ const MAX_COMMAND_ARGS = 128;
 const MAX_ARGUMENT_LENGTH = 4_096;
 const MAX_ENV_ENTRIES = 128;
 const MAX_ENV_VALUE_LENGTH = 16_384;
+
+function parseEngineConfig(raw: unknown, name: string): EnginePreferenceConfig | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`engines.${name} must be an object.`);
+  }
+  const row = raw as Record<string, unknown>;
+  if (row.enabled !== undefined && typeof row.enabled !== 'boolean') {
+    throw new Error(`engines.${name}.enabled must be a boolean.`);
+  }
+  if (row.command !== undefined && (!Array.isArray(row.command) || row.command.length === 0 || row.command.some((c) => typeof c !== 'string' || !c.trim()))) {
+    throw new Error(`engines.${name}.command must be a non-empty array of strings.`);
+  }
+  if (row.timeout_ms !== undefined && (typeof row.timeout_ms !== 'number' || !Number.isInteger(row.timeout_ms) || row.timeout_ms < 500 || row.timeout_ms > MAX_TIMEOUT_MS)) {
+    throw new Error(`engines.${name}.timeout_ms must be an integer between 500 and ${MAX_TIMEOUT_MS}.`);
+  }
+  return {
+    ...(row.enabled !== undefined ? { enabled: row.enabled } : {}),
+    ...(row.command !== undefined ? { command: row.command as string[] } : {}),
+    ...(row.timeout_ms !== undefined ? { timeout_ms: row.timeout_ms } : {}),
+  };
+}
+
+export async function readOptionalVerificationConfig(rootDir: string): Promise<VerificationConfig | undefined> {
+  const workspaceRoot = await realpath(rootDir);
+  const settingsDirectory = resolve(workspaceRoot, '.verity');
+  try {
+    const settingsDirectoryInfo = await lstat(settingsDirectory);
+    if (settingsDirectoryInfo.isSymbolicLink() || !settingsDirectoryInfo.isDirectory()) {
+      throw new Error('.verity must be a regular directory inside the project root.');
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+
+  const configPath = resolve(workspaceRoot, RUNNER_CONFIG_PATH);
+  try {
+    const info = await lstat(configPath);
+    if (info.isSymbolicLink() || !info.isFile()) throw new Error(`${RUNNER_CONFIG_PATH} must be a regular, non-symlink file.`);
+    if (info.size > MAX_CONFIG_BYTES) throw new Error(`${RUNNER_CONFIG_PATH} must not exceed ${MAX_CONFIG_BYTES} bytes.`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+
+  return readVerificationConfig(rootDir);
+}
 
 export async function readVerificationConfig(rootDir: string): Promise<VerificationConfig> {
   const workspaceRoot = await realpath(rootDir);
@@ -61,7 +115,7 @@ export async function readVerificationConfig(rootDir: string): Promise<Verificat
   }
   const settings = parsed as Record<string, unknown>;
   const configHash = createHash('sha256').update(sourceBytes).digest('hex');
-  const runner = await normalizeCommand(workspaceRoot, settings.runner, configHash, true);
+  const runner = settings.runner !== undefined ? await normalizeCommand(workspaceRoot, settings.runner, configHash, true) : undefined;
   const rawChecks = settings.checks === undefined ? [] : settings.checks;
   if (!Array.isArray(rawChecks) || rawChecks.length > 16) throw new Error('checks must be an array of at most 16 command checks.');
   const checks: CommandCheckConfig[] = [];
@@ -77,20 +131,45 @@ export async function readVerificationConfig(rootDir: string): Promise<Verificat
       throw new Error('Check ' + row.id + ' has an unsupported kind.');
     }
     if (typeof row.required !== 'boolean') throw new Error('Check ' + row.id + ' must declare required as a boolean.');
-    if (!Array.isArray(row.inputs) || row.inputs.length === 0) {
+    const checkInputs = row.inputs === undefined ? ['.'] : row.inputs;
+    if (!Array.isArray(checkInputs) || checkInputs.length === 0 || checkInputs.some((p) => typeof p !== 'string' || !p.trim())) {
       throw new Error('Check ' + row.id + ' inputs must be non-empty workspace-relative file or directory paths.');
     }
     let normalized: RunnerConfig;
     try { normalized = await normalizeCommand(workspaceRoot, row, configHash, false); }
     catch (error) { throw new Error('Check ' + row.id + ': ' + (error instanceof Error ? error.message.replaceAll('runner.', 'check.') : 'Invalid command configuration.')); }
-    checks.push({ ...normalized, id: row.id, kind: row.kind as CommandCheckKind, required: row.required, inputs: row.inputs as string[] });
+    checks.push({ ...normalized, id: row.id, kind: row.kind as CommandCheckKind, required: row.required, inputs: checkInputs as string[] });
   }
-  return { runner, checks };
-}
 
-/** Existing callers receive the same normalized runner; the whole configuration is validated. */
-export async function readRunnerConfig(rootDir: string): Promise<RunnerConfig> {
-  return (await readVerificationConfig(rootDir)).runner;
+  let engines: VerificationConfig['engines'];
+  if (settings.engines !== undefined) {
+    if (!settings.engines || typeof settings.engines !== 'object' || Array.isArray(settings.engines)) {
+      throw new Error('engines must be an object.');
+    }
+    const rawEngines = settings.engines as Record<string, unknown>;
+    const spectorRaw = rawEngines.spector;
+    let spectorCfg: { enabled?: boolean; required_for_ui?: boolean } | undefined;
+    if (spectorRaw !== undefined) {
+      if (!spectorRaw || typeof spectorRaw !== 'object' || Array.isArray(spectorRaw)) {
+        throw new Error('engines.spector must be an object.');
+      }
+      const s = spectorRaw as Record<string, unknown>;
+      if (s.enabled !== undefined && typeof s.enabled !== 'boolean') throw new Error('engines.spector.enabled must be a boolean.');
+      if (s.required_for_ui !== undefined && typeof s.required_for_ui !== 'boolean') throw new Error('engines.spector.required_for_ui must be a boolean.');
+      spectorCfg = {
+        ...(s.enabled !== undefined ? { enabled: s.enabled } : {}),
+        ...(s.required_for_ui !== undefined ? { required_for_ui: s.required_for_ui } : {}),
+      };
+    }
+    engines = {
+      septum: parseEngineConfig(rawEngines.septum, 'septum'),
+      strata: parseEngineConfig(rawEngines.strata, 'strata'),
+      openapi: parseEngineConfig(rawEngines.openapi, 'openapi'),
+      spector: spectorCfg,
+    };
+  }
+
+  return { ...(runner ? { runner } : {}), checks, ...(engines ? { engines } : {}) };
 }
 
 async function normalizeCommand(workspaceRoot: string, runner: unknown, configHash: string, requiresJUnit: boolean): Promise<RunnerConfig> {

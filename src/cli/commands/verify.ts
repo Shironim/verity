@@ -1,26 +1,28 @@
-import { runVerification, runBatchVerification } from '../../core/verification';
+import { runDiffVerification } from '../../core/verification';
 
-export async function runVerifyCommand(contractPath: string): Promise<void> {
+export async function runVerifyCommand(options: {
+  rootDir?: string;
+  base?: string;
+  candidate?: string;
+  engines?: string[];
+}): Promise<void> {
   const cancellation = new AbortController();
   const onInterrupt = (): void => cancellation.abort();
   process.once('SIGINT', onInterrupt);
   try {
-    const result = await runVerification(contractPath, process.cwd(), { signal: cancellation.signal });
+    const result = await runDiffVerification({
+      rootDir: options.rootDir,
+      base: options.base,
+      candidate: options.candidate,
+      engines: options.engines,
+      signal: cancellation.signal,
+    });
     console.log(JSON.stringify(result, null, 2));
-    process.exitCode = result.status === 'PASS' ? 0 : result.status === 'FAIL' ? 1 : 2;
-  } finally {
-    process.removeListener('SIGINT', onInterrupt);
-  }
-}
-
-export async function runVerifyAllCommand(rootDir: string = process.cwd()): Promise<void> {
-  const cancellation = new AbortController();
-  const onInterrupt = (): void => cancellation.abort();
-  process.once('SIGINT', onInterrupt);
-  try {
-    const result = await runBatchVerification(rootDir, { signal: cancellation.signal });
-    console.log(JSON.stringify(result, null, 2));
-    process.exitCode = result.failed > 0 ? 1 : result.unknown > 0 || result.total === 0 ? 2 : 0;
+    process.exitCode = result.gate.verification === 'FAIL'
+      ? 1
+      : result.gate.gate === 'ALLOW'
+        ? 0
+        : 2;
   } finally {
     process.removeListener('SIGINT', onInterrupt);
   }

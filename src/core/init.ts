@@ -15,14 +15,13 @@ export interface InitResult {
   agent: AgentTarget;
   skillDirectory: string;
   mcpConfigPath?: string;
-  contractsDirectoryCreated: boolean;
-  featureTemplateCreated: boolean;
-  domainTemplateCreated: boolean;
+  verityDirCreated: boolean;
+  invariantsStarterCreated: boolean;
   instructionsInstalled: boolean;
   skillsInstalled: boolean;
   mcpConfigUpdated?: boolean;
   gitignoreUpdated: boolean;
-  recommendedPrompt?: string;
+  recommendedPrompt: string;
 }
 
 interface HarnessLayout {
@@ -39,8 +38,21 @@ const HARNESS_LAYOUTS: Record<AgentTarget, HarnessLayout> = {
   antigravity: { baseDir: '.gemini', instructionsFile: 'AGENTS.md', mcpConfigFile: '.gemini/mcp_config.json' },
 };
 
+const STARTER_INVARIANTS = `# Optional repo-wide critical invariants (promoted from real incidents or reviews).
+# Zero invariants are required to run \`verity verify\`.
+invariants: []
+# Example:
+#   - id: INV-PRICE-SSOT
+#     paths:
+#       - "src/checkout/**"
+#       - "frontend/src/pages/checkout/**"
+#     rule: "Pricing and discount rules must remain single-source in backend PricingService."
+#     severity: blocking
+#     required_engines: ["septum", "strata"]
+`;
+
 const FIRST_RUN_RECOMMENDED_PROMPT =
-  'Use the use-verity and feature-contract skills to inspect this project with verity_discover, draft .verity/config.json (test runner with JUnit XML output, checks, and contract roots) and initial domain records in .verity/domains/, and present the proposed configuration to me for confirmation before running verity_verify.';
+  'Use the use-verity skill to run verity_verify on the current diff, inspect any cross-engine drift or clone warnings, verify affected UI routes with spector if listed in ui_plan, and summarize with verity_dossier.';
 
 function assertNoSymlink(path: string): void {
   try {
@@ -84,12 +96,10 @@ function templatesDirectory(): string {
     resolve(import.meta.dir, '../templates'),
     resolve(import.meta.dir, '../../../templates'),
   ];
-  const found = candidates.find((candidate) =>
-    existsSync(join(candidate, 'instructions.md')) &&
-    existsSync(join(candidate, 'contracts/feature-template.md')) &&
-    existsSync(join(candidate, 'skills/feature-contract/SKILL.md')) &&
-    existsSync(join(candidate, 'skills/feature-contract/assets/domain-template.md')) &&
-    existsSync(join(candidate, 'skills/use-verity/SKILL.md'))
+  const found = candidates.find(
+    (candidate) =>
+      existsSync(join(candidate, 'instructions.md')) &&
+      existsSync(join(candidate, 'skills/use-verity/SKILL.md')),
   );
   if (!found) throw new Error('Verity templates are missing from the package.');
   return found;
@@ -129,7 +139,6 @@ function ensureVerityMcpConfig(rootDir: string, agent: AgentTarget, mcpConfigFil
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
       data = parsed as Record<string, unknown>;
     } catch {
-      // Preserve malformed user JSON config without overwriting.
       return false;
     }
   }
@@ -162,93 +171,51 @@ function ensureVerityMcpConfig(rootDir: string, agent: AgentTarget, mcpConfigFil
   return true;
 }
 
-/** Core-owned, non-destructive workspace initialization shared by CLI and MCP adapters. */
+/** Non-destructive zero-ceremony workspace initialization shared by CLI and library callers. */
 export async function initializeWorkspace(options: InitOptions = {}): Promise<InitResult> {
   const agent = options.agent ?? 'agents';
-  if (!SUPPORTED_AGENTS.includes(agent)) throw new AdapterInputError(`Unsupported agent '${agent}'. Choose: ${SUPPORTED_AGENTS.join(', ')}.`);
+  if (!SUPPORTED_AGENTS.includes(agent)) {
+    throw new AdapterInputError(`Unsupported agent '${agent}'. Choose: ${SUPPORTED_AGENTS.join(', ')}.`);
+  }
   const layout = HARNESS_LAYOUTS[agent];
-  const skillDirectory = `${layout.baseDir}/skills/feature-contract`;
+  const skillDirectory = `${layout.baseDir}/skills/use-verity`;
   const rootDir = resolve(options.cwd || process.cwd());
   assertNoSymlink(rootDir);
   if (!lstatSync(rootDir).isDirectory()) throw new Error(`Initialization target is not a directory: ${rootDir}`);
   const templatesDir = templatesDirectory();
-  const result: InitResult = {
-    agent,
-    skillDirectory,
-    mcpConfigPath: layout.mcpConfigFile,
-    contractsDirectoryCreated: false,
-    featureTemplateCreated: false,
-    domainTemplateCreated: false,
-    instructionsInstalled: false,
-    skillsInstalled: false,
-    mcpConfigUpdated: false,
-    gitignoreUpdated: false,
-  };
 
-  const contractsDir = join(rootDir, '.verity/contracts');
-  result.contractsDirectoryCreated = ensureDirectory(contractsDir);
-  const contractTarget = join(contractsDir, 'feature-template.md');
-  assertNoSymlink(contractTarget);
-  if (!existsSync(contractTarget)) {
-    result.featureTemplateCreated = writeFileIfAbsent(contractTarget, readFileSync(join(templatesDir, 'contracts/feature-template.md'), 'utf8'));
-  }
+  const verityDir = join(rootDir, '.verity');
+  const verityDirCreated = ensureDirectory(verityDir);
+  const invariantsTarget = join(verityDir, 'invariants.yml');
+  assertNoSymlink(invariantsTarget);
+  const invariantsStarterCreated = writeFileIfAbsent(invariantsTarget, STARTER_INVARIANTS);
 
-  const domainTemplate = readFileSync(join(templatesDir, 'skills/feature-contract/assets/domain-template.md'), 'utf8');
-  const domainsDir = join(rootDir, '.verity/domains');
-  ensureDirectory(domainsDir);
-  const domainTarget = join(domainsDir, 'domain-template.md');
-  assertNoSymlink(domainTarget);
-  result.domainTemplateCreated = writeFileIfAbsent(domainTarget, domainTemplate);
-
+  let instructionsInstalled = false;
   const instructionsTarget = join(rootDir, layout.instructionsFile);
   assertNoSymlink(instructionsTarget);
   const templateInstructions = readFileSync(join(templatesDir, 'instructions.md'), 'utf8');
   if (!existsSync(instructionsTarget)) {
-    result.instructionsInstalled = writeFileIfAbsent(instructionsTarget, templateInstructions);
+    instructionsInstalled = writeFileIfAbsent(instructionsTarget, templateInstructions);
   } else {
     const existing = readFileSync(instructionsTarget, 'utf8');
     if (!existing.includes('# Verity Verification Workflow')) {
-      const latest = readFileSync(instructionsTarget, 'utf8');
-      if (!latest.includes('# Verity Verification Workflow')) {
-        appendFileSync(instructionsTarget, `${latest.endsWith('\n') ? '' : '\n'}\n---\n\n${templateInstructions}`, 'utf8');
-        result.instructionsInstalled = true;
-      }
+      appendFileSync(instructionsTarget, `${existing.endsWith('\n') ? '' : '\n'}\n---\n\n${templateInstructions}`, 'utf8');
+      instructionsInstalled = true;
     }
   }
 
-  {
-    const skillDir = join(rootDir, skillDirectory);
-    ensureDirectory(skillDir);
-    const skillTarget = join(skillDir, 'SKILL.md');
-    assertNoSymlink(skillTarget);
-    if (!existsSync(skillTarget)) {
-      result.skillsInstalled = writeFileIfAbsent(skillTarget, readFileSync(join(templatesDir, 'skills/feature-contract/SKILL.md'), 'utf8'));
-    }
-    const assetsDir = join(skillDir, 'assets');
-    ensureDirectory(assetsDir);
-    const assetTarget = join(assetsDir, 'domain-template.md');
-    assertNoSymlink(assetTarget);
-    writeFileIfAbsent(assetTarget, domainTemplate);
+  const useVerityDir = join(rootDir, skillDirectory);
+  ensureDirectory(useVerityDir);
+  const useVerityTarget = join(useVerityDir, 'SKILL.md');
+  assertNoSymlink(useVerityTarget);
+  const skillsInstalled = writeFileIfAbsent(useVerityTarget, readFileSync(join(templatesDir, 'skills/use-verity/SKILL.md'), 'utf8'));
 
-    const useVerityDir = join(rootDir, `${layout.baseDir}/skills/use-verity`);
-    ensureDirectory(useVerityDir);
-    const useVerityTarget = join(useVerityDir, 'SKILL.md');
-    assertNoSymlink(useVerityTarget);
-    if (!existsSync(useVerityTarget)) {
-      result.skillsInstalled = writeFileIfAbsent(useVerityTarget, readFileSync(join(templatesDir, 'skills/use-verity/SKILL.md'), 'utf8')) || result.skillsInstalled;
-    }
-  }
+  const mcpConfigUpdated = ensureVerityMcpConfig(rootDir, agent, layout.mcpConfigFile);
 
-  result.mcpConfigUpdated = ensureVerityMcpConfig(rootDir, agent, layout.mcpConfigFile);
-
+  let gitignoreUpdated = false;
   const gitignorePath = join(rootDir, '.gitignore');
   assertNoSymlink(gitignorePath);
-  const requiredIgnores = [
-    '.verity/runs/',
-    '.verity/verity.db',
-    '.verity/verity.db-wal',
-    '.verity/verity.db-shm',
-  ];
+  const requiredIgnores = ['.verity/runs/', '.verity/locks/'];
   if (existsSync(gitignorePath)) {
     const content = readFileSync(gitignorePath, 'utf8');
     const lines = content.split('\n');
@@ -260,13 +227,22 @@ export async function initializeWorkspace(options: InitOptions = {}): Promise<In
     if (missing.length > 0) {
       const separator = content.endsWith('\n') || content.length === 0 ? '' : '\n';
       writeFileSync(gitignorePath, `${content}${separator}${missing.join('\n')}\n`, 'utf8');
-      result.gitignoreUpdated = true;
+      gitignoreUpdated = true;
     }
   } else {
-    result.gitignoreUpdated = writeFileIfAbsent(gitignorePath, `${requiredIgnores.join('\n')}\n`);
+    gitignoreUpdated = writeFileIfAbsent(gitignorePath, `${requiredIgnores.join('\n')}\n`);
   }
-  if (!existsSync(join(rootDir, '.verity/config.json'))) {
-    result.recommendedPrompt = FIRST_RUN_RECOMMENDED_PROMPT;
-  }
-  return result;
+
+  return {
+    agent,
+    skillDirectory,
+    mcpConfigPath: layout.mcpConfigFile,
+    verityDirCreated,
+    invariantsStarterCreated,
+    instructionsInstalled,
+    skillsInstalled,
+    mcpConfigUpdated,
+    gitignoreUpdated,
+    recommendedPrompt: FIRST_RUN_RECOMMENDED_PROMPT,
+  };
 }

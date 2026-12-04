@@ -8,11 +8,12 @@ import {
 import { VERITY_TOOLS, findTool } from './tools';
 import packageMetadata from '../../package.json';
 
-export const VERITY_INSTRUCTIONS = `Verity MCP Server — Cross-Language Verification Engine
-- Use 'verity_discover' before changing feature behavior or auditing tests to inventory contracts, test candidates, AST assertion/mock signals, and freshness (supports optional featureId/contractPath filter).
-- Use 'verity_check' to validate one feature contract and evaluate its read-only readiness gate (completeness, weak-test warnings, document_diffs, approval, and CURRENT/STALE freshness) without running tests.
-- Use 'verity_verify' to execute configured command checks and the business runner, reconcile required JUnit test IDs, and write fresh evidence to .verity/runs.
-Contract completeness and source inspection do not establish business approval or runtime correctness.`;
+export const VERITY_INSTRUCTIONS = `Verity MCP Server — Diff-First Verification Orchestrator & Evidence Ledger
+- Use 'verity_plan' before editing to check matched invariants (.verity/invariants.yml), clone/duplicate risks, and blast-radius consumers.
+- Use 'verity_verify' after editing to verify git diff across active engines (septum, strata, openapi, checks, junit), correlate cross-engine drift, and generate an atomic run under .verity/runs/.
+- When 'verity_verify' returns 'ui_plan' routes, run Spector MCP checks on those routes and record the result via 'verity_record_evidence'.
+- Use 'verity_dossier' to produce a concise 60-second review summary for human approval or PR handoff.
+Gate status ALLOW/BLOCK is advisory and strictly bound to the current diff_fingerprint.`;
 
 export function createMcpServer(): Server {
   const server = new Server(
@@ -25,7 +26,7 @@ export function createMcpServer(): Server {
         tools: {},
       },
       instructions: VERITY_INSTRUCTIONS,
-    }
+    },
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
