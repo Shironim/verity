@@ -1,12 +1,14 @@
-import { existsSync } from 'node:fs';
-import { cp, lstat, mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { existsSync, readdirSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve, sep } from 'node:path';
-import { withBaseWorktree, type GitDiffSnapshot } from '../git-diff';
+import { dirname, join, posix, relative, resolve, sep } from 'node:path';
+import { parseDocument } from 'yaml';
+import { EMPTY_TREE_SHA, readGitFileAtCommit, type GitDiffSnapshot } from '../git-diff';
 import type { VerificationConfig } from '../verification/types';
-import { isWithin } from '../workspace-files';
+import { isWithin, readBoundedWorkspaceFile } from '../workspace-files';
 import {
   extractJsonFromMcpText,
+  resolveAdapterCommand,
   type AdapterExecutionContext,
   type DriftFinding,
   type EndpointChangeRef,
@@ -14,40 +16,197 @@ import {
   type VerifierAdapter,
 } from './types';
 
+const MAX_OPENAPI_SPECS = 5;
 const MAX_SPEC_COPY_FILES = 128;
 const MAX_SPEC_COPY_BYTES = 8 * 1024 * 1024;
-const SKIP_DIRS = new Set(['.git', 'node_modules', '.verity', '.septum', '.strata', 'dist', 'build']);
+const REF_PATTERN = /(?:^|[\s,{])['"]?\$ref['"]?\s*:\s*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([^\s#,}\]]+))/gm;
+const OPENAPI_ROOT_FILENAMES = ['openapi.yml', 'openapi.yaml', 'openapi.json', 'swagger.yml', 'swagger.yaml', 'swagger.json'] as const;
+const OPENAPI_DIRECT_SUBDIRS = ['api', 'docs', 'spec', 'specs', 'openapi', 'backend'] as const;
+const OPENAPI_MONOREPO_CONTAINERS = ['services', 'apps', 'packages', 'backend'] as const;
+const IGNORED_DATA_FILE_RE = /(?:^|\/)(?:package(?:-lock)?\.json|tsconfig(?:\.[^/]+)?\.json|jsconfig(?:\.[^/]+)?\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml)$/i;
 
-async function copyWorkspaceSpecsToTarget(workspaceRoot: string, targetDir: string): Promise<void> {
-  let filesCopied = 0;
-  let bytesCopied = 0;
-
-  const walk = async (dir: string): Promise<void> => {
-    if (filesCopied >= MAX_SPEC_COPY_FILES || bytesCopied >= MAX_SPEC_COPY_BYTES) return;
-    const entries = await readdir(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (filesCopied >= MAX_SPEC_COPY_FILES || bytesCopied >= MAX_SPEC_COPY_BYTES) return;
-      if (entry.isSymbolicLink()) continue;
-      const abs = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) await walk(abs);
-        continue;
-      }
-      if (entry.isFile() && /\.(?:ya?ml|json)$/i.test(entry.name)) {
-        const rel = relative(workspaceRoot, abs).split(sep).join('/');
-        if (rel === 'package-lock.json' || rel === 'bun.lock') continue;
-        const info = await lstat(abs);
-        if (info.size > MAX_SPEC_COPY_BYTES || bytesCopied + info.size > MAX_SPEC_COPY_BYTES) continue;
-        const dest = join(targetDir, rel);
-        await mkdir(dirname(dest), { recursive: true });
-        await cp(abs, dest);
-        filesCopied += 1;
-        bytesCopied += info.size;
+/**
+ * Shallow O(1) discovery of conventional root OpenAPI specs across single repos and monorepos.
+ * Never performs a recursive full-repo walk.
+ */
+function findShallowOpenApiRootSpecs(workspaceRoot: string): string[] {
+  const found = new Set<string>();
+  const checkDir = (relDir: string): void => {
+    const absDir = relDir ? join(workspaceRoot, relDir) : workspaceRoot;
+    if (!existsSync(absDir)) return;
+    for (const filename of OPENAPI_ROOT_FILENAMES) {
+      if (existsSync(join(absDir, filename))) {
+        found.add(relDir ? `${relDir}/${filename}` : filename);
       }
     }
   };
 
-  await walk(workspaceRoot);
+  checkDir('');
+  for (const sub of OPENAPI_DIRECT_SUBDIRS) checkDir(sub);
+
+  for (const container of OPENAPI_MONOREPO_CONTAINERS) {
+    const containerAbs = join(workspaceRoot, container);
+    if (!existsSync(containerAbs)) continue;
+    try {
+      const entries = readdirSync(containerAbs, { withFileTypes: true }).slice(0, 24);
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
+        checkDir(`${container}/${entry.name}`);
+        checkDir(`${container}/${entry.name}/docs`);
+        checkDir(`${container}/${entry.name}/api`);
+      }
+    } catch {
+      // Ignore unreadable directories.
+    }
+  }
+
+  return [...found].sort();
+}
+
+function getChangedCandidateSpecDataFiles(diff: GitDiffSnapshot): string[] {
+  return diff.changed_files
+    .map((c) => c.path)
+    .filter((p) => /\.(?:ya?ml|json)$/i.test(p) && !IGNORED_DATA_FILE_RE.test(p));
+}
+
+async function specClosureTouchesAnyFile(
+  rootSpecRel: string,
+  changedSet: ReadonlySet<string>,
+  readFileBytes: (workspaceRelPath: string) => Promise<Buffer | null>,
+): Promise<boolean> {
+  const visited = new Set<string>([rootSpecRel]);
+  const queue: string[] = [rootSpecRel];
+
+  while (queue.length > 0 && visited.size <= MAX_SPEC_COPY_FILES) {
+    const current = queue.shift()!;
+    if (changedSet.has(current)) return true;
+    const bytes = await readFileBytes(current);
+    if (!bytes) continue;
+    const refs = extractRelativeRefPaths(bytes.toString('utf8'), current);
+    for (const refRel of refs) {
+      if (changedSet.has(refRel)) return true;
+      if (!visited.has(refRel)) {
+        visited.add(refRel);
+        queue.push(refRel);
+      }
+    }
+  }
+  return false;
+}
+
+function normalizeRelativeRef(rawRef: string, baseDir: string): string | null {
+  const trimmed = rawRef.trim();
+  if (!trimmed || trimmed.startsWith('#') || /^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return null;
+  const filePart = trimmed.split('#')[0]?.trim();
+  if (!filePart) return null;
+  const normalized = posix.normalize(baseDir === '.' ? filePart : posix.join(baseDir, filePart));
+  if (!normalized || normalized.startsWith('/') || normalized === '..' || normalized.startsWith('../')) return null;
+  return normalized;
+}
+
+function collectRefsFromAst(node: unknown, baseDir: string, out: Set<string>, depth = 0): void {
+  if (!node || typeof node !== 'object' || depth > 64) return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectRefsFromAst(item, baseDir, out, depth + 1);
+    return;
+  }
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+    if (key === '$ref' && typeof value === 'string') {
+      const normalized = normalizeRelativeRef(value, baseDir);
+      if (normalized) out.add(normalized);
+    } else if (value && typeof value === 'object') {
+      collectRefsFromAst(value, baseDir, out, depth + 1);
+    }
+  }
+}
+
+export function extractRelativeRefPaths(source: string, currentRelPath: string): string[] {
+  const baseDir = posix.dirname(currentRelPath.replace(/\\/g, '/'));
+  const results = new Set<string>();
+
+  // Prefer real YAML/JSON AST parsing (handles multiline folded scalars, anchors, and ignores comments).
+  try {
+    const doc = parseDocument(source, { uniqueKeys: false });
+    if (doc.errors.length === 0) {
+      const parsed: unknown = doc.toJS({ maxAliasCount: 50 });
+      collectRefsFromAst(parsed, baseDir, results);
+      return [...results];
+    }
+  } catch {
+    // Fall through to regex extraction for syntactically broken specs so diagnostics can still run.
+  }
+
+  REF_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = REF_PATTERN.exec(source)) !== null) {
+    const rawRef = match[1] ?? match[2] ?? match[3] ?? '';
+    const normalized = normalizeRelativeRef(rawRef, baseDir);
+    if (normalized) results.add(normalized);
+  }
+  return [...results];
+}
+
+async function materializeRefScopedSpecs(options: {
+  entryRelPaths: string[];
+  targetDir: string;
+  readFileBytes: (workspaceRelPath: string) => Promise<Buffer | null>;
+}): Promise<Set<string>> {
+  const { entryRelPaths, targetDir, readFileBytes } = options;
+  const written = new Set<string>();
+  const queued = new Set<string>();
+  const queue: string[] = [];
+
+  for (const rel of entryRelPaths) {
+    const norm = posix.normalize(rel.replace(/\\/g, '/'));
+    if (!norm || norm.startsWith('/') || norm === '..' || norm.startsWith('../') || queued.has(norm)) continue;
+    queued.add(norm);
+    queue.push(norm);
+  }
+
+  let filesCopied = 0;
+  let bytesCopied = 0;
+
+  while (queue.length > 0 && filesCopied < MAX_SPEC_COPY_FILES) {
+    const rel = queue.shift()!;
+    const bytes = await readFileBytes(rel);
+    if (!bytes) continue;
+    if (bytes.byteLength > MAX_SPEC_COPY_BYTES || bytesCopied + bytes.byteLength > MAX_SPEC_COPY_BYTES) continue;
+
+    const dest = resolve(targetDir, rel);
+    if (!isWithin(targetDir, dest)) continue;
+    await mkdir(dirname(dest), { recursive: true });
+    await writeFile(dest, bytes);
+    written.add(rel);
+    filesCopied += 1;
+    bytesCopied += bytes.byteLength;
+
+    if (/\.(?:ya?ml|json)$/i.test(rel)) {
+      const refs = extractRelativeRefPaths(bytes.toString('utf8'), rel);
+      for (const nextRel of refs) {
+        if (!queued.has(nextRel)) {
+          queued.add(nextRel);
+          queue.push(nextRel);
+        }
+      }
+    }
+  }
+
+  return written;
+}
+
+function parseDiffEndpoint(entry: Record<string, unknown>): { method: string; path: string } {
+  const rawMethod = typeof entry.method === 'string' ? entry.method.trim().toUpperCase() : '';
+  const rawPath = typeof entry.path === 'string' ? entry.path.trim() : '';
+  if (rawMethod || rawPath) {
+    return { method: rawMethod, path: rawPath };
+  }
+  const rawEndpoint = typeof entry.endpoint === 'string' ? entry.endpoint.trim() : '';
+  if (!rawEndpoint) return { method: '', path: '' };
+  const match = rawEndpoint.match(/^([A-Za-z]+)\s+(.+)$/);
+  if (match) {
+    return { method: match[1]!.toUpperCase(), path: match[2]!.trim() };
+  }
+  return { method: '', path: rawEndpoint };
 }
 
 export const openapiAdapter: VerifierAdapter = {
@@ -55,16 +214,18 @@ export const openapiAdapter: VerifierAdapter = {
 
   shouldRun(diff: GitDiffSnapshot, config?: VerificationConfig): boolean {
     if (config?.engines?.openapi?.enabled === false) return false;
-    return diff.buckets.openapi_files.length > 0;
+    if (diff.buckets.openapi_files.length > 0) return true;
+    // Also trigger when a child $ref schema (.yml/.yaml/.json) changed in a workspace that has a root OpenAPI spec.
+    if (getChangedCandidateSpecDataFiles(diff).length === 0) return false;
+    return findShallowOpenApiRootSpecs(diff.workspace_root).length > 0;
   },
 
   async execute(ctx: AdapterExecutionContext): Promise<LayerResult> {
     const started = Date.now();
     const { diff, config, runtime, signal } = ctx;
     const cfg = config?.engines?.openapi;
-    const customCmd = cfg?.command;
-    const bin = customCmd?.[0] ?? runtime.resolveBinary(['openapi-mcp'], diff.workspace_root);
-    if (!bin) {
+    const resolved = resolveAdapterCommand(cfg?.command, ['openapi-mcp'], diff.workspace_root, runtime);
+    if (!resolved) {
       return {
         engine: 'openapi',
         status: 'SKIPPED',
@@ -74,24 +235,106 @@ export const openapiAdapter: VerifierAdapter = {
       };
     }
 
-    const prefixArgs = customCmd ? customCmd.slice(1) : [];
+    const { bin, prefixArgs } = resolved;
     const timeoutMs = cfg?.timeout_ms ?? 30_000;
     const findings: DriftFinding[] = [];
     const endpointChanges: EndpointChangeRef[] = [];
     const limitations: string[] = ['static_spec_analysis_only'];
 
-    const targetSpecs = diff.buckets.openapi_files.slice(0, 5);
+    const workspaceRelFromRepo = relative(diff.repo_root, diff.workspace_root).split(sep).join('/');
+    const toRepoRel = (workspaceRel: string): string =>
+      workspaceRelFromRepo ? `${workspaceRelFromRepo}/${workspaceRel}` : workspaceRel;
+
+    const readWorkingFile = async (workspaceRel: string): Promise<Buffer | null> => {
+      try {
+        const abs = resolve(diff.workspace_root, workspaceRel);
+        if (!isWithin(diff.workspace_root, abs)) return null;
+        return await readBoundedWorkspaceFile(abs, diff.workspace_root, MAX_SPEC_COPY_BYTES);
+      } catch {
+        return null;
+      }
+    };
+
+    const readCandidateFile = (workspaceRel: string): Promise<Buffer | null> =>
+      diff.candidate_sha
+        ? readGitFileAtCommit(diff.repo_root, diff.candidate_sha, toRepoRel(workspaceRel), MAX_SPEC_COPY_BYTES)
+        : readWorkingFile(workspaceRel);
+
+    const affectedSpecSet = new Set<string>(diff.buckets.openapi_files);
+    const indirectTriggeredSpecs = new Set<string>();
+    const changedDataFiles = getChangedCandidateSpecDataFiles(diff);
+    if (changedDataFiles.length > 0) {
+      const changedDataSet = new Set(changedDataFiles);
+      const shallowRoots = findShallowOpenApiRootSpecs(diff.workspace_root);
+      for (const rootSpec of shallowRoots) {
+        if (affectedSpecSet.has(rootSpec)) continue;
+        if (await specClosureTouchesAnyFile(rootSpec, changedDataSet, readCandidateFile)) {
+          affectedSpecSet.add(rootSpec);
+          indirectTriggeredSpecs.add(rootSpec);
+        }
+      }
+    }
+
+    const allAffectedSpecs = [...affectedSpecSet].sort();
+    if (allAffectedSpecs.length === 0) {
+      return {
+        engine: 'openapi',
+        status: 'SKIPPED',
+        duration_ms: Date.now() - started,
+        findings: [],
+        limitations: ['not_applicable_to_diff'],
+      };
+    }
+
+    if (allAffectedSpecs.length > MAX_OPENAPI_SPECS) {
+      limitations.push('openapi_diff_truncated');
+    }
+    const targetSpecs = allAffectedSpecs.slice(0, MAX_OPENAPI_SPECS);
     let sawInfraUnknown = false;
 
-    for (const specRel of targetSpecs) {
-      const changedMeta = diff.changed_files.find((c) => c.path === specRel);
-      const isDeleted = changedMeta?.status === 'D';
+    const specsToDiff = diff.unborn_head || diff.base_sha === EMPTY_TREE_SHA
+      ? []
+      : targetSpecs.filter((specRel) => {
+          if (indirectTriggeredSpecs.has(specRel)) return true;
+          const meta = diff.changed_files.find((c) => c.path === specRel);
+          return Boolean(meta && meta.status !== 'A' && meta.status !== 'D');
+        });
 
-      if (!isDeleted) {
+    const needsSandbox = Boolean(diff.candidate_sha) || specsToDiff.length > 0;
+    const sandboxRoot = needsSandbox ? await mkdtemp(join(tmpdir(), 'verity-oas-diff-')) : undefined;
+
+    try {
+      const targetCopyRoot = sandboxRoot ? join(sandboxRoot, 'target') : undefined;
+      if (targetCopyRoot) {
+        await mkdir(targetCopyRoot, { recursive: true });
+        const nonDeletedSpecs = targetSpecs.filter(
+          (specRel) => diff.changed_files.find((c) => c.path === specRel)?.status !== 'D',
+        );
+        if (diff.candidate_sha) {
+          const candSha = diff.candidate_sha;
+          await materializeRefScopedSpecs({
+            entryRelPaths: nonDeletedSpecs,
+            targetDir: targetCopyRoot,
+            readFileBytes: (rel) => readGitFileAtCommit(diff.repo_root, candSha, toRepoRel(rel), MAX_SPEC_COPY_BYTES),
+          });
+        } else {
+          await materializeRefScopedSpecs({
+            entryRelPaths: nonDeletedSpecs,
+            targetDir: targetCopyRoot,
+            readFileBytes: readWorkingFile,
+          });
+        }
+      }
+
+      const checkRoot = diff.candidate_sha && targetCopyRoot ? targetCopyRoot : diff.workspace_root;
+      for (const specRel of targetSpecs) {
+        const changedMeta = diff.changed_files.find((c) => c.path === specRel);
+        if (changedMeta?.status === 'D') continue;
+
         const checkRes = await runtime.runCommand(
           bin,
-          [...prefixArgs, 'check', '--root', diff.workspace_root, '--spec', specRel, '--strict', '--json'],
-          { cwd: diff.workspace_root, timeoutMs, signal },
+          [...prefixArgs, 'check', '--root', checkRoot, '--spec', specRel, '--strict', '--json'],
+          { cwd: checkRoot, timeoutMs, signal },
         );
         if (checkRes.timed_out) {
           sawInfraUnknown = true;
@@ -138,115 +381,116 @@ export const openapiAdapter: VerifierAdapter = {
               });
             }
           }
+        } else if (checkRes.exit_code !== 0) {
+          sawInfraUnknown = true;
+          findings.push({
+            id: `openapi:check-err:${specRel}`,
+            engine: 'openapi',
+            severity: 'warning',
+            code: 'ENGINE_EXECUTION_FAILED',
+            title: `OpenAPI check failed for ${specRel} (exit ${checkRes.exit_code ?? '?'})`,
+            file: specRel,
+            detail: (checkRes.stderr || 'openapi-mcp check exited non-zero without JSON output.').slice(0, 500),
+          });
         }
       }
 
-      // Run breaking-change diff when spec existed in base and exists in candidate.
-      const baseSpecRel = changedMeta?.previous_path ?? specRel;
-      if (changedMeta && changedMeta.status !== 'A' && !isDeleted) {
-        const workspaceRelFromRepo = relative(diff.repo_root, diff.workspace_root).split(sep).join('/');
-        const repoBaseSpecRel = workspaceRelFromRepo ? `${workspaceRelFromRepo}/${baseSpecRel}` : baseSpecRel;
+      if (specsToDiff.length > 0 && sandboxRoot) {
+        const baseCopyRoot = join(sandboxRoot, 'base');
+        await mkdir(baseCopyRoot, { recursive: true });
+        const baseSpecRels = specsToDiff.map((specRel) => {
+          const changedMeta = diff.changed_files.find((c) => c.path === specRel);
+          return changedMeta?.previous_path ?? specRel;
+        });
+        const materializedBase = await materializeRefScopedSpecs({
+          entryRelPaths: baseSpecRels,
+          targetDir: baseCopyRoot,
+          readFileBytes: (rel) => readGitFileAtCommit(diff.repo_root, diff.base_sha, toRepoRel(rel), MAX_SPEC_COPY_BYTES),
+        });
 
-        await withBaseWorktree(diff.repo_root, diff.base_sha, async (baseWt) => {
-          const baseSpecInWt = resolve(baseWt, repoBaseSpecRel);
-          if (!isWithin(baseWt, baseSpecInWt) || !existsSync(baseSpecInWt)) {
-            return;
-          }
-          const sandboxRoot = await mkdtemp(join(tmpdir(), 'verity-oas-diff-'));
-          try {
-            const baseCopyRoot = join(sandboxRoot, 'base');
-            const targetCopyRoot = join(sandboxRoot, 'target');
-            await mkdir(baseCopyRoot, { recursive: true });
-            await mkdir(targetCopyRoot, { recursive: true });
+        for (const specRel of specsToDiff) {
+          const changedMeta = diff.changed_files.find((c) => c.path === specRel);
+          const baseSpecRel = posix.normalize((changedMeta?.previous_path ?? specRel).replace(/\\/g, '/'));
+          if (!materializedBase.has(baseSpecRel)) continue;
 
-            const wtWorkspace = workspaceRelFromRepo ? resolve(baseWt, workspaceRelFromRepo) : baseWt;
-            await copyWorkspaceSpecsToTarget(wtWorkspace, baseCopyRoot);
-            if (diff.candidate_sha) {
-              await withBaseWorktree(diff.repo_root, diff.candidate_sha, async (candWt) => {
-                const candWorkspace = workspaceRelFromRepo ? resolve(candWt, workspaceRelFromRepo) : candWt;
-                await copyWorkspaceSpecsToTarget(candWorkspace, targetCopyRoot);
-              });
-            } else {
-              await copyWorkspaceSpecsToTarget(diff.workspace_root, targetCopyRoot);
-            }
+          const baseRelArg = `base/${baseSpecRel}`;
+          const targetRelArg = `target/${specRel}`;
+          const diffRes = await runtime.runCommand(
+            bin,
+            [...prefixArgs, 'diff', baseRelArg, targetRelArg, '--root', sandboxRoot, '--fail-on-breaking', '--json'],
+            { cwd: sandboxRoot, timeoutMs, signal },
+          );
+          if (diffRes.timed_out) {
+            sawInfraUnknown = true;
+            findings.push({
+              id: `openapi:diff-timeout:${specRel}`,
+              engine: 'openapi',
+              severity: 'warning',
+              code: 'ENGINE_TIMED_OUT',
+              title: `OpenAPI diff timed out for ${specRel}`,
+              file: specRel,
+              detail: 'openapi-mcp diff exceeded timeout.',
+            });
+          } else if (diffRes.stdout.trim()) {
+            try {
+              const parsedDiff = extractJsonFromMcpText(diffRes.stdout) as Record<string, unknown>;
+              const breaking = Array.isArray(parsedDiff.breaking) ? (parsedDiff.breaking as Array<Record<string, unknown>>) : [];
+              const nonBreaking = Array.isArray(parsedDiff.nonBreaking) ? (parsedDiff.nonBreaking as Array<Record<string, unknown>>) : [];
 
-            const baseRelArg = `base/${baseSpecRel}`;
-            const targetRelArg = `target/${specRel}`;
-            const diffRes = await runtime.runCommand(
-              bin,
-              [...prefixArgs, 'diff', baseRelArg, targetRelArg, '--root', sandboxRoot, '--fail-on-breaking', '--json'],
-              { cwd: sandboxRoot, timeoutMs, signal },
-            );
-            if (diffRes.timed_out) {
-              sawInfraUnknown = true;
-              findings.push({
-                id: `openapi:diff-timeout:${specRel}`,
-                engine: 'openapi',
-                severity: 'warning',
-                code: 'ENGINE_TIMED_OUT',
-                title: `OpenAPI diff timed out for ${specRel}`,
-                file: specRel,
-                detail: 'openapi-mcp diff exceeded timeout.',
-              });
-            } else if (diffRes.stdout.trim()) {
-              try {
-                const parsedDiff = extractJsonFromMcpText(diffRes.stdout) as Record<string, unknown>;
-                const breaking = Array.isArray(parsedDiff.breaking) ? (parsedDiff.breaking as Array<Record<string, unknown>>) : [];
-                const nonBreaking = Array.isArray(parsedDiff.nonBreaking) ? (parsedDiff.nonBreaking as Array<Record<string, unknown>>) : [];
-
-                for (const b of breaking) {
-                  const method = String(b.method ?? '').toUpperCase();
-                  const path = String(b.path ?? '');
-                  const changeCode = String(b.code ?? 'BREAKING_CHANGE');
-                  const detail = String(b.message ?? `${changeCode} on ${method} ${path}`);
-                  endpointChanges.push({ method, path, change_code: changeCode, breaking: true, detail });
-                  findings.push({
-                    id: `openapi:breaking:${specRel}:${method}:${path}:${changeCode}`,
-                    engine: 'openapi',
-                    severity: 'blocking',
-                    code: 'API_BREAKING_CHANGE',
-                    title: `Breaking OpenAPI change: ${method} ${path} (${changeCode})`,
-                    file: specRel,
-                    detail,
-                    remediation: 'Update frontend consumers and document/version the API change or record an explicit waiver.',
-                  });
-                }
-
-                for (const nb of nonBreaking.slice(0, 25)) {
-                  const method = String(nb.method ?? '').toUpperCase();
-                  const path = String(nb.path ?? '');
-                  const changeCode = String(nb.code ?? 'NON_BREAKING_CHANGE');
-                  const detail = String(nb.message ?? `${changeCode} on ${method} ${path}`);
-                  endpointChanges.push({ method, path, change_code: changeCode, breaking: false, detail });
-                }
-              } catch {
-                sawInfraUnknown = true;
+              for (const b of breaking) {
+                const { method, path } = parseDiffEndpoint(b);
+                const changeCode = String(b.code ?? 'BREAKING_CHANGE');
+                const endpointLabel = [method, path].filter(Boolean).join(' ') || 'unknown endpoint';
+                const detail = String(b.message ?? `${changeCode} on ${endpointLabel}`);
+                endpointChanges.push({ method, path, change_code: changeCode, breaking: true, detail });
                 findings.push({
-                  id: `openapi:diff-parse-err:${specRel}`,
+                  id: `openapi:breaking:${specRel}:${method}:${path}:${changeCode}`,
                   engine: 'openapi',
-                  severity: 'warning',
-                  code: 'ENGINE_EXECUTION_FAILED',
-                  title: `Unable to parse openapi-mcp diff output for ${specRel}`,
+                  severity: 'blocking',
+                  code: 'API_BREAKING_CHANGE',
+                  title: `Breaking OpenAPI change: ${endpointLabel} (${changeCode})`,
                   file: specRel,
-                  detail: (diffRes.stderr || diffRes.stdout).slice(0, 500),
+                  detail,
+                  remediation: 'Update frontend consumers and document/version the API change or record an explicit waiver.',
                 });
               }
-            } else if (diffRes.exit_code !== 0) {
+
+              for (const nb of nonBreaking.slice(0, 25)) {
+                const { method, path } = parseDiffEndpoint(nb);
+                const changeCode = String(nb.code ?? 'NON_BREAKING_CHANGE');
+                const endpointLabel = [method, path].filter(Boolean).join(' ') || 'unknown endpoint';
+                const detail = String(nb.message ?? `${changeCode} on ${endpointLabel}`);
+                endpointChanges.push({ method, path, change_code: changeCode, breaking: false, detail });
+              }
+            } catch {
               sawInfraUnknown = true;
               findings.push({
-                id: `openapi:diff-err:${specRel}`,
+                id: `openapi:diff-parse-err:${specRel}`,
                 engine: 'openapi',
                 severity: 'warning',
                 code: 'ENGINE_EXECUTION_FAILED',
-                title: `OpenAPI diff failed for ${specRel} (exit ${diffRes.exit_code ?? '?'})`,
+                title: `Unable to parse openapi-mcp diff output for ${specRel}`,
                 file: specRel,
-                detail: (diffRes.stderr || 'openapi-mcp diff exited non-zero without JSON output.').slice(0, 500),
+                detail: (diffRes.stderr || diffRes.stdout).slice(0, 500),
               });
             }
-          } finally {
-            await rm(sandboxRoot, { recursive: true, force: true }).catch(() => {});
+          } else if (diffRes.exit_code !== 0) {
+            sawInfraUnknown = true;
+            findings.push({
+              id: `openapi:diff-err:${specRel}`,
+              engine: 'openapi',
+              severity: 'warning',
+              code: 'ENGINE_EXECUTION_FAILED',
+              title: `OpenAPI diff failed for ${specRel} (exit ${diffRes.exit_code ?? '?'})`,
+              file: specRel,
+              detail: (diffRes.stderr || 'openapi-mcp diff exited non-zero without JSON output.').slice(0, 500),
+            });
           }
-        });
+        }
+      }
+    } finally {
+      if (sandboxRoot) {
+        await rm(sandboxRoot, { recursive: true, force: true }).catch(() => {});
       }
     }
 

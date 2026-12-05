@@ -80,6 +80,7 @@ async function main(): Promise<void> {
         rootDir: parseStringFlag(flags.root),
         files: parseStringList(flags.files),
         query: parseStringFlag(flags.query),
+        json: Boolean(flags.json),
       });
       return;
     }
@@ -96,6 +97,7 @@ async function main(): Promise<void> {
         base: parseStringFlag(flags.base),
         candidate: parseStringFlag(flags.candidate),
         engines: parseStringList(flags.engines),
+        json: Boolean(flags.json),
       });
       return;
     }
@@ -116,6 +118,7 @@ async function main(): Promise<void> {
         waiverFindingId: parseStringFlag(flags.findingId),
         waiverReason: parseStringFlag(flags.reason),
         waiverReviewer: parseStringFlag(flags.reviewer),
+        json: Boolean(flags.json),
       });
       return;
     }

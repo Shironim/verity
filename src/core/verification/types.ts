@@ -14,7 +14,7 @@ export interface JUnitSuiteError {
   message: string;
 }
 
-export type CommandCheckKind = 'syntax' | 'typecheck' | 'build' | 'integration' | 'security' | 'custom';
+export type CommandCheckKind = 'syntax' | 'lint' | 'typecheck' | 'test' | 'build' | 'integration' | 'security' | 'custom';
 
 export interface RunnerConfig {
   command: string[];

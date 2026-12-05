@@ -1,10 +1,14 @@
-import { EngineLockTimeoutError, withEngineLock } from '../lock';
+import { withEngineLock } from '../lock';
 import type { GitDiffSnapshot } from '../git-diff';
 import type { VerificationConfig } from '../verification/types';
 import { normalizeWorkspaceRelPath } from '../workspace-files';
 import {
   extractJsonFromMcpText,
   isSqliteBusyMessage,
+  mapAdapterFailureToLayer,
+  mapMcpErrorToLayer,
+  prioritizeFilesByBlastRadius,
+  resolveAdapterCommand,
   type AdapterExecutionContext,
   type ClonePairRef,
   type ConsumerImpactRef,
@@ -14,7 +18,54 @@ import {
   type VerifierAdapter,
 } from './types';
 
-const MAX_INSPECT_FILES = 12;
+const MAX_PLAN_IMPACT_FILES = 10;
+const MAX_UI_ROUTE_PROBES = 10;
+const FILE_BATCH_CONCURRENCY = 4;
+const STRATA_MAP_MAX_BYTES = 262_144;
+const STRATA_MAP_PAGE_LIMIT = 500;
+const STRATA_MAX_PAGES = 5;
+
+function extractNextCursor(raw: unknown): string | undefined {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const pagination = (obj.pagination && typeof obj.pagination === 'object' ? obj.pagination : undefined) as Record<string, unknown> | undefined;
+  const cursor = pagination?.nextCursor ?? obj.nextCursor;
+  return typeof cursor === 'string' && cursor.trim() ? cursor.trim() : undefined;
+}
+
+async function fetchPaginatedStrataList(
+  callTool: (name: string, args: Record<string, unknown>) => Promise<{ isError?: boolean; text: string }>,
+  baseArgs: Record<string, unknown>,
+  listKeys: string[],
+): Promise<{ errorText?: string; items: Array<Record<string, unknown>>; truncated: boolean }> {
+  const collected: Array<Record<string, unknown>> = [];
+  let cursor: string | undefined;
+
+  for (let page = 0; page < STRATA_MAX_PAGES; page++) {
+    const res = await callTool('map_workspace', {
+      ...baseArgs,
+      limit: STRATA_MAP_PAGE_LIMIT,
+      max_bytes: STRATA_MAP_MAX_BYTES,
+      ...(cursor ? { cursor } : {}),
+    });
+    if (res.isError) return { errorText: res.text, items: [], truncated: false };
+
+    const parsed = extractJsonFromMcpText(res.text);
+    const env = extractEnvelopeData(parsed);
+    for (const key of listKeys) {
+      const arr = env.data[key];
+      if (Array.isArray(arr)) {
+        collected.push(...(arr as Array<Record<string, unknown>>));
+        break;
+      }
+    }
+
+    const next = extractNextCursor(parsed);
+    if (!next) return { items: collected, truncated: false };
+    cursor = next;
+  }
+
+  return { items: collected, truncated: true };
+}
 
 function extractEnvelopeData(raw: unknown): { revision?: string; data: Record<string, unknown>; omissions: string[] } {
   const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
@@ -67,9 +118,8 @@ export const strataAdapter: VerifierAdapter = {
     const started = Date.now();
     const { diff, config, runtime, signal } = ctx;
     const cfg = config?.engines?.strata;
-    const customCmd = cfg?.command;
-    const bin = customCmd?.[0] ?? runtime.resolveBinary(['strata', 'strata-mcp'], diff.workspace_root);
-    if (!bin) {
+    const resolved = resolveAdapterCommand(cfg?.command, ['strata', 'strata-mcp'], diff.workspace_root, runtime);
+    if (!resolved) {
       return {
         engine: 'strata',
         status: 'SKIPPED',
@@ -79,7 +129,7 @@ export const strataAdapter: VerifierAdapter = {
       };
     }
 
-    const args = customCmd ? customCmd.slice(1) : ['serve'];
+    const args = cfg?.command ? resolved.prefixArgs : ['serve'];
     const timeoutMs = cfg?.timeout_ms ?? 60_000;
 
     try {
@@ -92,7 +142,7 @@ export const strataAdapter: VerifierAdapter = {
         const limitations: string[] = ['static_ast_and_graph_only'];
 
         const sessionOutcome = await runtime.withMcpSession(
-          bin,
+          resolved.bin,
           args,
           { cwd: diff.workspace_root, timeoutMs, signal },
           async (session) => {
@@ -105,125 +155,177 @@ export const strataAdapter: VerifierAdapter = {
             const overview = extractEnvelopeData(extractJsonFromMcpText(overviewRes.text));
             const expectedRevision = overview.revision;
 
-            const healthRes = await session.callTool('map_workspace', {
-              root: diff.workspace_root,
-              view: 'health',
-              categories: ['duplicateCandidates', 'templateClones', 'circularDependencies', 'stateCouplingHotspots'],
-              ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
-              format: 'json',
-            });
-            const healthRaw = !healthRes.isError
-              ? extractEnvelopeData(extractJsonFromMcpText(healthRes.text)).data
-              : {};
+            const needFlows =
+              diff.buckets.openapi_files.length > 0 ||
+              diff.buckets.backend_files.length > 0 ||
+              diff.buckets.js_ts_files.length > 0;
+            const needRoutes = diff.buckets.ui_files.length > 0;
+
+            const [healthRes, flowsPaged, routesPaged] = await Promise.all([
+              session.callTool('map_workspace', {
+                root: diff.workspace_root,
+                view: 'health',
+                categories: ['duplicateCandidates', 'templateClones', 'circularDependencies', 'stateCouplingHotspots'],
+                max_bytes: STRATA_MAP_MAX_BYTES,
+                ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
+                format: 'json',
+              }),
+              needFlows
+                ? fetchPaginatedStrataList(
+                    (name, toolArgs) => session.callTool(name, toolArgs),
+                    {
+                      root: diff.workspace_root,
+                      view: 'flows',
+                      ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
+                      format: 'json',
+                    },
+                    ['flows', 'items'],
+                  )
+                : Promise.resolve<{ errorText?: string; items: Array<Record<string, unknown>>; truncated: boolean }>({ items: [], truncated: false }),
+              needRoutes
+                ? fetchPaginatedStrataList(
+                    (name, toolArgs) => session.callTool(name, toolArgs),
+                    {
+                      root: diff.workspace_root,
+                      view: 'routes',
+                      ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
+                      format: 'json',
+                    },
+                    ['routes', 'items'],
+                  )
+                : Promise.resolve<{ errorText?: string; items: Array<Record<string, unknown>>; truncated: boolean }>({ items: [], truncated: false }),
+            ]);
+
+            if (healthRes.isError) return { errorText: healthRes.text };
+            if (flowsPaged.errorText) return { errorText: flowsPaged.errorText };
+            if (routesPaged.errorText) return { errorText: routesPaged.errorText };
+            if (flowsPaged.truncated) limitations.push('strata_flows_paginated_truncated');
+            if (routesPaged.truncated) limitations.push('strata_routes_paginated_truncated');
+
+            const healthRaw = extractEnvelopeData(extractJsonFromMcpText(healthRes.text)).data;
             const healthData = (healthRaw.health && typeof healthRaw.health === 'object'
               ? healthRaw.health
               : healthRaw) as Record<string, unknown>;
 
-            let flowsData: Record<string, unknown> = {};
-            if (diff.buckets.openapi_files.length > 0 || diff.buckets.backend_files.length > 0 || diff.buckets.js_ts_files.length > 0) {
-              const flowsRes = await session.callTool('map_workspace', {
-                root: diff.workspace_root,
-                view: 'flows',
-                ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
-                format: 'json',
-              });
-              if (!flowsRes.isError) {
-                flowsData = extractEnvelopeData(extractJsonFromMcpText(flowsRes.text)).data;
-              }
+            // Pre-build route file -> URL map before Tier 2 so we skip redundant component_tree calls on direct route pages.
+            const routeFileToUrl = new Map<string, string>();
+            for (const r of routesPaged.items) {
+              const f = resolveRelPath(diff.workspace_root, r.relPath ?? r.file ?? r.filePath ?? r.path);
+              const url = typeof r.route === 'string' ? r.route : typeof r.url === 'string' ? r.url : typeof r.routePath === 'string' ? r.routePath : undefined;
+              if (f && url) routeFileToUrl.set(f, url);
             }
 
-            let routesData: Record<string, unknown> = {};
-            if (diff.buckets.ui_files.length > 0) {
-              const routesRes = await session.callTool('map_workspace', {
-                root: diff.workspace_root,
-                view: 'routes',
-                ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
-                format: 'json',
-              });
-              if (!routesRes.isError) {
-                routesData = extractEnvelopeData(extractJsonFromMcpText(routesRes.text)).data;
-              }
-            }
-
+            // Verify mode: pure O(1) workspace queries + lightweight component_tree ONLY for non-route UI components (for Spector ui_plan).
+            // Pre-edit plan mode: runs query_graph(impact) on explicit target files for blast-radius triage.
+            const isPlanMode = ctx.mode === 'plan' && !diff.unborn_head;
             const nonDeletedChanged = new Set(
               diff.changed_files.filter((c) => c.status !== 'D').map((c) => c.path),
             );
-            const targetFiles = [...new Set([...diff.buckets.ui_files, ...diff.buckets.js_ts_files])]
-              .filter((f) => nonDeletedChanged.has(f))
-              .slice(0, MAX_INSPECT_FILES);
+
+            const impactTargets = isPlanMode
+              ? prioritizeFilesByBlastRadius(
+                  [...new Set([...diff.buckets.ui_files, ...diff.buckets.js_ts_files])]
+                    .filter((f) => nonDeletedChanged.has(f)),
+                )
+              : [];
+            if (impactTargets.length > MAX_PLAN_IMPACT_FILES) {
+              limitations.push('strata_plan_impact_truncated');
+            }
+            const impactSet = new Set(impactTargets.slice(0, MAX_PLAN_IMPACT_FILES));
+
+            const nonRouteUiTargets = !diff.unborn_head
+              ? prioritizeFilesByBlastRadius(
+                  diff.buckets.ui_files.filter((f) => nonDeletedChanged.has(f) && !routeFileToUrl.has(f)),
+                ).slice(0, MAX_UI_ROUTE_PROBES)
+              : [];
+            const treeSet = new Set(nonRouteUiTargets);
+            const targetFiles = [...new Set([...impactSet, ...treeSet])];
 
             const perFileResults: Array<{
               file: string;
-              inspect?: Record<string, unknown>;
               impact?: { data: Record<string, unknown>; omissions: string[] };
               tree?: Record<string, unknown>;
             }> = [];
+            let partialFileFailures = 0;
 
-            for (const file of targetFiles) {
-              const inspectRes = await session.callTool('inspect_file', {
-                root: diff.workspace_root,
-                path: file,
-                sections: ['contract', 'boundaries'],
-                resolve_types: false,
-                ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
-                format: 'json',
-              });
-              const impactRes = await session.callTool('query_graph', {
-                root: diff.workspace_root,
-                query: 'impact',
-                target: { file },
-                direction: 'up',
-                ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
-                format: 'json',
-              });
-              let treeData: Record<string, unknown> | undefined;
-              if (diff.buckets.ui_files.includes(file)) {
-                const treeRes = await session.callTool('query_graph', {
-                  root: diff.workspace_root,
-                  query: 'component_tree',
-                  target: { file },
-                  direction: 'up',
-                  ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
-                  format: 'json',
-                });
-                if (!treeRes.isError) {
-                  treeData = extractEnvelopeData(extractJsonFromMcpText(treeRes.text)).data;
+            for (let i = 0; i < targetFiles.length; i += FILE_BATCH_CONCURRENCY) {
+              const batch = targetFiles.slice(i, i + FILE_BATCH_CONCURRENCY);
+              const batchOutcomes = await Promise.all(
+                batch.map(async (file) => {
+                  const needImpact = impactSet.has(file);
+                  const needTree = treeSet.has(file);
+                  const [impactRes, treeRes] = await Promise.all([
+                    needImpact
+                      ? session.callTool('query_graph', {
+                          root: diff.workspace_root,
+                          query: 'impact',
+                          target: { file },
+                          direction: 'up',
+                          ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
+                          format: 'json',
+                        })
+                      : Promise.resolve(null),
+                    needTree
+                      ? session.callTool('query_graph', {
+                          root: diff.workspace_root,
+                          query: 'component_tree',
+                          target: { file },
+                          direction: 'up',
+                          ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
+                          format: 'json',
+                        })
+                      : Promise.resolve(null),
+                  ]);
+
+                  for (const res of [impactRes, treeRes]) {
+                    if (res?.isError && isSqliteBusyMessage(res.text)) {
+                      return { busyError: res.text };
+                    }
+                  }
+
+                  const hadError = Boolean(impactRes?.isError || treeRes?.isError);
+                  return {
+                    hadError,
+                    entry: {
+                      file,
+                      impact: impactRes && !impactRes.isError ? extractEnvelopeData(extractJsonFromMcpText(impactRes.text)) : undefined,
+                      tree: treeRes && !treeRes.isError ? extractEnvelopeData(extractJsonFromMcpText(treeRes.text)).data : undefined,
+                    },
+                  };
+                }),
+              );
+
+              for (const item of batchOutcomes) {
+                if ('busyError' in item && item.busyError) {
+                  return { errorText: item.busyError };
                 }
+                if (item.hadError) partialFileFailures += 1;
+                if (item.entry) perFileResults.push(item.entry);
               }
-
-              perFileResults.push({
-                file,
-                inspect: !inspectRes.isError ? extractEnvelopeData(extractJsonFromMcpText(inspectRes.text)).data : undefined,
-                impact: !impactRes.isError ? extractEnvelopeData(extractJsonFromMcpText(impactRes.text)) : undefined,
-                tree: treeData,
-              });
             }
 
-            return { expectedRevision, healthData, flowsData, routesData, perFileResults };
+            return {
+              expectedRevision,
+              healthData,
+              flowItems: flowsPaged.items,
+              routeFileToUrl,
+              perFileResults,
+              partialFileFailures,
+            };
           },
         );
 
         if ('errorText' in sessionOutcome && sessionOutcome.errorText) {
-          const busy = isSqliteBusyMessage(sessionOutcome.errorText);
-          return {
-            engine: 'strata',
-            status: 'UNKNOWN',
-            duration_ms: Date.now() - started,
-            findings: [
-              {
-                id: 'strata:error',
-                engine: 'strata',
-                severity: 'warning',
-                code: busy ? 'ENGINE_INDEX_BUSY' : 'ENGINE_EXECUTION_FAILED',
-                title: busy ? 'Strata SQLite index is currently busy' : 'Strata execution failed',
-                detail: sessionOutcome.errorText.slice(0, 600),
-              },
-            ],
-            limitations,
-          };
+          return mapMcpErrorToLayer('strata', sessionOutcome.errorText, started, limitations);
         }
 
-        const { healthData = {}, flowsData = {}, routesData = {}, perFileResults = [] } = sessionOutcome;
+        const {
+          healthData = {},
+          flowItems = [],
+          routeFileToUrl = new Map<string, string>(),
+          perFileResults = [],
+          partialFileFailures = 0,
+        } = sessionOutcome;
         const changedSet = new Set(diff.changed_files.map((c) => c.path));
 
         // 1. Clones & duplicates
@@ -289,8 +391,8 @@ export const strataAdapter: VerifierAdapter = {
           }
         }
 
-        // 4. Outbound HTTP flows (workspace-wide + per-file boundaries)
-        for (const flow of (Array.isArray(flowsData.flows) ? flowsData.flows : Array.isArray(flowsData.items) ? flowsData.items : []) as Array<Record<string, unknown>>) {
+        // 4. Outbound HTTP flows (workspace-wide from 1 SQL query via map_workspace(view: 'flows'))
+        for (const flow of flowItems) {
           const file = resolveRelPath(diff.workspace_root, flow.relPath ?? flow.file ?? flow.sourceFile);
           const url = typeof flow.url === 'string' ? flow.url : typeof flow.path === 'string' ? flow.path : undefined;
           if (file && url) {
@@ -304,36 +406,16 @@ export const strataAdapter: VerifierAdapter = {
           }
         }
 
-        // Map workspace route files -> route URLs
-        const routeFileToUrl = new Map<string, string>();
-        for (const r of (Array.isArray(routesData.routes) ? routesData.routes : Array.isArray(routesData.items) ? routesData.items : []) as Array<Record<string, unknown>>) {
-          const f = resolveRelPath(diff.workspace_root, r.relPath ?? r.file ?? r.filePath ?? r.path);
-          const url = typeof r.route === 'string' ? r.route : typeof r.url === 'string' ? r.url : typeof r.routePath === 'string' ? r.routePath : undefined;
-          if (f && url) routeFileToUrl.set(f, url);
+        // Direct route pages changed in diff are always added to affected_routes even when Tier 2 max_files === 0.
+        for (const changedUi of diff.buckets.ui_files) {
+          const directRoute = routeFileToUrl.get(changedUi);
+          if (directRoute) routeCandidates.add(directRoute);
         }
 
-        // 5. Per-file impact, boundaries, and affected UI routes
+        // 5. Tier 2 per-file impact and non-route component -> route resolution
         for (const entry of perFileResults) {
           if (routeFileToUrl.has(entry.file)) {
             routeCandidates.add(routeFileToUrl.get(entry.file)!);
-          }
-
-          const rawBoundaries = entry.inspect?.boundaries;
-          const boundaries = Array.isArray(rawBoundaries)
-            ? (rawBoundaries as Array<Record<string, unknown>>)
-            : rawBoundaries && typeof rawBoundaries === 'object' && Array.isArray((rawBoundaries as Record<string, unknown>).outboundHttp)
-              ? ((rawBoundaries as Record<string, unknown>).outboundHttp as Array<Record<string, unknown>>)
-              : [];
-          for (const b of boundaries) {
-            const url = typeof b.url === 'string' ? b.url : undefined;
-            if (url && !flows.some((f) => f.file === entry.file && f.url === url)) {
-              flows.push({
-                file: entry.file,
-                url,
-                ...(typeof b.method === 'string' ? { method: b.method.toUpperCase() } : {}),
-                ...(typeof b.sourceSymbol === 'string' ? { source_symbol: b.sourceSymbol } : {}),
-              });
-            }
           }
 
           if (entry.impact) {
@@ -379,11 +461,23 @@ export const strataAdapter: VerifierAdapter = {
           }
         }
 
+        if (partialFileFailures > 0) {
+          limitations.push('strata_partial_file_inspection_failed');
+          findings.push({
+            id: 'strata:partial-inspection-failure',
+            engine: 'strata',
+            severity: 'warning',
+            code: 'ENGINE_EXECUTION_FAILED',
+            title: `Strata failed to inspect ${partialFileFailures} modified file(s)`,
+            detail: 'One or more inspect_file or query_graph calls returned an error.',
+          });
+        }
+
         const hasBlocking = findings.some((f) => f.severity === 'blocking');
         const hasWarning = findings.some((f) => f.severity === 'warning');
         return {
           engine: 'strata',
-          status: hasBlocking ? 'FAIL' : hasWarning ? 'WARN' : 'PASS',
+          status: hasBlocking ? 'FAIL' : partialFileFailures > 0 ? 'UNKNOWN' : hasWarning ? 'WARN' : 'PASS',
           duration_ms: Date.now() - started,
           findings,
           limitations,
@@ -396,31 +490,7 @@ export const strataAdapter: VerifierAdapter = {
         };
       });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      const isTimeout = error instanceof EngineLockTimeoutError || /timed out/i.test(msg);
-      const isBusy = isSqliteBusyMessage(msg);
-      return {
-        engine: 'strata',
-        status: 'UNKNOWN',
-        duration_ms: Date.now() - started,
-        findings: [
-          {
-            id: 'strata:runtime-failure',
-            engine: 'strata',
-            severity: 'warning',
-            code: error instanceof EngineLockTimeoutError
-              ? 'ENGINE_LOCK_TIMEOUT'
-              : isBusy
-                ? 'ENGINE_INDEX_BUSY'
-                : isTimeout
-                  ? 'ENGINE_TIMED_OUT'
-                  : 'ENGINE_EXECUTION_FAILED',
-            title: 'Strata adapter failed to complete cleanly',
-            detail: msg.slice(0, 600),
-          },
-        ],
-        limitations: ['strata_adapter_incomplete'],
-      };
+      return mapAdapterFailureToLayer('strata', error, started);
     }
   },
 };

@@ -1,4 +1,4 @@
-import { lstat, open, realpath } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 export function isWithin(parent: string, child: string): boolean {
@@ -31,6 +31,29 @@ export async function hasSymlinkSegment(rootDir: string, absPath: string): Promi
     }
   }
   return false;
+}
+
+export async function ensureWorkspaceSubdir(
+  rootDir: string,
+  segments: string[],
+): Promise<{ workspaceRoot: string; dirPath: string }> {
+  const workspaceRoot = await realpath(rootDir);
+  let current = workspaceRoot;
+  for (const seg of segments) {
+    current = resolve(current, seg);
+    await mkdir(current, { recursive: true });
+    const info = await lstat(current);
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      const rel = relative(workspaceRoot, current).split(sep).join('/');
+      throw new Error(`${rel} must be a regular, non-symlink directory.`);
+    }
+  }
+  const realDir = await realpath(current);
+  if (!isWithin(workspaceRoot, realDir) || await hasSymlinkSegment(workspaceRoot, realDir)) {
+    const rel = segments.join('/');
+    throw new Error(`${rel} must stay inside the workspace root.`);
+  }
+  return { workspaceRoot, dirPath: realDir };
 }
 
 export async function readBoundedWorkspaceFile(path: string, root: string, maxBytes: number): Promise<Buffer> {

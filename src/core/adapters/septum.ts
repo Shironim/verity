@@ -1,10 +1,14 @@
-import { withEngineLock, EngineLockTimeoutError } from '../lock';
+import { withEngineLock } from '../lock';
 import type { GitDiffSnapshot } from '../git-diff';
 import type { VerificationConfig } from '../verification/types';
 import {
   extractJsonFromMcpText,
   hasFileUnder,
   isSqliteBusyMessage,
+  mapAdapterFailureToLayer,
+  mapMcpErrorToLayer,
+  prioritizeFilesByBlastRadius,
+  resolveAdapterCommand,
   type AdapterExecutionContext,
   type ConsumerImpactRef,
   type DriftFinding,
@@ -12,7 +16,10 @@ import {
   type VerifierAdapter,
 } from './types';
 
-const MAX_IMPACT_FILES = 10;
+const MAX_PLAN_IMPACT_FILES = 10;
+const MAX_IMPACT_SYMBOLS_PER_FILE = 3;
+const FILE_BATCH_CONCURRENCY = 4;
+const SEPTUM_BOUNDARY_MAX_BYTES = 524_288;
 
 interface SeptumViolation {
   rule?: string;
@@ -63,9 +70,8 @@ export const septumAdapter: VerifierAdapter = {
     const started = Date.now();
     const { diff, config, runtime, signal } = ctx;
     const cfg = config?.engines?.septum;
-    const customCmd = cfg?.command;
-    const bin = customCmd?.[0] ?? runtime.resolveBinary(['septum', 'septum-mcp'], diff.workspace_root);
-    if (!bin) {
+    const resolved = resolveAdapterCommand(cfg?.command, ['septum', 'septum-mcp'], diff.workspace_root, runtime);
+    if (!resolved) {
       return {
         engine: 'septum',
         status: 'SKIPPED',
@@ -75,102 +81,143 @@ export const septumAdapter: VerifierAdapter = {
       };
     }
 
-    const prefixArgs = customCmd ? customCmd.slice(1) : [];
     const timeoutMs = cfg?.timeout_ms ?? 45_000;
 
     try {
       return await withEngineLock(diff.workspace_root, 'septum', async () => {
         const findings: DriftFinding[] = [];
         const consumers: ConsumerImpactRef[] = [];
+        const seenConsumers = new Set<string>();
         const limitations: string[] = ['static_source_imports_only'];
 
-        const serveArgs = [...prefixArgs, 'serve'];
+        const serveArgs = [...resolved.prefixArgs, 'serve'];
         const payload = await runtime.withMcpSession(
-          bin,
+          resolved.bin,
           serveArgs,
           { cwd: diff.workspace_root, timeoutMs, signal },
           async (session) => {
-            const scope = diff.candidate === 'working-tree' ? 'working_tree' : 'staged';
+            // Tier 1: O(1) authoritative boundary audit covering 100% of changed/workspace files.
+            // Use 'working_tree' for local edits and 'all' for committed diffs or unborn initial repos.
+            const scope = diff.candidate === 'working-tree' && !diff.unborn_head ? 'working_tree' : 'all';
             const boundaryRes = await session.callTool('septum_boundary', {
               workspace_path: diff.workspace_root,
               scope,
-              ...(scope === 'staged' ? { snapshot: 'diff' } : {}),
+              ...(scope === 'all' && !diff.unborn_head ? { snapshot: 'diff' } : {}),
+              max_bytes: SEPTUM_BOUNDARY_MAX_BYTES,
               format: 'json',
             });
 
             if (boundaryRes.isError) {
-              return { errorText: boundaryRes.text, boundary: null, impacts: [] as Array<{ file: string; data: unknown }> };
+              return { errorText: boundaryRes.text, boundary: null, impacts: [] as Array<{ file: string; data: unknown }>, partialImpactFailures: 0 };
             }
 
+            // Verify mode is pure O(1): 1 call to septum_boundary covers 100% of changed/workspace files.
+            // Symbol-level consumer impact runs only in explicit pre-edit `plan` mode.
             const boundary = extractJsonFromMcpText(boundaryRes.text) as Record<string, unknown>;
-            const targetFiles = diff.buckets.backend_files
-              .filter((file) => diff.changed_files.some((c) => c.path === file && c.status !== 'D'))
-              .slice(0, MAX_IMPACT_FILES);
+            const runPlanImpact = ctx.mode === 'plan' && !diff.unborn_head;
+            const nonDeletedChanged = new Set(
+              diff.changed_files.filter((c) => c.status !== 'D').map((c) => c.path),
+            );
+            const allTargetFiles = runPlanImpact
+              ? prioritizeFilesByBlastRadius(diff.buckets.backend_files.filter((file) => nonDeletedChanged.has(file)))
+              : [];
+            if (allTargetFiles.length > MAX_PLAN_IMPACT_FILES) {
+              limitations.push('septum_plan_impact_truncated');
+            }
+            const targetFiles = allTargetFiles.slice(0, MAX_PLAN_IMPACT_FILES);
 
             const impacts: Array<{ file: string; data: unknown }> = [];
-            for (const file of targetFiles) {
-              const locateRes = await session.callTool('septum_symbol', {
-                workspace_path: diff.workspace_root,
-                action: 'locate',
-                file_path: file,
-                limit: 5,
-                format: 'json',
-              });
-              if (locateRes.isError || !locateRes.text.trim()) continue;
-              let symbolName: string | undefined;
-              try {
-                const located = extractJsonFromMcpText(locateRes.text) as Record<string, unknown>;
-                const candidates = Array.isArray(located.candidates)
-                  ? (located.candidates as Array<Record<string, unknown>>)
-                  : Array.isArray(located.items)
-                    ? (located.items as Array<Record<string, unknown>>)
-                    : [];
-                const preferred = candidates.find((c) => ['function', 'class', 'method'].includes(String(c.kind ?? ''))) ?? candidates[0];
-                if (typeof preferred?.name === 'string' && preferred.name.trim()) {
-                  symbolName = preferred.name.trim();
-                }
-              } catch {
-                continue;
-              }
-              if (!symbolName) continue;
+            let partialImpactFailures = 0;
 
-              const impactRes = await session.callTool('septum_symbol', {
-                workspace_path: diff.workspace_root,
-                action: 'impact',
-                query: symbolName,
-                file_path: file,
-                format: 'json',
-              });
-              if (!impactRes.isError && impactRes.text.trim()) {
-                try {
-                  impacts.push({ file, data: extractJsonFromMcpText(impactRes.text) });
-                } catch {
-                  // Non-fatal: partial impact hints do not invalidate boundary checks.
+            for (let i = 0; i < targetFiles.length; i += FILE_BATCH_CONCURRENCY) {
+              const batch = targetFiles.slice(i, i + FILE_BATCH_CONCURRENCY);
+              const batchResults = await Promise.all(
+                batch.map(async (file) => {
+                  const locateRes = await session.callTool('septum_symbol', {
+                    workspace_path: diff.workspace_root,
+                    action: 'locate',
+                    file_path: file,
+                    limit: 5,
+                    format: 'json',
+                  });
+                  if (locateRes.isError) {
+                    if (isSqliteBusyMessage(locateRes.text)) return { busyError: locateRes.text };
+                    return { failed: true, fileImpacts: [] as Array<{ file: string; data: unknown }> };
+                  }
+                  if (!locateRes.text.trim()) return { failed: false, fileImpacts: [] as Array<{ file: string; data: unknown }> };
+
+                  let symbolNames: string[] = [];
+                  try {
+                    const located = extractJsonFromMcpText(locateRes.text) as Record<string, unknown>;
+                    const candidates = Array.isArray(located.candidates)
+                      ? (located.candidates as Array<Record<string, unknown>>)
+                      : Array.isArray(located.items)
+                        ? (located.items as Array<Record<string, unknown>>)
+                        : [];
+                    const prioritized = [
+                      ...candidates.filter((c) => ['function', 'class', 'method'].includes(String(c.kind ?? ''))),
+                      ...candidates.filter((c) => !['function', 'class', 'method'].includes(String(c.kind ?? ''))),
+                    ];
+                    symbolNames = [...new Set(
+                      prioritized
+                        .map((c) => (typeof c.name === 'string' ? c.name.trim() : ''))
+                        .filter(Boolean),
+                    )].slice(0, MAX_IMPACT_SYMBOLS_PER_FILE);
+                  } catch {
+                    return { failed: false, fileImpacts: [] as Array<{ file: string; data: unknown }> };
+                  }
+
+                  if (symbolNames.length === 0) return { failed: false, fileImpacts: [] as Array<{ file: string; data: unknown }> };
+
+                  const impactResponses = await Promise.all(
+                    symbolNames.map((symbolName) =>
+                      session.callTool('septum_symbol', {
+                        workspace_path: diff.workspace_root,
+                        action: 'impact',
+                        query: symbolName,
+                        file_path: file,
+                        format: 'json',
+                      }),
+                    ),
+                  );
+
+                  let failed = false;
+                  const fileImpacts: Array<{ file: string; data: unknown }> = [];
+                  for (const impactRes of impactResponses) {
+                    if (impactRes.isError) {
+                      if (isSqliteBusyMessage(impactRes.text)) return { busyError: impactRes.text };
+                      failed = true;
+                      continue;
+                    }
+                    if (impactRes.text.trim()) {
+                      try {
+                        fileImpacts.push({ file, data: extractJsonFromMcpText(impactRes.text) });
+                      } catch {
+                        // Non-fatal: partial impact hints do not invalidate boundary checks.
+                      }
+                    }
+                  }
+                  return { failed, fileImpacts };
+                }),
+              );
+
+              for (const item of batchResults) {
+                if ('busyError' in item) {
+                  return { errorText: item.busyError, boundary: null, impacts: [], partialImpactFailures };
                 }
+                if (item.failed) partialImpactFailures += 1;
+                impacts.push(...item.fileImpacts);
               }
             }
-            return { errorText: undefined, boundary, impacts };
+            return { errorText: undefined, boundary, impacts, partialImpactFailures };
           },
         );
 
         if (payload.errorText) {
-          const busy = isSqliteBusyMessage(payload.errorText);
-          return {
-            engine: 'septum',
-            status: 'UNKNOWN',
-            duration_ms: Date.now() - started,
-            findings: [
-              {
-                id: 'septum:error',
-                engine: 'septum',
-                severity: 'warning',
-                code: busy ? 'ENGINE_INDEX_BUSY' : 'ENGINE_EXECUTION_FAILED',
-                title: busy ? 'Septum SQLite index is currently locked by another process' : 'Septum execution returned an error',
-                detail: payload.errorText.slice(0, 600),
-              },
-            ],
-            limitations,
-          };
+          return mapMcpErrorToLayer('septum', payload.errorText, started, limitations);
+        }
+        if (payload.partialImpactFailures > 0) {
+          limitations.push('septum_partial_impact_unavailable');
         }
 
         const boundary = payload.boundary ?? {};
@@ -187,6 +234,13 @@ export const septumAdapter: VerifierAdapter = {
         newViolations.forEach((v, idx) => findings.push(mapViolationToFinding(v, idx, 'blocking')));
         baselineViolations.slice(0, 10).forEach((v, idx) => findings.push(mapViolationToFinding(v, idx + 1000, 'info')));
 
+        const addConsumer = (ref: ConsumerImpactRef): void => {
+          const key = `${ref.source_file}::${ref.consumer_file}::${ref.kind}::${ref.symbol ?? ''}`;
+          if (seenConsumers.has(key)) return;
+          seenConsumers.add(key);
+          consumers.push(ref);
+        };
+
         for (const imp of payload.impacts) {
           const data = (imp.data ?? {}) as Record<string, unknown>;
           const callSites = Array.isArray(data.call_sites) ? data.call_sites : [];
@@ -200,7 +254,7 @@ export const septumAdapter: VerifierAdapter = {
                 ? s.file_path
                 : undefined;
             if (consumerFile) {
-              consumers.push({
+              addConsumer({
                 source_file: imp.file,
                 consumer_file: consumerFile,
                 kind: typeof s.kind === 'string' ? s.kind : 'call_site',
@@ -219,7 +273,7 @@ export const septumAdapter: VerifierAdapter = {
                   ? d.file_path
                   : undefined;
             if (consumerFile) {
-              consumers.push({ source_file: imp.file, consumer_file: consumerFile, kind: 'import_dependent' });
+              addConsumer({ source_file: imp.file, consumer_file: consumerFile, kind: 'import_dependent' });
             }
           }
         }
@@ -246,31 +300,7 @@ export const septumAdapter: VerifierAdapter = {
         };
       });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      const isTimeout = error instanceof EngineLockTimeoutError || /timed out/i.test(msg);
-      const isBusy = isSqliteBusyMessage(msg);
-      return {
-        engine: 'septum',
-        status: 'UNKNOWN',
-        duration_ms: Date.now() - started,
-        findings: [
-          {
-            id: 'septum:runtime-failure',
-            engine: 'septum',
-            severity: 'warning',
-            code: error instanceof EngineLockTimeoutError
-              ? 'ENGINE_LOCK_TIMEOUT'
-              : isBusy
-                ? 'ENGINE_INDEX_BUSY'
-                : isTimeout
-                  ? 'ENGINE_TIMED_OUT'
-                  : 'ENGINE_EXECUTION_FAILED',
-            title: 'Septum adapter failed to complete cleanly',
-            detail: msg.slice(0, 600),
-          },
-        ],
-        limitations: ['septum_adapter_incomplete'],
-      };
+      return mapAdapterFailureToLayer('septum', error, started);
     }
   },
 };

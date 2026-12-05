@@ -1,4 +1,5 @@
 import type { DriftFinding, EngineId, LayerResult, UiVerificationTarget } from '../adapters/types';
+import type { EngineReadinessEntry } from '../engine-readiness';
 import type { MatchedInvariant } from '../invariants';
 
 export interface WaiverRecord {
@@ -17,11 +18,14 @@ export interface StackedGateInput {
   matched_invariants: MatchedInvariant[];
   waivers: WaiverRecord[];
   ui_plan: UiVerificationTarget[];
+  changed_files_count?: number;
+  engine_readiness?: EngineReadinessEntry[];
+  extra_limitations?: string[];
 }
 
 export interface StackedGateResult {
   gate: 'ALLOW' | 'BLOCK';
-  verification: 'PASS' | 'FAIL' | 'UNKNOWN';
+  verification: 'PASS' | 'FAIL' | 'UNKNOWN' | 'UNVERIFIED';
   enforcement: 'advisory';
   unwaived_blocking: DriftFinding[];
   warnings: DriftFinding[];
@@ -107,18 +111,69 @@ export function evaluateStackedGate(input: StackedGateInput): StackedGateResult 
     }
   }
 
+  // Surface actionable install/init guidance for relevant engines that are missing or uninitialized.
+  const actionableMissing = (input.engine_readiness ?? []).filter(
+    (entry) => entry.relevant && (entry.status === 'missing' || entry.status === 'needs_init'),
+  );
+  for (const entry of actionableMissing) {
+    const isInit = entry.status === 'needs_init';
+    warnings.push({
+      id: `readiness:${entry.status}:${entry.engine}`,
+      engine: entry.engine,
+      severity: 'warning',
+      code: isInit ? 'ENGINE_NOT_INDEXED' : 'ENGINE_NOT_INSTALLED',
+      title: isInit
+        ? `Engine '${entry.engine}' is installed but not initialized (${entry.index_path} missing)`
+        : `Engine '${entry.engine}' (${entry.package_name}) is not installed`,
+      detail: `${entry.relevance_reason}. ${entry.role}.`,
+      ...(entry.recommended_action ? { remediation: `Run: ${entry.recommended_action}` } : {}),
+    });
+  }
+
+  // Detect zero-engine runs on non-empty diffs so Verity never returns a false ALLOW/PASS when nothing was verified.
+  const ranActiveEngine = input.layers.some((layer) => {
+    if (layer.engine === 'spector') {
+      return layer.status === 'PASS' || layer.status === 'FAIL';
+    }
+    return layer.status === 'PASS' || layer.status === 'WARN' || layer.status === 'FAIL';
+  });
+  const isUnverified =
+    (input.changed_files_count ?? 0) > 0 &&
+    !ranActiveEngine &&
+    unwaivedBlocking.length === 0 &&
+    failedEngines.length === 0 &&
+    unknownEngines.length === 0;
+
+  if (isUnverified) {
+    warnings.push({
+      id: 'verity:unverified:no-engines',
+      engine: 'correlator',
+      severity: 'warning',
+      code: 'NO_VERIFICATION_ENGINES_RAN',
+      title: 'No verification engines ran for this diff (UNVERIFIED)',
+      detail: 'All verification engines were skipped because required binaries/indexes are missing or no checks/runner are configured in .verity/config.json.',
+      remediation: actionableMissing.length > 0
+        ? `Install relevant engine(s): ${actionableMissing.map((e) => e.recommended_action).filter(Boolean).join(' ; ')}`
+        : 'Install septum/strata/openapi-mcp or configure checks/runner in .verity/config.json, then re-run verity verify.',
+    });
+  }
+
   const verification: StackedGateResult['verification'] =
     unwaivedBlocking.length > 0 || failedEngines.length > 0
       ? 'FAIL'
       : unknownEngines.length > 0
         ? 'UNKNOWN'
-        : 'PASS';
+        : isUnverified
+          ? 'UNVERIFIED'
+          : 'PASS';
 
   const limitations = [
     ...new Set([
       'advisory_local_and_ci_gate',
       ...input.layers.flatMap((l) => l.limitations),
+      ...(input.extra_limitations ?? []),
       ...(input.ui_plan.length > 0 ? ['ui_verification_requires_live_spector_evidence'] : []),
+      ...(isUnverified ? ['no_verification_engines_ran'] : []),
     ]),
   ].sort();
 

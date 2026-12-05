@@ -1,6 +1,6 @@
-import { lstat, mkdir, open, readFile, realpath, unlink } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
-import { hasSymlinkSegment, isWithin } from './workspace-files';
+import { lstat, open, readFile, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import { ensureWorkspaceSubdir } from './workspace-files';
 
 export class EngineLockTimeoutError extends Error {
   readonly engine: string;
@@ -17,7 +17,7 @@ interface LockPayload {
   acquired_at: string;
 }
 
-const DEFAULT_LOCK_TIMEOUT_MS = 15_000;
+const DEFAULT_LOCK_TIMEOUT_MS = 65_000;
 const DEFAULT_STALE_MS = 180_000;
 const CORRUPT_LOCK_GRACE_MS = 2_000;
 
@@ -29,28 +29,6 @@ function isPidAlive(pid: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'EPERM';
   }
-}
-
-async function ensureLockDirectory(workspaceRoot: string): Promise<string> {
-  const realRoot = await realpath(workspaceRoot);
-  const verityDir = resolve(realRoot, '.verity');
-  await mkdir(verityDir, { recursive: true });
-  const verityStat = await lstat(verityDir);
-  if (verityStat.isSymbolicLink() || !verityStat.isDirectory()) {
-    throw new Error('.verity must be a regular, non-symlink directory.');
-  }
-
-  const locksDir = resolve(verityDir, 'locks');
-  await mkdir(locksDir, { recursive: true });
-  const locksStat = await lstat(locksDir);
-  if (locksStat.isSymbolicLink() || !locksStat.isDirectory()) {
-    throw new Error('.verity/locks must be a regular, non-symlink directory.');
-  }
-  const realLocksDir = await realpath(locksDir);
-  if (!isWithin(realRoot, realLocksDir) || await hasSymlinkSegment(realRoot, realLocksDir)) {
-    throw new Error('.verity/locks must stay inside the workspace.');
-  }
-  return realLocksDir;
 }
 
 async function tryBreakStaleLock(lockPath: string, staleMs: number): Promise<boolean> {
@@ -93,7 +71,7 @@ export async function withEngineLock<T>(
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
   const staleMs = options.staleMs ?? DEFAULT_STALE_MS;
-  const locksDir = await ensureLockDirectory(workspaceRoot);
+  const { dirPath: locksDir } = await ensureWorkspaceSubdir(workspaceRoot, ['.verity', 'locks']);
   const lockPath = join(locksDir, `${safeName}.lock`);
   const deadline = Date.now() + timeoutMs;
   const payload: LockPayload = {

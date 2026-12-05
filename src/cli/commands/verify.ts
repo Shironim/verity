@@ -1,3 +1,4 @@
+import { renderDossierMarkdown } from '../../core/dossier';
 import { runDiffVerification } from '../../core/verification';
 
 export async function runVerifyCommand(options: {
@@ -5,6 +6,7 @@ export async function runVerifyCommand(options: {
   base?: string;
   candidate?: string;
   engines?: string[];
+  json?: boolean;
 }): Promise<void> {
   const cancellation = new AbortController();
   const onInterrupt = (): void => cancellation.abort();
@@ -17,7 +19,11 @@ export async function runVerifyCommand(options: {
       engines: options.engines,
       signal: cancellation.signal,
     });
-    console.log(JSON.stringify(result, null, 2));
+    if (options.json || !process.stdout.isTTY) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(renderDossierMarkdown(result));
+    }
     process.exitCode = result.gate.verification === 'FAIL'
       ? 1
       : result.gate.gate === 'ALLOW'

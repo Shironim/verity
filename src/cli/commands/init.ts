@@ -6,9 +6,6 @@ import packageMetadata from '../../../package.json';
 import { AdapterInputError } from '../../core/adapter-error';
 import { initializeWorkspace, type AgentTarget, type InitResult } from '../../core/init';
 
-export { initializeWorkspace as runInitCommand } from '../../core/init';
-export type { InitOptions } from '../../core/init';
-
 export interface InitCliOptions {
   cwd?: string;
   agent?: AgentTarget;
@@ -20,7 +17,7 @@ const HARNESS_CHOICES: Array<{ number: string; id: AgentTarget; label: string; t
   { number: '2', id: 'claude-code', label: 'Claude Code', tipName: 'Claude Code', paths: '.claude/skills/, .mcp.json, CLAUDE.md' },
   { number: '3', id: 'codex', label: 'OpenAI Codex', tipName: 'OpenAI Codex', paths: '.codex/skills/, .codex/config.toml, AGENTS.md' },
   { number: '4', id: 'opencode', label: 'OpenCode', tipName: 'OpenCode', paths: 'opencode/skills/, opencode.json, AGENTS.md' },
-  { number: '5', id: 'antigravity', label: 'Google Antigravity', tipName: 'Google Antigravity', paths: '.gemini/skills/, .gemini/mcp_config.json, AGENTS.md' },
+  { number: '5', id: 'antigravity', label: 'Google Antigravity', tipName: 'Google Antigravity', paths: '.agents/skills/, AGENTS.md (global MCP config)' },
 ];
 
 export function detectExistingHarnesses(cwd: string): AgentTarget[] {
@@ -98,8 +95,44 @@ export function formatInitSummary(cwd: string, result: InitResult): string {
     ...(result.mcpConfigPath
       ? [`${cyan}│${reset}  ${statusTag(Boolean(result.mcpConfigUpdated), `${result.mcpConfigPath} configured`, `${result.mcpConfigPath} preserved`)}`]
       : []),
+    ...(result.mcpRegistrationNote
+      ? [`${cyan}│${reset}  ${yellow}ℹ${reset} ${result.mcpRegistrationNote}`]
+      : []),
     `${cyan}│${reset}  ${statusTag(result.gitignoreUpdated, '.gitignore updated', '.gitignore already configured')}`,
   ];
+
+  const readiness = result.engineReadiness ?? [];
+  if (readiness.length > 0) {
+    lines.push(`${cyan}│${reset}`, `${cyan}◇${reset}  Verification engines:`);
+    for (const item of readiness) {
+      if (item.status === 'ready') {
+        const note = item.recommended_action ? ` ${dim}(${item.recommended_action})${reset}` : '';
+        lines.push(`${cyan}│${reset}  ${green}✔${reset} ${bold}${item.engine.padEnd(8)}${reset} ready ${dim}(${item.binary_path ?? item.package_name})${reset}${note}`);
+      } else if (item.status === 'needs_init') {
+        lines.push(`${cyan}│${reset}  ${yellow}▲${reset} ${bold}${item.engine.padEnd(8)}${reset} installed, needs init ${dim}(${item.index_path} missing)${reset}`);
+        if (item.recommended_action) {
+          lines.push(`${cyan}│${reset}             ${dim}Run:${reset} ${item.recommended_action}`);
+        }
+      } else if (item.status === 'missing') {
+        const tag = item.relevant ? `${yellow}⚠${reset}` : `${dim}•${reset}`;
+        const label = item.relevant ? `${yellow}missing (recommended)${reset}` : `${dim}not installed (optional)${reset}`;
+        lines.push(`${cyan}│${reset}  ${tag} ${bold}${item.engine.padEnd(8)}${reset} ${label} ${dim}— ${item.relevance_reason}${reset}`);
+        if (item.relevant && item.recommended_action) {
+          const isWin = process.platform === 'win32';
+          const pkgCmd = item.install.bun ?? item.install.npm;
+          const pkgWithInit = pkgCmd && item.install.init
+            ? `${pkgCmd}${isWin ? '; ' : ' && '}${item.install.init}`
+            : pkgCmd;
+          lines.push(`${cyan}│${reset}             ${dim}Install (${isWin ? 'PowerShell' : 'Linux/macOS'}):${reset} ${item.recommended_action}`);
+          if (pkgWithInit) {
+            lines.push(`${cyan}│${reset}             ${dim}Or via ${item.install.bun ? 'Bun' : 'npm'}:${reset} ${pkgWithInit}`);
+          }
+        }
+      } else {
+        lines.push(`${cyan}│${reset}  ${dim}• ${item.engine.padEnd(8)} disabled in .verity/config.json${reset}`);
+      }
+    }
+  }
 
   const harnessLabel = HARNESS_CHOICES.find((item) => item.id === result.agent)?.tipName ?? 'your AI Agent Harness';
   lines.push(

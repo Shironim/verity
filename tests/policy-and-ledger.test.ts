@@ -1,12 +1,16 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AdapterRuntime } from '../src/core/adapters';
 import { renderDossierMarkdown } from '../src/core/dossier';
+import { formatEngineReadinessMarkdown } from '../src/core/engine-readiness';
 import { loadRepoInvariants, matchInvariantsForPaths } from '../src/core/invariants';
-import { loadLatestRun, RUN_SCHEMA, type VerityRunRecord } from '../src/core/verification/evidence-store';
+import { loadLatestRun, publishRunRecord, RUN_SCHEMA, type VerityRunRecord } from '../src/core/verification/evidence-store';
+import { readOptionalVerificationConfig } from '../src/core/verification/config';
+import { runCommandChecks } from '../src/core/verification/checks';
+import { runJUnitLayer } from '../src/core/verification/junit';
 import { evaluateStackedGate } from '../src/core/verification/policy';
 import { recordRunEvidence, runDiffVerification } from '../src/core/verification/orchestrator';
 
@@ -170,5 +174,237 @@ describe('Stacked gate, invariants, and atomic evidence ledger', () => {
     expect(loaded).not.toBe('NOT_FOUND');
     expect(loaded).not.toBe('INVALID');
     expect((loaded as VerityRunRecord).run_id).toBe(newestId);
+  });
+
+  test('loadLatestRun skips corrupt or legacy v1 files when valid v2 runs exist and returns INVALID when all are corrupt', async () => {
+    const dir = createRepo();
+    const runsDir = join(dir, '.verity/runs');
+    mkdirSync(runsDir, { recursive: true });
+
+    const badId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const badPath = join(runsDir, `${badId}.json`);
+    writeFileSync(badPath, '{not-valid-json');
+    expect(await loadLatestRun(dir)).toBe('INVALID');
+
+    const validId = '11111111-1111-4111-8111-111111111111';
+    const validRecord: VerityRunRecord = {
+      schema: RUN_SCHEMA,
+      run_id: validId,
+      verity_version: '0.3.0',
+      created_at: '2026-12-05T01:00:00.000Z',
+      updated_at: '2026-12-05T01:00:00.000Z',
+      workspace_root: dir,
+      base_ref: 'HEAD',
+      base_sha: 'a'.repeat(40),
+      candidate: 'working-tree',
+      candidate_sha: null,
+      diff_fingerprint: 'b'.repeat(64),
+      changed_files: [],
+      matched_invariants: [],
+      layers: [],
+      correlated_findings: [],
+      ui_plan: [],
+      spector_evidence: [],
+      waivers: [],
+      gate: {
+        gate: 'ALLOW',
+        verification: 'PASS',
+        enforcement: 'advisory',
+        unwaived_blocking: [],
+        warnings: [],
+        waived_findings: [],
+        failed_engines: [],
+        unknown_engines: [],
+        skipped_engines: [],
+        limitations: [],
+      },
+      evidence_path: `.verity/runs/${validId}.json`,
+    };
+    writeFileSync(join(runsDir, `${validId}.json`), JSON.stringify(validRecord));
+    const loaded = await loadLatestRun(dir);
+    expect(loaded).not.toBe('INVALID');
+    expect((loaded as VerityRunRecord).run_id).toBe(validId);
+  });
+
+  test('readOptionalVerificationConfig parses valid config and rejects symlinks', async () => {
+    const dir = createRepo();
+    expect(await readOptionalVerificationConfig(dir)).toBeUndefined();
+
+    mkdirSync(join(dir, '.verity'), { recursive: true });
+    writeFileSync(
+      join(dir, '.verity/config.json'),
+      JSON.stringify({
+        checks: [
+          { id: 'echo-one', kind: 'custom', required: true, command: ['bun', '--version'] },
+          { id: 'echo-two', kind: 'syntax', required: false, command: ['bun', '--version'] },
+        ],
+      }),
+    );
+    const cfg = await readOptionalVerificationConfig(dir);
+    expect(cfg?.checks.length).toBe(2);
+    expect(cfg?.checks[0]?.id).toBe('echo-one');
+
+    const checkResults = await runCommandChecks(dir, cfg!.checks);
+    expect(checkResults.map((c) => c.id)).toEqual(['echo-one', 'echo-two']);
+    expect(checkResults.every((c) => c.status === 'PASS')).toBe(true);
+
+    const symlinkRepo = createRepo();
+    mkdirSync(join(symlinkRepo, '.verity'), { recursive: true });
+    writeFileSync(join(symlinkRepo, 'real.json'), '{}');
+    symlinkSync(join(symlinkRepo, 'real.json'), join(symlinkRepo, '.verity/config.json'));
+    await expect(readOptionalVerificationConfig(symlinkRepo)).rejects.toThrow(/symbolic link/);
+  });
+
+  test('runJUnitLayer parses PASS/FAIL XML, redacts secrets, handles timeout, and cleans up temp junit.xml', async () => {
+    const dir = createRepo();
+    const passScript = `
+      const fs = require('node:fs');
+      const out = process.argv[1];
+      fs.writeFileSync(out, '<testsuite name="unit" tests="1"><testcase name="ok" classname="Suite"/></testsuite>');
+    `;
+    const passRes = await runJUnitLayer(dir, {
+      command: [process.execPath, '-e', passScript, '{junit_report}'],
+      timeout_ms: 5_000,
+      cwd: dir,
+      env: {},
+      config_sha256: '0'.repeat(64),
+    });
+    expect(passRes.status).toBe('PASS');
+    expect(passRes.metadata?.total_cases).toBe(1);
+    const remainingJunitFiles = readdirSync(join(dir, '.verity/runs')).filter((f) => f.endsWith('.junit.xml'));
+    expect(remainingJunitFiles).toEqual([]);
+
+    const failScript = `
+      const fs = require('node:fs');
+      const out = process.argv[1];
+      fs.writeFileSync(out, '<testsuite name="unit" errors="1"><testcase name="bad" classname="Suite"><failure message="token=super_secret_val"/></testcase></testsuite>');
+      process.exit(1);
+    `;
+    const failRes = await runJUnitLayer(dir, {
+      command: [process.execPath, '-e', failScript, '{junit_report}'],
+      timeout_ms: 5_000,
+      cwd: dir,
+      env: { API_TOKEN: 'super_secret_val' },
+      config_sha256: '0'.repeat(64),
+    });
+    expect(failRes.status).toBe('FAIL');
+    expect(failRes.findings.some((f) => f.code === 'JUNIT_SUITE_ERROR')).toBe(true);
+    const caseFail = failRes.findings.find((f) => f.code === 'JUNIT_TEST_FAILED');
+    expect(caseFail?.detail).toContain('[REDACTED]');
+    expect(caseFail?.detail).not.toContain('super_secret_val');
+
+    const timeoutRes = await runJUnitLayer(dir, {
+      command: [process.execPath, '-e', 'setTimeout(() => {}, 2000)', '{junit_report}'],
+      timeout_ms: 50,
+      cwd: dir,
+      env: {},
+      config_sha256: '0'.repeat(64),
+    });
+    expect(timeoutRes.status).toBe('UNKNOWN');
+    expect(timeoutRes.findings[0]?.code).toBe('RUNNER_TIMED_OUT');
+  });
+
+  test('zero-engine run on non-empty diff resolves to UNVERIFIED (BLOCK) with copy-paste install commands, then auto-detects once installed', async () => {
+    const dir = createRepo();
+    writeFileSync(join(dir, 'src/Button.vue'), '<template><button>Buy</button></template>\n');
+
+    const missingRuntime: AdapterRuntime = {
+      resolveBinary: () => undefined,
+      runCommand: async () => ({ exit_code: 0, stdout: '', stderr: '' }),
+      withMcpSession: async () => { throw new Error('unused'); },
+    };
+
+    const unverifiedRun = await runDiffVerification({ rootDir: dir, base: 'HEAD', runtime: missingRuntime });
+    expect(unverifiedRun.gate.verification).toBe('UNVERIFIED');
+    expect(unverifiedRun.gate.gate).toBe('BLOCK');
+    expect(unverifiedRun.gate.limitations).toContain('no_verification_engines_ran');
+    expect(unverifiedRun.gate.warnings.some((w) => w.code === 'NO_VERIFICATION_ENGINES_RAN')).toBe(true);
+    const strataWarn = unverifiedRun.gate.warnings.find((w) => w.engine === 'strata' && w.code === 'ENGINE_NOT_INSTALLED');
+    expect(strataWarn?.remediation).toContain('strata-mcp');
+
+    const md = renderDossierMarkdown(unverifiedRun);
+    expect(md).toContain('## Missing or Uninitialized Verification Engines');
+    expect(md).toContain('bun add -g @dimassetoid/strata-mcp');
+    const winMd = formatEngineReadinessMarkdown(unverifiedRun.engine_readiness ?? [], 'win32').join('\n');
+    expect(winMd).toContain('Standalone (Windows PowerShell)');
+    expect(winMd).toContain('install.ps1');
+
+    // Once strata binary is installed, the very next run automatically detects and executes it
+    const installedRuntime: AdapterRuntime = {
+      resolveBinary: (cands) => (cands.includes('strata') ? '/usr/local/bin/strata' : undefined),
+      runCommand: async () => ({ exit_code: 0, stdout: '', stderr: '' }),
+      withMcpSession: async (_cmd, _args, _opts, fn) =>
+        fn({
+          callTool: async (name, args) => {
+            if (name === 'map_workspace' && args.view === 'overview') {
+              return { text: JSON.stringify({ workspaceRevision: 'rev:1:ok', data: {} }) };
+            }
+            return { text: JSON.stringify({ data: {} }) };
+          },
+        }),
+    };
+    const verifiedRun = await runDiffVerification({ rootDir: dir, base: 'HEAD', runtime: installedRuntime });
+    expect(verifiedRun.gate.verification).toBe('PASS');
+    expect(verifiedRun.gate.gate).toBe('ALLOW');
+    expect(verifiedRun.engine_readiness?.find((e) => e.engine === 'strata')?.status).toBe('ready');
+  });
+
+  test('publishRunRecord maintains O(1) latest.json pointer and prunes old runs to ring-buffer limit', async () => {
+    const dir = createRepo();
+    const makeRec = (id: string, createdAt: string): VerityRunRecord => ({
+      schema: RUN_SCHEMA,
+      run_id: id,
+      verity_version: '1.0.0',
+      created_at: createdAt,
+      updated_at: createdAt,
+      workspace_root: dir,
+      base_ref: 'HEAD',
+      base_sha: 'a'.repeat(40),
+      candidate: 'working-tree',
+      candidate_sha: null,
+      diff_fingerprint: 'b'.repeat(64),
+      changed_files: [],
+      matched_invariants: [],
+      layers: [],
+      correlated_findings: [],
+      ui_plan: [],
+      spector_evidence: [],
+      waivers: [],
+      gate: {
+        gate: 'ALLOW',
+        verification: 'PASS',
+        enforcement: 'advisory',
+        unwaived_blocking: [],
+        warnings: [],
+        waived_findings: [],
+        failed_engines: [],
+        unknown_engines: [],
+        skipped_engines: [],
+        limitations: [],
+      },
+      evidence_path: `.verity/runs/${id}.json`,
+    });
+
+    const ids = [
+      '00000000-0000-4000-8000-000000000001',
+      '00000000-0000-4000-8000-000000000002',
+      '00000000-0000-4000-8000-000000000003',
+      '00000000-0000-4000-8000-000000000004',
+      '00000000-0000-4000-8000-000000000005',
+    ];
+    for (let i = 0; i < ids.length; i++) {
+      await publishRunRecord(dir, makeRec(ids[i]!, `2026-12-05T00:00:0${i}.000Z`), { maxRetainedRuns: 3 });
+    }
+
+    const files = readdirSync(join(dir, '.verity/runs'));
+    const runFiles = files.filter((f) => f !== 'latest.json' && f.endsWith('.json'));
+    expect(files).toContain('latest.json');
+    expect(runFiles.length).toBe(3);
+    expect(runFiles).toContain(`${ids[4]}.json`);
+
+    const latest = await loadLatestRun(dir);
+    expect(latest).not.toBe('NOT_FOUND');
+    expect(latest).not.toBe('INVALID');
+    expect((latest as VerityRunRecord).run_id).toBe(ids[4]);
   });
 });

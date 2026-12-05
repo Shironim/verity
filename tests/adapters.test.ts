@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openapiAdapter, septumAdapter, strataAdapter, type AdapterRuntime } from '../src/core/adapters';
+import { openapiAdapter, prioritizeFilesByBlastRadius, septumAdapter, strataAdapter, type AdapterRuntime } from '../src/core/adapters';
+import { extractRelativeRefPaths } from '../src/core/adapters/openapi';
 import { evaluateSpectorLayer, normalizeSpectorEvidence } from '../src/core/adapters/spector';
 import type { GitDiffSnapshot } from '../src/core/git-diff';
 
@@ -33,8 +34,6 @@ function makeDiff(root: string, overrides: Partial<GitDiffSnapshot> = {}): GitDi
       test_files: [],
       config_files: [],
     },
-    patch_excerpt: '',
-    patch_truncated: false,
     ...overrides,
   };
 }
@@ -83,7 +82,7 @@ describe('Engine adapters', () => {
         }),
     };
 
-    const failRes = await septumAdapter.execute({ diff: makeDiff(dir), runtime: failRuntime });
+    const failRes = await septumAdapter.execute({ diff: makeDiff(dir), runtime: failRuntime, mode: 'plan' });
     expect(failRes.status).toBe('FAIL');
     expect(failRes.findings[0]?.code).toBe('BOUNDARY_VIOLATION');
     expect((failRes.metadata?.consumers as Array<{ consumer_file: string }>)[0]?.consumer_file).toBe('src/caller.ts');
@@ -160,7 +159,7 @@ describe('Engine adapters', () => {
         }),
     };
 
-    const res = await strataAdapter.execute({ diff, runtime });
+    const res = await strataAdapter.execute({ diff, runtime, mode: 'plan' });
     expect(res.status).toBe('PASS');
     expect(res.metadata?.affected_routes).toEqual(['/checkout']);
     expect((res.metadata?.clones as Array<{ file_b: string }>)[0]?.file_b).toBe('src/components/MiniCart.vue');
@@ -202,8 +201,8 @@ describe('Engine adapters', () => {
           exit_code: 1,
           stdout: JSON.stringify({
             hasBreakingChanges: true,
-            breaking: [{ method: 'POST', path: '/orders', code: 'ENDPOINT_REMOVED', message: 'Endpoint POST /orders removed' }],
-            nonBreaking: [],
+            breaking: [{ classification: 'breaking', endpoint: 'POST /orders', code: 'ENDPOINT_REMOVED', message: 'Endpoint POST /orders removed' }],
+            nonBreaking: [{ classification: 'non_breaking', endpoint: 'GET /orders', code: 'ENDPOINT_ADDED', message: 'Endpoint GET /orders added' }],
           }),
           stderr: '',
         };
@@ -213,6 +212,13 @@ describe('Engine adapters', () => {
     const res = await openapiAdapter.execute({ diff, runtime });
     expect(res.status).toBe('FAIL');
     expect(res.findings[0]?.code).toBe('API_BREAKING_CHANGE');
+    expect(res.findings[0]?.id).toBe('openapi:breaking:openapi.yml:POST:/orders:ENDPOINT_REMOVED');
+    expect(res.findings[0]?.title).toContain('POST /orders');
+    const epChanges = res.metadata?.endpoint_changes as Array<{ method: string; path: string; breaking: boolean }>;
+    expect(epChanges).toEqual([
+      expect.objectContaining({ method: 'POST', path: '/orders', breaking: true }),
+      expect.objectContaining({ method: 'GET', path: '/orders', breaking: false }),
+    ]);
 
     // Crash on openapi-mcp diff (non-zero exit with empty stdout) must yield UNKNOWN, not PASS
     const crashRuntime: AdapterRuntime = {
@@ -240,5 +246,410 @@ describe('Engine adapters', () => {
 
     const passed = evaluateSpectorLayer(uiPlan, [normalizeSpectorEvidence({ route: '/checkout', status: 'PASS' })], true);
     expect(passed.status).toBe('PASS');
+  });
+
+  test('strataAdapter fails closed (UNKNOWN) on health/flows/inspect errors and flags diff truncation', async () => {
+    const dir = createTempDir();
+    const files = Array.from({ length: 14 }, (_, i) => `src/file${i}.ts`);
+    const diff = makeDiff(dir, {
+      changed_files: files.map((path) => ({ path, status: 'M', added_lines: 1, removed_lines: 0 })),
+      buckets: {
+        ui_files: [],
+        js_ts_files: files,
+        backend_files: files,
+        openapi_files: [],
+        test_files: [],
+        config_files: [],
+      },
+    });
+
+    const healthErrorRuntime: AdapterRuntime = {
+      resolveBinary: () => '/usr/local/bin/strata',
+      runCommand: async () => ({ exit_code: 0, stdout: '', stderr: '' }),
+      withMcpSession: async (_cmd, _args, _opts, fn) =>
+        fn({
+          callTool: async (name, args) => {
+            if (name === 'map_workspace' && args.view === 'overview') {
+              return { text: JSON.stringify({ workspaceRevision: 'rev:1:abc', data: {} }) };
+            }
+            if (name === 'map_workspace' && args.view === 'health') {
+              return { isError: true, text: 'SQLITE_BUSY: database is locked' };
+            }
+            return { text: JSON.stringify({ data: {} }) };
+          },
+        }),
+    };
+
+    const healthFail = await strataAdapter.execute({ diff, runtime: healthErrorRuntime });
+    expect(healthFail.status).toBe('UNKNOWN');
+    expect(healthFail.findings[0]?.code).toBe('ENGINE_INDEX_BUSY');
+
+    const partialRuntime: AdapterRuntime = {
+      ...healthErrorRuntime,
+      withMcpSession: async (_cmd, _args, _opts, fn) =>
+        fn({
+          callTool: async (name, args) => {
+            if (name === 'map_workspace' && args.view === 'overview') {
+              return { text: JSON.stringify({ workspaceRevision: 'rev:1:abc', data: {} }) };
+            }
+            if (name === 'query_graph' && args.query === 'impact' && (args.target as { file?: string })?.file === 'src/file0.ts') {
+              return { isError: true, text: 'parse failure' };
+            }
+            return { text: JSON.stringify({ data: {} }) };
+          },
+        }),
+    };
+
+    const partialRes = await strataAdapter.execute({
+      diff,
+      runtime: partialRuntime,
+      mode: 'plan',
+    });
+    expect(partialRes.status).toBe('UNKNOWN');
+    expect(partialRes.limitations).toContain('strata_plan_impact_truncated');
+    expect(partialRes.limitations).toContain('strata_partial_file_inspection_failed');
+
+    expect(
+      prioritizeFilesByBlastRadius([
+        'apps/fe-1/components/Button.vue',
+        'apps/fe-1/pages/Checkout.vue',
+        'packages/shared/pricing.ts',
+      ]),
+    ).toEqual([
+      'packages/shared/pricing.ts',
+      'apps/fe-1/pages/Checkout.vue',
+      'apps/fe-1/components/Button.vue',
+    ]);
+  });
+
+  test('septumAdapter inspects multiple symbols per file and deduplicates consumers', async () => {
+    const dir = createTempDir();
+    mkdirSync(join(dir, '.septum'), { recursive: true });
+    writeFileSync(join(dir, '.septum/septum.db'), '');
+
+    const runtime: AdapterRuntime = {
+      resolveBinary: () => '/usr/local/bin/septum',
+      runCommand: async () => ({ exit_code: 0, stdout: '', stderr: '' }),
+      withMcpSession: async (_cmd, _args, _opts, fn) =>
+        fn({
+          callTool: async (name, args) => {
+            if (name === 'septum_boundary') {
+              return { text: JSON.stringify({ status: 'approved', new_violations: [] }) };
+            }
+            if (name === 'septum_symbol' && args.action === 'locate') {
+              return {
+                text: JSON.stringify({
+                  candidates: [
+                    { name: 'firstFn', kind: 'function' },
+                    { name: 'secondFn', kind: 'function' },
+                  ],
+                }),
+              };
+            }
+            if (name === 'septum_symbol' && args.action === 'impact' && args.query === 'secondFn') {
+              return { text: JSON.stringify({ call_sites: [{ file: 'src/secondConsumer.ts', caller: 'useSecond' }] }) };
+            }
+            return { text: JSON.stringify({ call_sites: [] }) };
+          },
+        }),
+    };
+
+    const res = await septumAdapter.execute({ diff: makeDiff(dir), runtime, mode: 'plan' });
+    expect(res.status).toBe('PASS');
+    expect((res.metadata?.consumers as Array<{ consumer_file: string }>).map((c) => c.consumer_file)).toEqual([
+      'src/secondConsumer.ts',
+    ]);
+  });
+
+  test('openapiAdapter checks candidate_sha snapshot instead of dirty working tree', async () => {
+    const dir = createTempDir();
+    execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'ignore' });
+    writeFileSync(join(dir, 'openapi.yml'), 'openapi: 3.0.3\ninfo:\n  title: API\n  version: 1.0.0\npaths: {}\n');
+    execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'base'], { cwd: dir, stdio: 'ignore' });
+    const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+
+    writeFileSync(join(dir, 'openapi.yml'), 'openapi: 3.0.3\ninfo:\n  title: API\n  version: 2.0.0\npaths: {}\n');
+    execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'candidate'], { cwd: dir, stdio: 'ignore' });
+    const candSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+
+    // Dirty working tree should NOT be what `check` inspects when candidate_sha is set
+    writeFileSync(join(dir, 'openapi.yml'), 'corrupt-working-tree-content\n');
+
+    const diff = makeDiff(dir, {
+      base_sha: baseSha,
+      candidate: candSha,
+      candidate_sha: candSha,
+      changed_files: [{ path: 'openapi.yml', status: 'M', added_lines: 1, removed_lines: 1 }],
+      buckets: {
+        ui_files: [],
+        js_ts_files: [],
+        backend_files: [],
+        openapi_files: ['openapi.yml'],
+        test_files: [],
+        config_files: [],
+      },
+    });
+
+    let checkedContent = '';
+    const runtime: AdapterRuntime = {
+      resolveBinary: () => '/usr/local/bin/openapi-mcp',
+      withMcpSession: async () => { throw new Error('unused'); },
+      runCommand: async (_cmd, args) => {
+        if (args[0] === 'check') {
+          const rootIdx = args.indexOf('--root');
+          const checkRoot = args[rootIdx + 1]!;
+          checkedContent = await Bun.file(join(checkRoot, 'openapi.yml')).text();
+          return { exit_code: 0, stdout: JSON.stringify({ issues: [] }), stderr: '' };
+        }
+        return { exit_code: 0, stdout: JSON.stringify({ breaking: [], nonBreaking: [] }), stderr: '' };
+      },
+    };
+
+    const res = await openapiAdapter.execute({ diff, runtime });
+    expect(res.status).toBe('PASS');
+    expect(checkedContent).toContain('version: 2.0.0');
+    expect(checkedContent).not.toContain('corrupt-working-tree-content');
+  });
+
+  test('openapiAdapter extracts only transitive $ref closure without full-repo walk or path traversal', async () => {
+    expect(
+      extractRelativeRefPaths(
+        `
+openapi: 3.0.3
+# $ref: './should-be-ignored-comment.yml'
+components:
+  schemas:
+    Order:
+      $ref: >
+        ./schemas/order.yml#/components/schemas/Order
+    Error:
+      $ref: "../common/error.json"
+    Local:
+      $ref: '#/components/schemas/Local'
+    External:
+      $ref: 'https://example.com/ext.yml'
+    Escape:
+      $ref: '../../../etc/passwd'
+        `,
+        'services/api/openapi.yml',
+      ),
+    ).toEqual(['services/api/schemas/order.yml', 'services/common/error.json']);
+
+    const dir = createTempDir();
+    execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'ignore' });
+
+    mkdirSync(join(dir, 'apps/fe-1/locales'), { recursive: true });
+    writeFileSync(join(dir, 'apps/fe-1/locales/en.json'), '{"unrelated": true}\n');
+    mkdirSync(join(dir, 'services/api/schemas'), { recursive: true });
+    writeFileSync(join(dir, 'services/api/schemas/order.yml'), 'type: object\nproperties:\n  id:\n    type: string\n');
+    writeFileSync(
+      join(dir, 'services/api/openapi.yml'),
+      'openapi: 3.0.3\ninfo:\n  title: Mono\n  version: 1.0.0\npaths: {}\ncomponents:\n  schemas:\n    Order:\n      $ref: "./schemas/order.yml"\n',
+    );
+    execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'base'], { cwd: dir, stdio: 'ignore' });
+    const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+
+    writeFileSync(
+      join(dir, 'services/api/openapi.yml'),
+      'openapi: 3.0.3\ninfo:\n  title: Mono\n  version: 2.0.0\npaths: {}\ncomponents:\n  schemas:\n    Order:\n      $ref: "./schemas/order.yml"\n',
+    );
+
+    const diff = makeDiff(dir, {
+      base_sha: baseSha,
+      changed_files: [{ path: 'services/api/openapi.yml', status: 'M', added_lines: 1, removed_lines: 1 }],
+      buckets: {
+        ui_files: [],
+        js_ts_files: [],
+        backend_files: [],
+        openapi_files: ['services/api/openapi.yml'],
+        test_files: [],
+        config_files: [],
+      },
+    });
+
+    let baseRefExists = false;
+    let targetRefExists = false;
+    let unrelatedCopied = true;
+
+    const runtime: AdapterRuntime = {
+      resolveBinary: () => '/usr/local/bin/openapi-mcp',
+      withMcpSession: async () => { throw new Error('unused'); },
+      runCommand: async (_cmd, args) => {
+        if (args[0] === 'diff') {
+          const rootIdx = args.indexOf('--root');
+          const sandbox = args[rootIdx + 1]!;
+          baseRefExists = existsSync(join(sandbox, 'base/services/api/schemas/order.yml'));
+          targetRefExists = existsSync(join(sandbox, 'target/services/api/schemas/order.yml'));
+          unrelatedCopied = existsSync(join(sandbox, 'base/apps/fe-1/locales/en.json'));
+          return { exit_code: 0, stdout: JSON.stringify({ breaking: [], nonBreaking: [] }), stderr: '' };
+        }
+        return { exit_code: 0, stdout: JSON.stringify({ issues: [] }), stderr: '' };
+      },
+    };
+
+    const res = await openapiAdapter.execute({ diff, runtime });
+    expect(res.status).toBe('PASS');
+    expect(baseRefExists).toBe(true);
+    expect(targetRefExists).toBe(true);
+    expect(unrelatedCopied).toBe(false);
+  });
+
+  test('strataAdapter verify mode is pure O(1) without inspect_file or query_graph(impact), skips component_tree for direct routes, and paginates flows', async () => {
+    const dir = createTempDir();
+    const diff = makeDiff(dir, {
+      changed_files: [{ path: 'src/pages/Checkout.vue', status: 'M', added_lines: 2, removed_lines: 1 }],
+      buckets: {
+        ui_files: ['src/pages/Checkout.vue'],
+        js_ts_files: ['src/pages/Checkout.vue'],
+        backend_files: [],
+        openapi_files: [],
+        test_files: [],
+        config_files: [],
+      },
+    });
+
+    const calledTools: string[] = [];
+    const runtime: AdapterRuntime = {
+      resolveBinary: () => '/usr/local/bin/strata',
+      runCommand: async () => ({ exit_code: 0, stdout: '', stderr: '' }),
+      withMcpSession: async (_cmd, _args, _opts, fn) =>
+        fn({
+          callTool: async (name, args) => {
+            calledTools.push(`${name}:${String(args.view ?? args.query ?? '')}`);
+            if (name === 'map_workspace' && args.view === 'overview') {
+              return { text: JSON.stringify({ workspaceRevision: 'rev:2:ok', data: {} }) };
+            }
+            if (name === 'map_workspace' && args.view === 'routes') {
+              return { text: JSON.stringify({ data: { routes: [{ file: 'src/pages/Checkout.vue', route: '/checkout' }] } }) };
+            }
+            if (name === 'map_workspace' && args.view === 'flows') {
+              if (!args.cursor) {
+                return {
+                  text: JSON.stringify({
+                    data: { flows: [{ file: 'src/api/a.ts', method: 'GET', url: '/orders' }] },
+                    pagination: { nextCursor: 'o_1' },
+                  }),
+                };
+              }
+              return {
+                text: JSON.stringify({
+                  data: { flows: [{ file: 'src/api/b.ts', method: 'POST', url: '/payments' }] },
+                  pagination: { nextCursor: null },
+                }),
+              };
+            }
+            return { text: JSON.stringify({ data: {} }) };
+          },
+        }),
+    };
+
+    const res = await strataAdapter.execute({ diff, runtime, mode: 'verify' });
+    expect(res.status).toBe('PASS');
+    expect(calledTools.some((c) => c.startsWith('inspect_file'))).toBe(false);
+    expect(calledTools.some((c) => c.startsWith('query_graph'))).toBe(false);
+    expect((res.metadata?.flows as Array<{ url: string }>).map((f) => f.url)).toEqual(['/orders', '/payments']);
+    expect(res.metadata?.affected_routes).toEqual(['/checkout']);
+  });
+
+  test('septumAdapter verify mode is pure 1-call O(1) using scope=all on committed candidate_sha', async () => {
+    const dir = createTempDir();
+    mkdirSync(join(dir, '.septum'), { recursive: true });
+    writeFileSync(join(dir, '.septum/septum.db'), '');
+
+    const diff = makeDiff(dir, {
+      candidate: 'c'.repeat(40),
+      candidate_sha: 'c'.repeat(40),
+    });
+
+    let seenBoundaryArgs: Record<string, unknown> = {};
+    let symbolCalls = 0;
+    const runtime: AdapterRuntime = {
+      resolveBinary: () => '/usr/local/bin/septum',
+      runCommand: async () => ({ exit_code: 0, stdout: '', stderr: '' }),
+      withMcpSession: async (_cmd, _args, _opts, fn) =>
+        fn({
+          callTool: async (name, args) => {
+            if (name === 'septum_boundary') {
+              seenBoundaryArgs = args;
+              return { text: JSON.stringify({ status: 'approved', new_violations: [] }) };
+            }
+            symbolCalls += 1;
+            return { text: JSON.stringify({ candidates: [] }) };
+          },
+        }),
+    };
+
+    const res = await septumAdapter.execute({ diff, runtime, mode: 'verify' });
+    expect(res.status).toBe('PASS');
+    expect(seenBoundaryArgs.scope).toBe('all');
+    expect(seenBoundaryArgs.max_bytes).toBe(524_288);
+    expect(symbolCalls).toBe(0);
+  });
+
+  test('openapiAdapter triggers on child $ref schema edits even when root openapi.yml is untouched', async () => {
+    const dir = createTempDir();
+    execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'ignore' });
+
+    mkdirSync(join(dir, 'services/api/schemas'), { recursive: true });
+    writeFileSync(join(dir, 'services/api/schemas/order.yml'), 'type: object\nrequired: [id]\nproperties:\n  id:\n    type: string\n');
+    writeFileSync(
+      join(dir, 'services/api/openapi.yml'),
+      'openapi: 3.0.3\ninfo:\n  title: Mono\n  version: 1.0.0\npaths: {}\ncomponents:\n  schemas:\n    Order:\n      $ref: "./schemas/order.yml"\n',
+    );
+    execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'base'], { cwd: dir, stdio: 'ignore' });
+    const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+
+    // Edit ONLY the child $ref schema file (not services/api/openapi.yml)
+    writeFileSync(join(dir, 'services/api/schemas/order.yml'), 'type: object\nrequired: [id, currency]\nproperties:\n  id:\n    type: string\n  currency:\n    type: string\n');
+
+    const diff = makeDiff(dir, {
+      base_sha: baseSha,
+      changed_files: [{ path: 'services/api/schemas/order.yml', status: 'M', added_lines: 2, removed_lines: 1 }],
+      buckets: {
+        ui_files: [],
+        js_ts_files: [],
+        backend_files: [],
+        openapi_files: [],
+        test_files: [],
+        config_files: [],
+      },
+    });
+
+    expect(openapiAdapter.shouldRun(diff)).toBe(true);
+
+    let diffedTargetSpec = '';
+    const runtime: AdapterRuntime = {
+      resolveBinary: () => '/usr/local/bin/openapi-mcp',
+      withMcpSession: async () => { throw new Error('unused'); },
+      runCommand: async (_cmd, args) => {
+        if (args[0] === 'diff') {
+          diffedTargetSpec = args[2] ?? '';
+          return {
+            exit_code: 1,
+            stdout: JSON.stringify({
+              breaking: [{ method: 'POST', path: '/orders', code: 'REQUIRED_PROP_ADDED', message: 'currency now required' }],
+              nonBreaking: [],
+            }),
+            stderr: '',
+          };
+        }
+        return { exit_code: 0, stdout: JSON.stringify({ issues: [] }), stderr: '' };
+      },
+    };
+
+    const res = await openapiAdapter.execute({ diff, runtime });
+    expect(res.status).toBe('FAIL');
+    expect(diffedTargetSpec).toBe('target/services/api/openapi.yml');
+    expect(res.findings[0]?.code).toBe('API_BREAKING_CHANGE');
   });
 });

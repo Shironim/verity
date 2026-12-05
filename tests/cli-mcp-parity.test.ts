@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { initializeWorkspace } from '../src/core/init';
+import { parseArgs } from '../src/cli/arguments';
 import { createMcpServer } from '../src/mcp/server';
 
 const tempDirs: string[] = [];
@@ -38,8 +39,12 @@ describe('Init, CLI, and MCP server v2 parity', () => {
     expect(res.skillsInstalled).toBe(true);
     expect(existsSync(join(dir, '.verity/contracts'))).toBe(false);
     expect(existsSync(join(dir, '.verity/invariants.yml'))).toBe(true);
-    expect(existsSync(join(dir, '.gemini/skills/use-verity/SKILL.md'))).toBe(true);
+    expect(existsSync(join(dir, '.agents/skills/use-verity/SKILL.md'))).toBe(true);
+    expect(existsSync(join(dir, '.gemini/mcp_config.json'))).toBe(false);
+    expect(res.mcpConfigPath).toBeUndefined();
+    expect(res.mcpRegistrationNote).toContain('~/.gemini/antigravity/mcp_config.json');
     expect(readFileSync(join(dir, '.gitignore'), 'utf8')).toContain('.verity/runs/');
+    expect(res.engineReadiness.map((e) => e.engine)).toEqual(['septum', 'strata', 'openapi', 'spector']);
   });
 
   test('CLI and MCP server execute plan -> verify -> record -> dossier cleanly', async () => {
@@ -120,5 +125,15 @@ describe('Init, CLI, and MCP server v2 parity', () => {
       await client.close();
       await server.close();
     }
+  });
+
+  test('parseArgs accepts negative numeric values while rejecting missing values before known flags', () => {
+    const withNegative = parseArgs(['record', '--reason', '-1', '--json']);
+    expect(withNegative.flags.reason).toBe('-1');
+    expect(withNegative.flags.json).toBe(true);
+
+    const missingBeforeFlag = parseArgs(['verify', '--base', '--json']);
+    expect(missingBeforeFlag.flags.base).toBe(true);
+    expect(missingBeforeFlag.flags.json).toBe(true);
   });
 });

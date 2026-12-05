@@ -1,6 +1,8 @@
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { GitDiffSnapshot } from '../git-diff';
+import type { AssessmentReasonCode } from '../results';
 import type { VerificationConfig } from '../verification/types';
 
 export type EngineId = 'septum' | 'strata' | 'openapi' | 'spector' | 'checks' | 'junit';
@@ -10,7 +12,7 @@ export interface DriftFinding {
   id: string;
   engine: EngineId | 'correlator' | 'invariants';
   severity: 'blocking' | 'warning' | 'info';
-  code: string;
+  code: AssessmentReasonCode;
   title: string;
   file?: string;
   line?: number;
@@ -103,6 +105,7 @@ export interface AdapterExecutionContext {
   diff: GitDiffSnapshot;
   config?: VerificationConfig;
   runtime: AdapterRuntime;
+  mode?: 'verify' | 'plan';
   signal?: AbortSignal;
 }
 
@@ -112,13 +115,64 @@ export interface VerifierAdapter {
   execute(ctx: AdapterExecutionContext): Promise<LayerResult>;
 }
 
-export function resolveWorkspaceBinary(candidates: string[], cwd: string): string | undefined {
+const HIGH_BLAST_RADIUS_RE = /(?:^|\/)(?:packages|libs|shared|common|core|domain|services|api|stores?|composables?|hooks?|sdk|contracts?|schemas?)\//i;
+const MEDIUM_BLAST_RADIUS_RE = /(?:^|\/)(?:pages|routes|app|controllers?|handlers?|middleware|server|layouts?)\//i;
+
+/**
+ * Orders candidate files so high-blast-radius modules (shared packages, services, APIs,
+ * stores, routes) are inspected before leaf UI/styling files if a diff exceeds `max_files`.
+ */
+export function prioritizeFilesByBlastRadius(files: string[]): string[] {
+  const rank = (p: string): number => {
+    if (HIGH_BLAST_RADIUS_RE.test(p)) return 0;
+    if (MEDIUM_BLAST_RADIUS_RE.test(p)) return 1;
+    return 2;
+  };
+  return [...files].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+}
+
+export function resolveWorkspaceBinary(
+  candidates: string[],
+  cwd: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  const isWin = platform === 'win32';
+  const home = homedir();
+  const fallbackDirs = isWin
+    ? [
+        join(home, '.local', 'bin'),
+        join(home, '.bun', 'bin'),
+        ...(process.env.LOCALAPPDATA ? [join(process.env.LOCALAPPDATA, 'bin')] : []),
+      ]
+    : [
+        join(home, '.local', 'bin'),
+        join(home, '.bun', 'bin'),
+        '/usr/local/bin',
+      ];
+
   for (const candidate of candidates) {
-    if (!candidate.trim()) continue;
-    const localBin = resolve(cwd, 'node_modules/.bin', candidate);
-    if (existsSync(localBin)) return localBin;
-    const found = Bun.which(candidate);
+    const name = candidate.trim();
+    if (!name) continue;
+
+    // 1. Local workspace node_modules/.bin (including Windows .cmd/.exe wrappers)
+    const localNames = isWin ? [`${name}.exe`, `${name}.cmd`, name] : [name];
+    for (const localName of localNames) {
+      const localBin = resolve(cwd, 'node_modules/.bin', localName);
+      if (existsSync(localBin)) return localBin;
+    }
+
+    // 2. Active OS PATH via Bun.which (handles .exe/.cmd/.bat on Windows automatically)
+    const found = Bun.which(name);
     if (found) return found;
+
+    // 3. Standard standalone installer locations (e.g. install.sh / install.ps1 before shell PATH reload)
+    const standaloneNames = isWin ? [`${name}.exe`, `${name}.cmd`, name] : [name];
+    for (const dir of fallbackDirs) {
+      for (const binName of standaloneNames) {
+        const candidatePath = join(dir, binName);
+        if (existsSync(candidatePath)) return candidatePath;
+      }
+    }
   }
   return undefined;
 }
@@ -152,6 +206,76 @@ export function parseCustomCommand(configured: string[] | undefined, defaultCmd:
   return { command: defaultCmd, prefixArgs: [] };
 }
 
+export function resolveAdapterCommand(
+  configured: string[] | undefined,
+  candidates: string[],
+  cwd: string,
+  runtime: AdapterRuntime,
+): { bin: string; prefixArgs: string[] } | undefined {
+  if (configured && configured.length > 0) {
+    const parsed = parseCustomCommand(configured, configured[0]!);
+    return { bin: parsed.command, prefixArgs: parsed.prefixArgs };
+  }
+  const bin = runtime.resolveBinary(candidates, cwd);
+  return bin ? { bin, prefixArgs: [] } : undefined;
+}
+
 export function hasFileUnder(rootDir: string, relPath: string): boolean {
   return existsSync(join(rootDir, relPath));
+}
+
+export function mapMcpErrorToLayer(
+  engine: EngineId,
+  errorText: string,
+  startedMs: number,
+  limitations: string[],
+): LayerResult {
+  const busy = isSqliteBusyMessage(errorText);
+  return {
+    engine,
+    status: 'UNKNOWN',
+    duration_ms: Date.now() - startedMs,
+    findings: [
+      {
+        id: `${engine}:error`,
+        engine,
+        severity: 'warning',
+        code: busy ? 'ENGINE_INDEX_BUSY' : 'ENGINE_EXECUTION_FAILED',
+        title: busy
+          ? `${engine} SQLite index is currently locked by another process`
+          : `${engine} execution returned an error`,
+        detail: errorText.slice(0, 600),
+      },
+    ],
+    limitations,
+  };
+}
+
+export function mapAdapterFailureToLayer(engine: EngineId, error: unknown, startedMs: number): LayerResult {
+  const msg = error instanceof Error ? error.message : String(error);
+  const isLockTimeout = error instanceof Error && error.name === 'EngineLockTimeoutError';
+  const isTimeout = isLockTimeout || /timed out/i.test(msg);
+  const isBusy = isSqliteBusyMessage(msg);
+  return {
+    engine,
+    status: 'UNKNOWN',
+    duration_ms: Date.now() - startedMs,
+    findings: [
+      {
+        id: `${engine}:runtime-failure`,
+        engine,
+        severity: 'warning',
+        code: isLockTimeout
+          ? 'ENGINE_LOCK_TIMEOUT'
+          : isBusy
+            ? 'ENGINE_INDEX_BUSY'
+            : isTimeout
+              ? 'ENGINE_TIMED_OUT'
+              : 'ENGINE_EXECUTION_FAILED',
+        title: `${engine} adapter failed to complete cleanly`,
+        detail: msg.slice(0, 600),
+      },
+    ],
+    limitations: [`${engine}_adapter_incomplete`],
+  };
 }

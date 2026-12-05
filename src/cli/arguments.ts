@@ -51,6 +51,10 @@ export function hasEmptyStringFlags(
   return null;
 }
 
+function isFlagLikeToken(token: string): boolean {
+  return token === '--' || token.startsWith('--') || /^-[a-zA-Z]+$/.test(token);
+}
+
 export function parseArgs(args: string[]): ParsedCliArgs {
   const flags: Record<string, string | boolean> = {};
   const duplicateFlags = new Set<string>();
@@ -85,7 +89,7 @@ export function parseArgs(args: string[]): ParsedCliArgs {
       setFlag('h', true);
     } else if (arg === '-p') {
       const next = args[i + 1];
-      if (next !== undefined && !next.startsWith('-')) {
+      if (next !== undefined && !isFlagLikeToken(next)) {
         setFlag('path', next);
         setFlag('p', next);
         i += 1;
@@ -114,7 +118,7 @@ export function parseArgs(args: string[]): ParsedCliArgs {
         val = true;
       } else {
         const next = args[i + 1];
-        if (next !== undefined && !next.startsWith('-')) {
+        if (next !== undefined && !isFlagLikeToken(next)) {
           val = next;
           i += 1;
         }

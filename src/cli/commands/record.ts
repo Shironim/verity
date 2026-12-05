@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { AdapterInputError } from '../../core/adapter-error';
 import type { SpectorEvidenceInput } from '../../core/adapters/spector';
+import { renderDossierMarkdown } from '../../core/dossier';
 import { recordRunEvidence } from '../../core/verification';
 
 export async function runRecordCommand(options: {
@@ -11,6 +12,7 @@ export async function runRecordCommand(options: {
   waiverFindingId?: string;
   waiverReason?: string;
   waiverReviewer?: string;
+  json?: boolean;
 }): Promise<void> {
   let spector: SpectorEvidenceInput | undefined;
   const rawSpector = options.spectorFile
@@ -43,7 +45,11 @@ export async function runRecordCommand(options: {
     spector,
     waiver,
   });
-  console.log(JSON.stringify(updated, null, 2));
+  if (options.json || !process.stdout.isTTY) {
+    console.log(JSON.stringify(updated, null, 2));
+  } else {
+    console.log(renderDossierMarkdown(updated));
+  }
   process.exitCode = updated.gate.verification === 'FAIL'
     ? 1
     : updated.gate.gate === 'ALLOW'

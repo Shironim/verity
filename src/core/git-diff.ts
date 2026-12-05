@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, relative, resolve, sep } from 'node:path';
+import { realpath } from 'node:fs/promises';
+import { relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { AdapterInputError } from './adapter-error';
 import { isWithin, readBoundedWorkspaceFile } from './workspace-files';
@@ -10,9 +9,9 @@ import { isWithin, readBoundedWorkspaceFile } from './workspace-files';
 const execFileAsync = promisify(execFile);
 
 const MAX_GIT_STDOUT_BYTES = 4 * 1024 * 1024;
-const MAX_PATCH_BYTES = 256 * 1024;
 const MAX_HASHED_FILE_BYTES = 5 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 15_000;
+export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 export type ChangedFileStatus = 'A' | 'M' | 'D' | 'R' | 'C' | 'T';
 
@@ -39,13 +38,12 @@ export interface GitDiffSnapshot {
   repo_root: string;
   base_ref: string;
   base_sha: string;
+  unborn_head?: boolean;
   candidate: string;
   candidate_sha: string | null;
   diff_fingerprint: string;
   changed_files: ChangedFileEntry[];
   buckets: DiffFileBuckets;
-  patch_excerpt: string;
-  patch_truncated: boolean;
 }
 
 const UI_EXT_RE = /\.(?:vue|svelte|astro|tsx|jsx|css|scss|sass|less|html)$/i;
@@ -87,6 +85,15 @@ async function runGit(cwd: string, args: string[]): Promise<string> {
     const err = error as { stderr?: string; message?: string };
     const detail = (err.stderr || err.message || 'Git command failed.').trim();
     throw new AdapterInputError(`Git error (${args[0] ?? 'git'}): ${detail.slice(0, 400)}`);
+  }
+}
+
+async function isUnbornHead(repoRoot: string): Promise<boolean> {
+  try {
+    await runGit(repoRoot, ['symbolic-ref', '-q', 'HEAD']);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -210,17 +217,28 @@ export async function collectGitDiff(
     throw new AdapterInputError('Workspace root is outside the Git repository.');
   }
 
-  const baseSha = await resolveCommitSha(repoRoot, baseRef, 'base');
+  let baseSha: string;
+  let unbornHead = false;
+  try {
+    baseSha = await resolveCommitSha(repoRoot, baseRef, 'base');
+  } catch (error) {
+    if (baseRef.trim() === 'HEAD' && await isUnbornHead(repoRoot)) {
+      baseSha = EMPTY_TREE_SHA;
+      unbornHead = true;
+    } else {
+      throw error;
+    }
+  }
   const isWorkingTree = candidate.trim() === 'working-tree';
   const candidateSha = isWorkingTree ? null : await resolveCommitSha(repoRoot, candidate, 'candidate');
 
   const scopeArg = relative(repoRoot, workspaceRoot).split(sep).join('/') || '.';
   const diffRange = candidateSha ? [baseSha, candidateSha] : [baseSha];
 
-  const [nameStatusRaw, numstatRaw, patchRaw, untrackedRaw] = await Promise.all([
+  const [nameStatusRaw, numstatRaw, rawMeta, untrackedRaw] = await Promise.all([
     runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--name-status', '-z', ...diffRange, '--', scopeArg]),
     runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--numstat', '-z', ...diffRange, '--', scopeArg]),
-    runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--unified=1', ...diffRange, '--', scopeArg]),
+    runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--raw', '-z', ...diffRange, '--', scopeArg]),
     isWorkingTree
       ? runGit(repoRoot, ['ls-files', '--others', '--exclude-standard', '-z', '--', scopeArg])
       : Promise.resolve(''),
@@ -242,26 +260,42 @@ export async function collectGitDiff(
   }
 
   const untrackedHashes: Record<string, string> = {};
+  const HASH_BATCH_SIZE = 16;
   if (isWorkingTree && untrackedRaw) {
-    for (const repoRel of untrackedRaw.split('\0').filter(Boolean)) {
-      const rel = toWorkspaceRelative(repoRoot, workspaceRoot, repoRel);
-      if (!rel || entriesByPath.has(rel)) continue;
-      let lineCount = 0;
-      try {
-        const abs = resolve(workspaceRoot, rel);
-        const bytes = await readBoundedWorkspaceFile(abs, workspaceRoot, MAX_HASHED_FILE_BYTES);
-        untrackedHashes[rel] = createHash('sha256').update(bytes).digest('hex');
-        lineCount = bytes.toString('utf8').split(/\r?\n/).length;
-      } catch {
-        untrackedHashes[rel] = 'unreadable';
+    const untrackedRels = untrackedRaw
+      .split('\0')
+      .filter(Boolean)
+      .map((repoRel) => toWorkspaceRelative(repoRoot, workspaceRoot, repoRel))
+      .filter((rel): rel is string => Boolean(rel && !entriesByPath.has(rel)));
+
+    for (let i = 0; i < untrackedRels.length; i += HASH_BATCH_SIZE) {
+      const batch = untrackedRels.slice(i, i + HASH_BATCH_SIZE);
+      const hashedBatch = await Promise.all(
+        batch.map(async (rel) => {
+          try {
+            const abs = resolve(workspaceRoot, rel);
+            const bytes = await readBoundedWorkspaceFile(abs, workspaceRoot, MAX_HASHED_FILE_BYTES);
+            return {
+              rel,
+              hash: createHash('sha256').update(bytes).digest('hex'),
+              lineCount: bytes.toString('utf8').split(/\r?\n/).length,
+            };
+          } catch {
+            return { rel, hash: 'unreadable', lineCount: 0 };
+          }
+        }),
+      );
+      for (const item of hashedBatch) {
+        if (entriesByPath.has(item.rel)) continue;
+        untrackedHashes[item.rel] = item.hash;
+        entriesByPath.set(item.rel, {
+          path: item.rel,
+          status: 'A',
+          added_lines: item.lineCount,
+          removed_lines: 0,
+          untracked: true,
+        });
       }
-      entriesByPath.set(rel, {
-        path: rel,
-        status: 'A',
-        added_lines: lineCount,
-        removed_lines: 0,
-        untracked: true,
-      });
     }
   }
 
@@ -270,70 +304,90 @@ export async function collectGitDiff(
   // For working-tree diffs, hash current bytes of non-deleted changed files so fingerprint catches edits reliably.
   const workingHashes: Record<string, string> = {};
   if (isWorkingTree) {
+    const toHash: ChangedFileEntry[] = [];
     for (const entry of changedFiles) {
       if (entry.status === 'D') continue;
       if (untrackedHashes[entry.path]) {
         workingHashes[entry.path] = untrackedHashes[entry.path]!;
-        continue;
+      } else {
+        toHash.push(entry);
       }
-      try {
-        const abs = resolve(workspaceRoot, entry.path);
-        const bytes = await readBoundedWorkspaceFile(abs, workspaceRoot, MAX_HASHED_FILE_BYTES);
-        workingHashes[entry.path] = createHash('sha256').update(bytes).digest('hex');
-      } catch {
-        workingHashes[entry.path] = 'unreadable';
+    }
+    for (let i = 0; i < toHash.length; i += HASH_BATCH_SIZE) {
+      const batch = toHash.slice(i, i + HASH_BATCH_SIZE);
+      const hashedBatch = await Promise.all(
+        batch.map(async (entry) => {
+          try {
+            const abs = resolve(workspaceRoot, entry.path);
+            const bytes = await readBoundedWorkspaceFile(abs, workspaceRoot, MAX_HASHED_FILE_BYTES);
+            return { path: entry.path, hash: createHash('sha256').update(bytes).digest('hex') };
+          } catch {
+            return { path: entry.path, hash: 'unreadable' };
+          }
+        }),
+      );
+      for (const item of hashedBatch) {
+        workingHashes[item.path] = item.hash;
       }
     }
   }
 
-  const patchHash = createHash('sha256').update(patchRaw).digest('hex');
+  const rawDiffHash = createHash('sha256').update(rawMeta).digest('hex');
   const diffFingerprint = createHash('sha256')
     .update(
       JSON.stringify({
         base_sha: baseSha,
         candidate: candidateSha ?? 'working-tree',
-        patch_sha256: patchHash,
+        raw_diff_sha256: rawDiffHash,
         files: changedFiles.map((f) => [f.path, f.status, workingHashes[f.path] ?? null]),
       }),
     )
     .digest('hex');
-
-  const patchTruncated = Buffer.byteLength(patchRaw, 'utf8') > MAX_PATCH_BYTES;
-  const patchExcerpt = patchTruncated ? patchRaw.slice(0, MAX_PATCH_BYTES) : patchRaw;
 
   return {
     workspace_root: workspaceRoot,
     repo_root: repoRoot,
     base_ref: baseRef,
     base_sha: baseSha,
+    ...(unbornHead ? { unborn_head: true } : {}),
     candidate: candidateSha ?? 'working-tree',
     candidate_sha: candidateSha,
     diff_fingerprint: diffFingerprint,
     changed_files: changedFiles,
     buckets: classifyChangedFiles(changedFiles),
-    patch_excerpt: patchExcerpt,
-    patch_truncated: patchTruncated,
   };
 }
 
 /**
- * Materializes a temporary detached Git worktree for `baseSha` so tools that resolve
- * relative `$ref`s on disk (like `openapi-mcp`) never leak into working-tree files.
+ * Reads a single file blob from a Git commit via `git show <sha>:<repoRelPath>` without
+ * checking out the entire repository. Returns `null` if the path does not exist at `commitSha`.
  */
-export async function withBaseWorktree<T>(
+export async function readGitFileAtCommit(
   repoRoot: string,
-  baseSha: string,
-  fn: (worktreeDir: string) => Promise<T>,
-): Promise<T> {
-  const safeSha = validateRefName(baseSha, 'base SHA');
-  const tempRoot = await mkdtemp(join(tmpdir(), 'verity-base-wt-'));
-  const worktreeDir = join(tempRoot, 'wt');
+  commitSha: string,
+  repoRelPath: string,
+  maxBytes: number = MAX_HASHED_FILE_BYTES,
+): Promise<Buffer | null> {
+  const safeSha = validateRefName(commitSha, 'commit SHA');
+  const normalizedPath = repoRelPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalizedPath || normalizedPath.includes('\0') || normalizedPath.split('/').includes('..')) {
+    throw new AdapterInputError(`Invalid repository-relative path '${repoRelPath}'.`);
+  }
   try {
-    await runGit(repoRoot, ['worktree', 'add', '--detach', worktreeDir, safeSha]);
-    return await fn(worktreeDir);
-  } finally {
-    await runGit(repoRoot, ['worktree', 'remove', '--force', worktreeDir]).catch(() => {});
-    await runGit(repoRoot, ['worktree', 'prune']).catch(() => {});
-    await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+    const result = await execFileAsync('git', ['--literal-pathspecs', 'show', `${safeSha}:${normalizedPath}`], {
+      cwd: repoRoot,
+      env: cleanGitEnv(),
+      encoding: 'buffer',
+      maxBuffer: maxBytes,
+      timeout: GIT_TIMEOUT_MS,
+    });
+    return result.stdout as unknown as Buffer;
+  } catch (error) {
+    const err = error as { stderr?: Buffer | string; code?: string | number };
+    const stderr = Buffer.isBuffer(err.stderr) ? err.stderr.toString('utf8') : String(err.stderr ?? '');
+    if (/exists on disk, but not in|does not exist in|path .* not in/i.test(stderr) || err.code === 128) {
+      return null;
+    }
+    throw error;
   }
 }

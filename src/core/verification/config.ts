@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
-import { lstat, open, realpath, stat } from 'node:fs/promises';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { lstat, realpath, stat } from 'node:fs/promises';
+import { isAbsolute, resolve } from 'node:path';
+import { AdapterInputError } from '../adapter-error';
+import { isWithin, readBoundedWorkspaceFile } from '../workspace-files';
 import type {
   CommandCheckConfig,
   CommandCheckKind,
@@ -19,20 +21,31 @@ const MAX_ARGUMENT_LENGTH = 4_096;
 const MAX_ENV_ENTRIES = 128;
 const MAX_ENV_VALUE_LENGTH = 16_384;
 
+const SUPPORTED_CHECK_KINDS: readonly CommandCheckKind[] = [
+  'syntax',
+  'lint',
+  'typecheck',
+  'test',
+  'build',
+  'integration',
+  'security',
+  'custom',
+];
+
 function parseEngineConfig(raw: unknown, name: string): EnginePreferenceConfig | undefined {
   if (raw === undefined) return undefined;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error(`engines.${name} must be an object.`);
+    throw new AdapterInputError(`engines.${name} must be an object.`);
   }
   const row = raw as Record<string, unknown>;
   if (row.enabled !== undefined && typeof row.enabled !== 'boolean') {
-    throw new Error(`engines.${name}.enabled must be a boolean.`);
+    throw new AdapterInputError(`engines.${name}.enabled must be a boolean.`);
   }
   if (row.command !== undefined && (!Array.isArray(row.command) || row.command.length === 0 || row.command.some((c) => typeof c !== 'string' || !c.trim()))) {
-    throw new Error(`engines.${name}.command must be a non-empty array of strings.`);
+    throw new AdapterInputError(`engines.${name}.command must be a non-empty array of strings.`);
   }
   if (row.timeout_ms !== undefined && (typeof row.timeout_ms !== 'number' || !Number.isInteger(row.timeout_ms) || row.timeout_ms < 500 || row.timeout_ms > MAX_TIMEOUT_MS)) {
-    throw new Error(`engines.${name}.timeout_ms must be an integer between 500 and ${MAX_TIMEOUT_MS}.`);
+    throw new AdapterInputError(`engines.${name}.timeout_ms must be an integer between 500 and ${MAX_TIMEOUT_MS}.`);
   }
   return {
     ...(row.enabled !== undefined ? { enabled: row.enabled } : {}),
@@ -42,6 +55,14 @@ function parseEngineConfig(raw: unknown, name: string): EnginePreferenceConfig |
 }
 
 export async function readOptionalVerificationConfig(rootDir: string): Promise<VerificationConfig | undefined> {
+  return readVerificationConfigInternal(rootDir, true);
+}
+
+export async function readVerificationConfig(rootDir: string): Promise<VerificationConfig> {
+  return (await readVerificationConfigInternal(rootDir, false))!;
+}
+
+async function readVerificationConfigInternal(rootDir: string, optional: boolean): Promise<VerificationConfig | undefined> {
   const workspaceRoot = await realpath(rootDir);
   const settingsDirectory = resolve(workspaceRoot, '.verity');
   try {
@@ -50,95 +71,56 @@ export async function readOptionalVerificationConfig(rootDir: string): Promise<V
       throw new Error('.verity must be a regular directory inside the project root.');
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    if (optional && (error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   }
 
   const configPath = resolve(workspaceRoot, RUNNER_CONFIG_PATH);
-  try {
-    const info = await lstat(configPath);
-    if (info.isSymbolicLink() || !info.isFile()) throw new Error(`${RUNNER_CONFIG_PATH} must be a regular, non-symlink file.`);
-    if (info.size > MAX_CONFIG_BYTES) throw new Error(`${RUNNER_CONFIG_PATH} must not exceed ${MAX_CONFIG_BYTES} bytes.`);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw error;
-  }
-
-  return readVerificationConfig(rootDir);
-}
-
-export async function readVerificationConfig(rootDir: string): Promise<VerificationConfig> {
-  const workspaceRoot = await realpath(rootDir);
-  const settingsDirectory = resolve(workspaceRoot, '.verity');
-  const settingsDirectoryInfo = await lstat(settingsDirectory);
-  if (settingsDirectoryInfo.isSymbolicLink() || !settingsDirectoryInfo.isDirectory()) {
-    throw new Error('.verity must be a regular directory inside the project root.');
-  }
-  const configPath = resolve(workspaceRoot, RUNNER_CONFIG_PATH);
-  const info = await lstat(configPath);
-  if (info.isSymbolicLink() || !info.isFile()) throw new Error(`${RUNNER_CONFIG_PATH} must be a regular, non-symlink file.`);
-  if (info.size > MAX_CONFIG_BYTES) throw new Error(`${RUNNER_CONFIG_PATH} must not exceed ${MAX_CONFIG_BYTES} bytes.`);
-  const configFile = await open(configPath, 'r');
-  let source: string;
   let sourceBytes: Buffer;
   try {
-    const openedInfo = await configFile.stat();
-    if (!openedInfo.isFile() || openedInfo.size > MAX_CONFIG_BYTES) throw new Error(`${RUNNER_CONFIG_PATH} changed or exceeded its size limit while being read.`);
-    const bytes = Buffer.alloc(openedInfo.size + 1);
-    let offset = 0;
-    while (offset < bytes.byteLength) {
-      const result = await configFile.read(bytes, offset, bytes.byteLength - offset, offset);
-      if (result.bytesRead === 0) break;
-      offset += result.bytesRead;
-    }
-    const finalInfo = await configFile.stat();
-    if (offset !== openedInfo.size || finalInfo.size !== openedInfo.size) throw new Error(`${RUNNER_CONFIG_PATH} changed while being read.`);
-    sourceBytes = bytes.subarray(0, offset);
-    source = sourceBytes.toString('utf8');
-  } finally {
-    await configFile.close();
+    sourceBytes = await readBoundedWorkspaceFile(configPath, workspaceRoot, MAX_CONFIG_BYTES);
+  } catch (error) {
+    if (optional && (error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
   }
-  const actualConfigPath = await realpath(configPath);
-  const configFromRoot = relative(workspaceRoot, actualConfigPath);
-  if (configFromRoot === '..' || configFromRoot.startsWith(`..${sep}`) || isAbsolute(configFromRoot)) {
-    throw new Error(`${RUNNER_CONFIG_PATH} must resolve inside the project root.`);
-  }
+  const source = sourceBytes.toString('utf8');
   let parsed: unknown;
   try {
     parsed = JSON.parse(source);
   } catch {
-    throw new Error(`Invalid JSON in ${RUNNER_CONFIG_PATH}.`);
+    throw new AdapterInputError(`Invalid JSON in ${RUNNER_CONFIG_PATH}.`);
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`${RUNNER_CONFIG_PATH} must contain a JSON object.`);
+    throw new AdapterInputError(`${RUNNER_CONFIG_PATH} must contain a JSON object.`);
   }
   const settings = parsed as Record<string, unknown>;
   const configHash = createHash('sha256').update(sourceBytes).digest('hex');
   const runner = settings.runner !== undefined ? await normalizeCommand(workspaceRoot, settings.runner, configHash, true) : undefined;
   const rawChecks = settings.checks === undefined ? [] : settings.checks;
-  if (!Array.isArray(rawChecks) || rawChecks.length > 16) throw new Error('checks must be an array of at most 16 command checks.');
+  if (!Array.isArray(rawChecks) || rawChecks.length > 16) throw new AdapterInputError('checks must be an array of at most 16 command checks.');
   const checks: CommandCheckConfig[] = [];
   const ids = new Set<string>();
   for (const raw of rawChecks) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Each check must be an object.');
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new AdapterInputError('Each check must be an object.');
     const row = raw as Record<string, unknown>;
     if (typeof row.id !== 'string' || !/^[A-Za-z][A-Za-z0-9._-]{0,127}$/.test(row.id) || ids.has(row.id)) {
-      throw new Error('checks require unique bounded IDs beginning with a letter.');
+      throw new AdapterInputError('Each check requires a unique "id" string beginning with a letter (e.g. { "id": "lint", "command": ["bun", "run", "lint"], "required": true }).');
     }
     ids.add(row.id);
-    if (!['syntax', 'typecheck', 'build', 'integration', 'security', 'custom'].includes(row.kind as string)) {
-      throw new Error('Check ' + row.id + ' has an unsupported kind.');
+    const kind = row.kind === undefined ? 'custom' : row.kind;
+    if (typeof kind !== 'string' || !SUPPORTED_CHECK_KINDS.includes(kind as CommandCheckKind)) {
+      throw new AdapterInputError(`Check '${row.id}' has unsupported kind '${String(kind)}'. Supported kinds: ${SUPPORTED_CHECK_KINDS.join(', ')}.`);
     }
-    if (typeof row.required !== 'boolean') throw new Error('Check ' + row.id + ' must declare required as a boolean.');
+    if (typeof row.required !== 'boolean') throw new AdapterInputError(`Check '${row.id}' must declare "required" as a boolean.`);
     const checkInputs = row.inputs === undefined ? ['.'] : row.inputs;
     if (!Array.isArray(checkInputs) || checkInputs.length === 0 || checkInputs.some((p) => typeof p !== 'string' || !p.trim())) {
-      throw new Error('Check ' + row.id + ' inputs must be non-empty workspace-relative file or directory paths.');
+      throw new AdapterInputError(`Check '${row.id}' inputs must be non-empty workspace-relative file or directory paths.`);
     }
     let normalized: RunnerConfig;
     try { normalized = await normalizeCommand(workspaceRoot, row, configHash, false); }
-    catch (error) { throw new Error('Check ' + row.id + ': ' + (error instanceof Error ? error.message.replaceAll('runner.', 'check.') : 'Invalid command configuration.')); }
-    checks.push({ ...normalized, id: row.id, kind: row.kind as CommandCheckKind, required: row.required, inputs: checkInputs as string[] });
+    catch (error) { throw new AdapterInputError(`Check '${row.id}': ` + (error instanceof Error ? error.message.replaceAll('runner.', 'check.') : 'Invalid command configuration.')); }
+    checks.push({ ...normalized, id: row.id, kind: kind as CommandCheckKind, required: row.required, inputs: checkInputs as string[] });
   }
 
   let engines: VerificationConfig['engines'];
@@ -204,8 +186,7 @@ async function normalizeCommand(workspaceRoot: string, runner: unknown, configHa
   } catch {
     throw new Error('runner.cwd must identify an existing directory inside the project root.');
   }
-  const cwdFromRoot = relative(workspaceRoot, cwd);
-  if (cwdFromRoot === '..' || cwdFromRoot.startsWith(`..${sep}`) || isAbsolute(cwdFromRoot) || !(await stat(cwd)).isDirectory()) {
+  if (!isWithin(workspaceRoot, cwd) || !(await stat(cwd)).isDirectory()) {
     throw new Error('runner.cwd must stay inside the project root.');
   }
 
@@ -229,7 +210,7 @@ async function normalizeCommand(workspaceRoot: string, runner: unknown, configHa
   const inputs = config.inputs;
   if (inputs !== undefined && (!Array.isArray(inputs) || inputs.length > 128 || inputs.some((path) =>
     typeof path !== 'string' || !path.trim() || path.length > MAX_ARGUMENT_LENGTH || path.includes('\0') ||
-    isAbsolute(path) || relative(workspaceRoot, resolve(workspaceRoot, path)).split(sep).includes('..')))) {
+    isAbsolute(path) || !isWithin(workspaceRoot, resolve(workspaceRoot, path))))) {
     throw new Error('runner.inputs must contain bounded workspace-relative paths.');
   }
 

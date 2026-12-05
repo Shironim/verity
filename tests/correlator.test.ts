@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import type { LayerResult } from '../src/core/adapters';
-import { correlateCrossEngineDrift } from '../src/core/correlator';
+import { correlateCrossEngineDrift, selectRepresentativeRoutes } from '../src/core/correlator';
 import type { GitDiffSnapshot } from '../src/core/git-diff';
 
 function makeDiff(changedPaths: string[], uiFiles: string[] = []): GitDiffSnapshot {
@@ -21,13 +21,11 @@ function makeDiff(changedPaths: string[], uiFiles: string[] = []): GitDiffSnapsh
       test_files: [],
       config_files: [],
     },
-    patch_excerpt: '',
-    patch_truncated: false,
   };
 }
 
 describe('correlateCrossEngineDrift', () => {
-  test('flags PARTIAL_CLONE_UPDATE, FE_BE_CONTRACT_DRIFT, UNTOUCHED_CONSUMER_DRIFT, and maps UI plan', () => {
+  test('flags PARTIAL_CLONE_UPDATE, FE_BE_CONTRACT_DRIFT, and maps UI plan without noisy consumer warnings', () => {
     const diff = makeDiff(['src/components/Cart.vue', 'openapi.yml'], ['src/components/Cart.vue']);
     const layers: LayerResult[] = [
       {
@@ -66,7 +64,7 @@ describe('correlateCrossEngineDrift', () => {
     const res = correlateCrossEngineDrift(diff, layers);
     expect(res.findings.some((f) => f.code === 'PARTIAL_CLONE_UPDATE' && f.related_files?.includes('src/components/LegacyCart.vue'))).toBe(true);
     expect(res.findings.some((f) => f.code === 'FE_BE_CONTRACT_DRIFT' && f.severity === 'blocking' && f.file === 'src/api/checkoutClient.ts')).toBe(true);
-    expect(res.findings.some((f) => f.code === 'UNTOUCHED_CONSUMER_DRIFT' && f.detail.includes('DYNAMIC_SPREAD'))).toBe(true);
+    expect(res.findings.length).toBe(2);
     expect(res.ui_plan).toEqual([
       {
         route: '/checkout',
@@ -112,5 +110,63 @@ describe('correlateCrossEngineDrift', () => {
 
     const res = correlateCrossEngineDrift(diff, layers);
     expect(res.findings).toEqual([]);
+  });
+
+  test('handles origin ports without corruption and avoids suffix false positives', () => {
+    const diff = makeDiff(['openapi.yml']);
+    const layers: LayerResult[] = [
+      {
+        engine: 'strata',
+        status: 'PASS',
+        duration_ms: 10,
+        findings: [],
+        limitations: [],
+        metadata: {
+          clones: [],
+          flows: [
+            { file: 'src/api/ordersClient.ts', method: 'POST', url: 'http://localhost:3000/api/v1/orders/${orderId}' },
+            { file: 'src/api/usersClient.ts', method: 'GET', url: '/users/123/orders' },
+          ],
+          consumers: [],
+          affected_routes: Array.from({ length: 12 }, (_, i) => `/route-${i}`),
+        },
+      },
+      {
+        engine: 'openapi',
+        status: 'FAIL',
+        duration_ms: 10,
+        findings: [],
+        limitations: [],
+        metadata: {
+          endpoint_changes: [
+            { method: 'POST', path: '/orders/{id}', change_code: 'BREAKING', breaking: true, detail: 'changed' },
+            { method: 'GET', path: '/orders', change_code: 'BREAKING', breaking: true, detail: 'changed' },
+          ],
+        },
+      },
+    ];
+
+    const res = correlateCrossEngineDrift(diff, layers);
+    const driftFiles = res.findings.filter((f) => f.code === 'FE_BE_CONTRACT_DRIFT').map((f) => f.file);
+    expect(driftFiles).toEqual(['src/api/ordersClient.ts']);
+    expect(res.limitations).toContain('ui_plan_routes_truncated');
+  });
+
+  test('selectRepresentativeRoutes samples across route groups shallow-first instead of alphabetical truncation', () => {
+    const routes = [
+      ...Array.from({ length: 15 }, (_, i) => `/admin/section-${i}/deep/item`),
+      '/admin',
+      '/checkout/payment',
+      '/checkout',
+      '/orders/history',
+      '/orders',
+      '/',
+    ];
+    const sampled = selectRepresentativeRoutes(routes, 6);
+    expect(sampled.length).toBe(6);
+    expect(sampled[0]).toBe('/');
+    expect(sampled).toContain('/admin');
+    expect(sampled).toContain('/checkout');
+    expect(sampled).toContain('/orders');
   });
 });

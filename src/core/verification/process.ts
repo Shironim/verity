@@ -3,10 +3,22 @@ import type { RunnerConfig } from './types';
 const MAX_OUTPUT_BYTES = 16_384;
 const SENSITIVE_ENV_KEY = /(?:secret|token|password|passwd|credential|private.?key|authorization|auth|dsn|database_url)/i;
 
+export function mergeProcessEnv(overrides?: Record<string, string>): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value !== undefined) env[name] = value;
+  }
+  if (overrides) Object.assign(env, overrides);
+  return env;
+}
+
 export function redactKnownSecrets(value: string, environment: Record<string, string>): string {
+  if (!value) return value;
   let redacted = value;
   for (const [name, secret] of Object.entries(environment)) {
-    if (SENSITIVE_ENV_KEY.test(name) && secret.length >= 4) redacted = redacted.split(secret).join('[REDACTED]');
+    if (secret.length >= 4 && SENSITIVE_ENV_KEY.test(name) && redacted.includes(secret)) {
+      redacted = redacted.split(secret).join('[REDACTED]');
+    }
   }
   return redacted;
 }
@@ -83,7 +95,7 @@ async function finishStreamCapture(capture: BoundedStreamCapture): Promise<{ tex
 
 type RunnerTerminationReason = 'timeout' | 'cancelled';
 
-interface RunnerProcessResult {
+export interface RunnerProcessResult {
   exit_code: number;
   signal_code: string | null;
   termination_reason: RunnerTerminationReason | null;
@@ -93,22 +105,38 @@ interface RunnerProcessResult {
   stderr_truncated: boolean;
 }
 
-export async function executeRunner(
-  runner: RunnerConfig,
-  command: string[],
-  cancellationSignal?: AbortSignal,
-): Promise<RunnerProcessResult> {
-  if (cancellationSignal?.aborted) {
-    return { exit_code: 0, signal_code: null, termination_reason: 'cancelled', stdout: '', stderr: '', stdout_truncated: false, stderr_truncated: false };
+export interface SpawnBoundedOptions {
+  command: string[];
+  cwd: string;
+  env?: Record<string, string>;
+  timeoutMs: number;
+  killGraceMs?: number;
+  maxOutputBytes?: number;
+  signal?: AbortSignal;
+  redactSecrets?: boolean;
+}
+
+export async function spawnBoundedProcess(options: SpawnBoundedOptions): Promise<RunnerProcessResult> {
+  if (options.signal?.aborted) {
+    return {
+      exit_code: 0,
+      signal_code: null,
+      termination_reason: 'cancelled',
+      stdout: '',
+      stderr: '',
+      stdout_truncated: false,
+      stderr_truncated: false,
+    };
   }
 
   const controller = new AbortController();
-  const environment: Record<string, string> = {};
-  for (const [name, value] of Object.entries(process.env)) if (value !== undefined) environment[name] = value;
-  Object.assign(environment, runner.env);
+  const environment = mergeProcessEnv(options.env);
+  const maxBytes = options.maxOutputBytes ?? MAX_OUTPUT_BYTES;
+  const killGraceMs = options.killGraceMs ?? 5_000;
+
   const child = Bun.spawn({
-    cmd: command,
-    cwd: runner.cwd,
+    cmd: options.command,
+    cwd: options.cwd,
     env: environment,
     stdin: 'ignore',
     stdout: 'pipe',
@@ -116,8 +144,8 @@ export async function executeRunner(
     signal: controller.signal,
     killSignal: 'SIGTERM',
   });
-  const stdoutCapture = captureStream(child.stdout, MAX_OUTPUT_BYTES);
-  const stderrCapture = captureStream(child.stderr, MAX_OUTPUT_BYTES);
+  const stdoutCapture = captureStream(child.stdout, maxBytes);
+  const stderrCapture = captureStream(child.stderr, maxBytes);
   let terminationReason: RunnerTerminationReason | null = null;
   let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
   let settled = false;
@@ -125,23 +153,32 @@ export async function executeRunner(
     if (settled || child.exitCode !== null || terminationReason) return;
     terminationReason = reason;
     controller.abort();
-    forceKillTimer = setTimeout(() => child.kill('SIGKILL'), 5_000);
+    forceKillTimer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Process may already have exited.
+      }
+    }, killGraceMs);
   };
   const onCancellation = (): void => requestTermination('cancelled');
-  cancellationSignal?.addEventListener('abort', onCancellation, { once: true });
-  if (cancellationSignal?.aborted) onCancellation();
-  const timeoutTimer = setTimeout(() => requestTermination('timeout'), runner.timeout_ms);
+  options.signal?.addEventListener('abort', onCancellation, { once: true });
+  if (options.signal?.aborted) onCancellation();
+  const timeoutTimer = setTimeout(() => requestTermination('timeout'), options.timeoutMs);
 
   try {
     const exitCode = await child.exited;
     settled = true;
     const [stdout, stderr] = await Promise.all([finishStreamCapture(stdoutCapture), finishStreamCapture(stderrCapture)]);
+    const formatOutput = options.redactSecrets === false
+      ? (text: string) => text
+      : (text: string) => redactKnownSecrets(text, environment);
     return {
       exit_code: exitCode,
       signal_code: child.signalCode,
       termination_reason: terminationReason,
-      stdout: redactKnownSecrets(stdout.text, environment),
-      stderr: redactKnownSecrets(stderr.text, environment),
+      stdout: formatOutput(stdout.text),
+      stderr: formatOutput(stderr.text),
       stdout_truncated: stdout.truncated,
       stderr_truncated: stderr.truncated,
     };
@@ -149,6 +186,23 @@ export async function executeRunner(
     settled = true;
     clearTimeout(timeoutTimer);
     if (forceKillTimer) clearTimeout(forceKillTimer);
-    cancellationSignal?.removeEventListener('abort', onCancellation);
+    options.signal?.removeEventListener('abort', onCancellation);
   }
+}
+
+export async function executeRunner(
+  runner: RunnerConfig,
+  command: string[],
+  cancellationSignal?: AbortSignal,
+): Promise<RunnerProcessResult> {
+  return spawnBoundedProcess({
+    command,
+    cwd: runner.cwd,
+    env: runner.env,
+    timeoutMs: runner.timeout_ms,
+    killGraceMs: 5_000,
+    maxOutputBytes: MAX_OUTPUT_BYTES,
+    signal: cancellationSignal,
+    redactSecrets: true,
+  });
 }

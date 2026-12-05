@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { AdapterInputError } from './adapter-error';
+import { inspectEngineReadiness, type EngineReadinessEntry } from './engine-readiness';
 
 export const SUPPORTED_AGENTS = ['agents', 'claude-code', 'codex', 'opencode', 'antigravity'] as const;
 export type AgentTarget = typeof SUPPORTED_AGENTS[number];
@@ -15,19 +16,22 @@ export interface InitResult {
   agent: AgentTarget;
   skillDirectory: string;
   mcpConfigPath?: string;
+  mcpRegistrationNote?: string;
   verityDirCreated: boolean;
   invariantsStarterCreated: boolean;
   instructionsInstalled: boolean;
   skillsInstalled: boolean;
   mcpConfigUpdated?: boolean;
   gitignoreUpdated: boolean;
+  engineReadiness: EngineReadinessEntry[];
   recommendedPrompt: string;
 }
 
 interface HarnessLayout {
   baseDir: string;
   instructionsFile: 'AGENTS.md' | 'CLAUDE.md';
-  mcpConfigFile: string;
+  mcpConfigFile?: string;
+  mcpRegistrationNote?: string;
 }
 
 const HARNESS_LAYOUTS: Record<AgentTarget, HarnessLayout> = {
@@ -35,7 +39,12 @@ const HARNESS_LAYOUTS: Record<AgentTarget, HarnessLayout> = {
   'claude-code': { baseDir: '.claude', instructionsFile: 'CLAUDE.md', mcpConfigFile: '.mcp.json' },
   codex: { baseDir: '.codex', instructionsFile: 'AGENTS.md', mcpConfigFile: '.codex/config.toml' },
   opencode: { baseDir: 'opencode', instructionsFile: 'AGENTS.md', mcpConfigFile: 'opencode.json' },
-  antigravity: { baseDir: '.gemini', instructionsFile: 'AGENTS.md', mcpConfigFile: '.gemini/mcp_config.json' },
+  antigravity: {
+    baseDir: '.agents',
+    instructionsFile: 'AGENTS.md',
+    mcpRegistrationNote:
+      "Antigravity has no workspace MCP config: register 'verity mcp' in ~/.gemini/antigravity/mcp_config.json (IDE) or ~/.gemini/antigravity-cli/mcp_config.json (CLI).",
+  },
 };
 
 const STARTER_INVARIANTS = `# Optional repo-wide critical invariants (promoted from real incidents or reviews).
@@ -210,7 +219,9 @@ export async function initializeWorkspace(options: InitOptions = {}): Promise<In
   assertNoSymlink(useVerityTarget);
   const skillsInstalled = writeFileIfAbsent(useVerityTarget, readFileSync(join(templatesDir, 'skills/use-verity/SKILL.md'), 'utf8'));
 
-  const mcpConfigUpdated = ensureVerityMcpConfig(rootDir, agent, layout.mcpConfigFile);
+  const mcpConfigUpdated = layout.mcpConfigFile
+    ? ensureVerityMcpConfig(rootDir, agent, layout.mcpConfigFile)
+    : undefined;
 
   let gitignoreUpdated = false;
   const gitignorePath = join(rootDir, '.gitignore');
@@ -233,16 +244,19 @@ export async function initializeWorkspace(options: InitOptions = {}): Promise<In
     gitignoreUpdated = writeFileIfAbsent(gitignorePath, `${requiredIgnores.join('\n')}\n`);
   }
 
+  const engineReadiness = inspectEngineReadiness({ workspaceRoot: rootDir });
+
   return {
     agent,
     skillDirectory,
-    mcpConfigPath: layout.mcpConfigFile,
+    ...(layout.mcpConfigFile ? { mcpConfigPath: layout.mcpConfigFile, mcpConfigUpdated } : {}),
+    ...(layout.mcpRegistrationNote ? { mcpRegistrationNote: layout.mcpRegistrationNote } : {}),
     verityDirCreated,
     invariantsStarterCreated,
     instructionsInstalled,
     skillsInstalled,
-    mcpConfigUpdated,
     gitignoreUpdated,
+    engineReadiness,
     recommendedPrompt: FIRST_RUN_RECOMMENDED_PROMPT,
   };
 }

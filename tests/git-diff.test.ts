@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AdapterInputError } from '../src/core/adapter-error';
-import { collectGitDiff, withBaseWorktree } from '../src/core/git-diff';
+import { collectGitDiff, EMPTY_TREE_SHA } from '../src/core/git-diff';
 
 const tempDirs: string[] = [];
 
@@ -30,7 +30,7 @@ afterEach(() => {
   }
 });
 
-describe('collectGitDiff & withBaseWorktree', () => {
+describe('collectGitDiff', () => {
   test('returns empty changed_files on clean workspace', async () => {
     const repo = createGitRepo();
     const diff = await collectGitDiff(repo, 'HEAD', 'working-tree');
@@ -62,18 +62,25 @@ describe('collectGitDiff & withBaseWorktree', () => {
     await expect(collectGitDiff(repo, 'nonexistent-ref-xyz', 'working-tree')).rejects.toBeInstanceOf(AdapterInputError);
   });
 
-  test('withBaseWorktree checks out base commit cleanly and deletes worktree afterwards', async () => {
-    const repo = createGitRepo();
-    const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
-    writeFileSync(join(repo, 'openapi.yml'), 'changed in working tree\n');
+  test('collectGitDiff handles brand-new git repo with unborn HEAD (0 commits)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'verity-unborn-'));
+    tempDirs.push(dir);
+    execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    writeFileSync(join(dir, 'src/staged.ts'), 'export const a = 1;\n');
+    execFileSync('git', ['add', 'src/staged.ts'], { cwd: dir, stdio: 'ignore' });
+    writeFileSync(join(dir, 'src/untracked.vue'), '<template><div /></template>\n');
 
-    let capturedWorktreePath = '';
-    const content = await withBaseWorktree(repo, baseSha, async (wtDir) => {
-      capturedWorktreePath = wtDir;
-      return await Bun.file(join(wtDir, 'openapi.yml')).text();
-    });
+    const diff1 = await collectGitDiff(dir, 'HEAD', 'working-tree');
+    expect(diff1.unborn_head).toBe(true);
+    expect(diff1.base_sha).toBe(EMPTY_TREE_SHA);
+    expect(diff1.changed_files.map((c) => [c.path, c.status])).toEqual([
+      ['src/staged.ts', 'A'],
+      ['src/untracked.vue', 'A'],
+    ]);
 
-    expect(content).toContain('title: Test');
-    expect(existsSync(capturedWorktreePath)).toBe(false);
+    writeFileSync(join(dir, 'src/untracked.vue'), '<template><p>Updated</p></template>\n');
+    const diff2 = await collectGitDiff(dir, 'HEAD', 'working-tree');
+    expect(diff2.diff_fingerprint).not.toBe(diff1.diff_fingerprint);
   });
 });

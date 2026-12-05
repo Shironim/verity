@@ -1,3 +1,4 @@
+import { formatEngineReadinessMarkdown } from './engine-readiness';
 import type { VerityRunRecord } from './verification/evidence-store';
 
 export function renderDossierMarkdown(
@@ -20,7 +21,8 @@ export function renderDossierMarkdown(
   lines.push(`- **Changed Files:** ${run.changed_files.length}`);
   lines.push('');
 
-  lines.push('## 1. Layer Matrix');
+  let section = 1;
+  lines.push(`## ${section++}. Layer Matrix`);
   lines.push('');
   lines.push('| Engine | Status | Duration | Findings | Notes |');
   lines.push('| --- | --- | --- | --- | --- |');
@@ -31,11 +33,12 @@ export function renderDossierMarkdown(
   lines.push('');
 
   if (run.gate.unwaived_blocking.length > 0) {
-    lines.push('## 2. Blocking Findings');
+    lines.push(`## ${section++}. Blocking Findings`);
     lines.push('');
     for (const f of run.gate.unwaived_blocking) {
       const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ''})` : '';
       lines.push(`- **[${f.code}]** \`${f.engine}\`${loc}: ${f.title}`);
+      lines.push(`  - *ID:* \`${f.id}\``);
       lines.push(`  - ${f.detail}`);
       if (f.remediation) lines.push(`  - *Fix:* ${f.remediation}`);
     }
@@ -43,18 +46,23 @@ export function renderDossierMarkdown(
   }
 
   if (run.gate.warnings.length > 0) {
-    lines.push('## 3. Drift, Clone & Consumer Warnings');
+    lines.push(`## ${section++}. Drift, Clone & Consumer Warnings`);
     lines.push('');
     for (const w of run.gate.warnings) {
       const loc = w.file ? ` (${w.file})` : '';
       lines.push(`- **[${w.code}]** \`${w.engine}\`${loc}: ${w.title}`);
       lines.push(`  - ${w.detail}`);
+      if (w.remediation) lines.push(`  - *Action:* ${w.remediation}`);
     }
     lines.push('');
   }
 
+  if (run.engine_readiness?.length) {
+    lines.push(...formatEngineReadinessMarkdown(run.engine_readiness));
+  }
+
   if (run.ui_plan.length > 0 || run.spector_evidence.length > 0) {
-    lines.push('## 4. Live UI Verification (`spector`)');
+    lines.push(`## ${section++}. Live UI Verification (\`spector\`)`);
     lines.push('');
     for (const target of run.ui_plan) {
       const ev = run.spector_evidence.find((e) => e.route === target.route);
@@ -70,7 +78,7 @@ export function renderDossierMarkdown(
   }
 
   if (run.matched_invariants.length > 0) {
-    lines.push('## 5. Matched Repo Invariants');
+    lines.push(`## ${section++}. Matched Repo Invariants`);
     lines.push('');
     for (const inv of run.matched_invariants) {
       lines.push(`- \`${inv.id}\` (${inv.severity}) [${inv.matched_files.join(', ')}]: ${inv.rule}`);
@@ -79,7 +87,7 @@ export function renderDossierMarkdown(
   }
 
   if (run.gate.waived_findings.length > 0) {
-    lines.push('## 6. Applied Waivers');
+    lines.push(`## ${section++}. Applied Waivers`);
     lines.push('');
     for (const w of run.gate.waived_findings) {
       lines.push(`- \`${w.finding.id}\` waived by **${w.waiver.reviewer}**: ${w.waiver.reason}`);

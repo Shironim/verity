@@ -6,6 +6,7 @@ export * from './core/git-diff';
 export * from './core/invariants';
 export * from './core/correlator';
 export * from './core/dossier';
+export * from './core/engine-readiness';
 export * from './core/adapters';
 export * from './core/verification';
 export * from './core/init';

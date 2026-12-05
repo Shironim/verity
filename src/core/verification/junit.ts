@@ -1,4 +1,12 @@
-import type { JUnitCaseResult, JUnitSuiteError } from './types';
+import { randomUUID } from 'node:crypto';
+import { lstat, unlink } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import type { DriftFinding, LayerResult } from '../adapters/types';
+import { readBoundedWorkspaceFile } from '../workspace-files';
+import { materializeRunnerCommand } from './config';
+import { ensureRunsDirectory } from './evidence-store';
+import { executeRunner, mergeProcessEnv, redactKnownSecrets } from './process';
+import type { JUnitCaseResult, JUnitSuiteError, RunnerConfig } from './types';
 
 const MAX_JUNIT_BYTES = 5_000_000;
 
@@ -90,8 +98,118 @@ export function parseJUnitDocument(xml: string): JUnitDocumentResult {
   return { cases: results, suite_errors: suiteErrors };
 }
 
-export function parseJUnitReport(xml: string): JUnitCaseResult[] {
-  const result = parseJUnitDocument(xml);
-  if (result.cases.length === 0) throw new Error('JUnit report contains no readable testcase elements.');
-  return result.cases;
+export async function runJUnitLayer(
+  workspaceRoot: string,
+  runner: RunnerConfig,
+  signal?: AbortSignal,
+): Promise<LayerResult> {
+  const started = Date.now();
+  const junitRel = `.verity/runs/${randomUUID()}.junit.xml`;
+  const reportPath = resolve(workspaceRoot, junitRel);
+  const command = materializeRunnerCommand(runner.command, junitRel);
+  const env = mergeProcessEnv(runner.env);
+
+  try {
+    await ensureRunsDirectory(workspaceRoot);
+    const proc = await executeRunner(runner, command, signal);
+    if (proc.termination_reason || proc.signal_code) {
+      return {
+        engine: 'junit',
+        status: 'UNKNOWN',
+        duration_ms: Date.now() - started,
+        findings: [
+          {
+            id: 'junit:terminated',
+            engine: 'junit',
+            severity: 'warning',
+            code: proc.termination_reason === 'timeout' ? 'RUNNER_TIMED_OUT' : 'RUNNER_CANCELLED',
+            title: `Test runner ${proc.termination_reason ?? 'signalled'}`,
+            detail: redactKnownSecrets(proc.stderr || proc.stdout || 'Runner did not exit normally.', env).slice(0, 600),
+          },
+        ],
+        limitations: ['runner_did_not_finish'],
+      };
+    }
+
+    const info = await lstat(reportPath);
+    if (info.isSymbolicLink() || !info.isFile()) throw new Error('JUnit report must be a regular file.');
+    const xml = (await readBoundedWorkspaceFile(reportPath, workspaceRoot, MAX_JUNIT_BYTES)).toString('utf8');
+    const report = parseJUnitDocument(xml);
+
+    const findings: DriftFinding[] = [];
+    for (const err of report.suite_errors) {
+      findings.push({
+        id: `junit:suite:${err.suite}`,
+        engine: 'junit',
+        severity: 'blocking',
+        code: 'JUNIT_SUITE_ERROR',
+        title: `Test suite error in ${err.suite}`,
+        detail: redactKnownSecrets(err.message, env),
+      });
+    }
+    const failedCases = report.cases.filter((c: JUnitCaseResult) => c.status === 'FAILED');
+    for (const fc of failedCases.slice(0, 25)) {
+      findings.push({
+        id: `junit:fail:${fc.id}`,
+        engine: 'junit',
+        severity: 'blocking',
+        code: 'JUNIT_TEST_FAILED',
+        title: `Test failed: ${fc.id}`,
+        detail: redactKnownSecrets(fc.message ?? 'Test case failed.', env),
+      });
+    }
+    const skippedCount = report.cases.filter((c) => c.status === 'SKIPPED').length;
+    if (skippedCount > 0) {
+      findings.push({
+        id: 'junit:skipped',
+        engine: 'junit',
+        severity: 'info',
+        code: 'JUNIT_TEST_SKIPPED',
+        title: `${skippedCount} test case(s) skipped`,
+        detail: `Runner reported ${skippedCount} skipped case(s) out of ${report.cases.length}.`,
+      });
+    }
+
+    const status = findings.some((f) => f.severity === 'blocking')
+      ? 'FAIL'
+      : proc.exit_code !== 0
+        ? 'UNKNOWN'
+        : 'PASS';
+
+    return {
+      engine: 'junit',
+      status,
+      duration_ms: Date.now() - started,
+      findings,
+      limitations: [
+        'junit_pass_does_not_prove_assertion_strength',
+        ...(failedCases.length > 25 ? ['junit_failed_cases_truncated'] : []),
+      ],
+      metadata: {
+        total_cases: report.cases.length,
+        failed_cases: failedCases.length,
+        skipped_cases: skippedCount,
+        exit_code: proc.exit_code,
+      },
+    };
+  } catch (error) {
+    return {
+      engine: 'junit',
+      status: 'UNKNOWN',
+      duration_ms: Date.now() - started,
+      findings: [
+        {
+          id: 'junit:error',
+          engine: 'junit',
+          severity: 'warning',
+          code: 'JUNIT_REPORT_INVALID',
+          title: 'JUnit test runner failed or produced an unreadable report',
+          detail: redactKnownSecrets(error instanceof Error ? error.message : String(error), env).slice(0, 600),
+        },
+      ],
+      limitations: ['junit_report_unavailable'],
+    };
+  } finally {
+    await unlink(reportPath).catch(() => {});
+  }
 }

@@ -1,6 +1,5 @@
 import type {
   ClonePairRef,
-  ConsumerImpactRef,
   DriftFinding,
   EndpointChangeRef,
   LayerResult,
@@ -12,43 +11,101 @@ import type { GitDiffSnapshot } from './git-diff';
 export interface CorrelationOutput {
   findings: DriftFinding[];
   ui_plan: UiVerificationTarget[];
+  limitations: string[];
 }
 
 function normPath(p: string): string {
   return p.replace(/^\.\//, '').replace(/\\/g, '/');
 }
 
-function endpointTemplateToRegExp(openApiPath: string): RegExp {
-  const clean = openApiPath.split('?')[0] ?? openApiPath;
-  const escaped = clean
-    .split(/(\{[^}]+\})/)
-    .map((part) => (part.startsWith('{') && part.endsWith('}') ? '[^/?#]+' : part.replace(/[.+^${}()|[\]\\]/g, '\\$&')))
-    .join('');
-  return new RegExp(`(?:^|https?://[^/]+)${escaped}(?:\\?.*)?$`);
+function normalizePathSegments(rawUrl: string): string[] {
+  const withoutQuery = rawUrl.split(/[?#]/)[0] ?? '';
+  const withoutOrigin = /^[a-z]+:\/\/[^/]+/i.test(withoutQuery)
+    ? withoutQuery.replace(/^[a-z]+:\/\/[^/]+/i, '')
+    : withoutQuery;
+  return withoutOrigin
+    .split('/')
+    .filter(Boolean)
+    .map((seg) => (/^\$\{[^}]+\}$|^:[A-Za-z0-9_]+$|^\{[^}]+\}$/.test(seg) ? ':param' : seg));
 }
 
-function flowMatchesEndpoint(flow: OutboundFlowRef, endpoint: EndpointChangeRef): boolean {
-  if (flow.method && endpoint.method && flow.method.toUpperCase() !== endpoint.method.toUpperCase()) {
+function segmentsMatchEndpoint(
+  flowSegs: string[],
+  flowMethod: string | undefined,
+  epSegs: string[],
+  epMethod: string | undefined,
+): boolean {
+  if (flowMethod && epMethod && flowMethod !== epMethod) {
     return false;
   }
-  const normalizedUrl = flow.url
-    .replace(/\$\{[^}]+\}/g, 'PARAM')
-    .replace(/:([a-zA-Z0-9_]+)/g, 'PARAM')
-    .split('?')[0]!;
-  if (!endpoint.path) return false;
-  const re = endpointTemplateToRegExp(endpoint.path);
-  return re.test(normalizedUrl) || normalizedUrl.endsWith(endpoint.path.replace(/\{[^}]+\}/g, 'PARAM'));
+  if (epSegs.length === 0 || flowSegs.length < epSegs.length) return false;
+
+  // Match exact path or base-prefixed path (e.g. /api/v1 + /orders/:param).
+  // Require either exact match or known API/version base prefix when endpoint is single-segment to avoid false positives like /users/1/orders matching /orders.
+  const offset = flowSegs.length - epSegs.length;
+  const suffixMatches = epSegs.every((seg, idx) => seg === ':param' || flowSegs[offset + idx] === seg);
+  if (!suffixMatches) return false;
+  if (offset === 0) return true;
+  if (epSegs.length >= 2) {
+    return flowSegs.slice(0, offset).every((prefixSeg) => /^(?:api|v\d+(?:\.\d+)?|rest|graphql)$/i.test(prefixSeg));
+  }
+  return flowSegs.slice(0, offset).every((prefixSeg) => /^(?:api|v\d+(?:\.\d+)?)$/i.test(prefixSeg));
 }
 
+/**
+ * Selects up to `limit` representative routes for mass-refactor diffs using shallow-first
+ * round-robin sampling across top-level route groups (e.g. '/', '/admin', '/checkout')
+ * instead of alphabetical truncation.
+ */
+export function selectRepresentativeRoutes(routes: string[], limit: number = 10): string[] {
+  const unique = [...new Set(routes.map((r) => r.trim()).filter(Boolean))];
+  if (unique.length <= limit) return unique.sort();
+
+  const depthOf = (route: string): number => route.split('/').filter(Boolean).length;
+  const groupKeyOf = (route: string): string => {
+    const segs = route.split('/').filter(Boolean);
+    return segs.length === 0 ? '/' : `/${segs[0]}`;
+  };
+
+  const groups = new Map<string, string[]>();
+  for (const route of unique) {
+    const key = groupKeyOf(route);
+    const list = groups.get(key);
+    if (list) list.push(route);
+    else groups.set(key, [route]);
+  }
+
+  for (const list of groups.values()) {
+    list.sort((a, b) => depthOf(a) - depthOf(b) || a.localeCompare(b));
+  }
+
+  const orderedKeys = [...groups.keys()].sort((a, b) => (a === '/' ? -1 : b === '/' ? 1 : a.localeCompare(b)));
+  const selected: string[] = [];
+  let round = 0;
+  while (selected.length < limit) {
+    let addedInRound = false;
+    for (const key of orderedKeys) {
+      if (selected.length >= limit) break;
+      const list = groups.get(key)!;
+      if (round < list.length) {
+        selected.push(list[round]!);
+        addedInRound = true;
+      }
+    }
+    if (!addedInRound) break;
+    round += 1;
+  }
+  return selected;
+}
 export function correlateCrossEngineDrift(
   diff: GitDiffSnapshot,
   layers: LayerResult[],
 ): CorrelationOutput {
   const findings: DriftFinding[] = [];
+  const limitations: string[] = [];
   const changedSet = new Set(diff.changed_files.map((c) => normPath(c.path)));
 
   const strata = layers.find((l) => l.engine === 'strata');
-  const septum = layers.find((l) => l.engine === 'septum');
   const openapi = layers.find((l) => l.engine === 'openapi');
 
   // 1. Partial Clone / Slop Drift
@@ -81,82 +138,100 @@ export function correlateCrossEngineDrift(
     }
   }
 
-  // 2. FE <-> OpenAPI Contract Drift
+  // 2. FE <-> OpenAPI Contract Drift (pre-normalized & tail-segment indexed to avoid O(E * H) repeated parsing)
   const endpointChanges = (Array.isArray(openapi?.metadata?.endpoint_changes)
     ? openapi!.metadata!.endpoint_changes
     : []) as EndpointChangeRef[];
   const flows = (Array.isArray(strata?.metadata?.flows) ? strata!.metadata!.flows : []) as OutboundFlowRef[];
-  const breakingEndpoints = endpointChanges.filter((e) => e.breaking);
+  const breakingEndpoints = endpointChanges.filter((e) => e.breaking && Boolean(e.path));
   const seenFeDrift = new Set<string>();
 
-  for (const ep of breakingEndpoints) {
-    for (const flow of flows) {
-      const flowFile = normPath(flow.file);
-      if (!flowMatchesEndpoint(flow, ep)) continue;
-      const key = `${flowFile}::${ep.method}::${ep.path}`;
-      if (seenFeDrift.has(key)) continue;
-      seenFeDrift.add(key);
+  if (breakingEndpoints.length > 0 && flows.length > 0) {
+    interface IndexedFlow {
+      flow: OutboundFlowRef;
+      file: string;
+      method?: string;
+      segs: string[];
+    }
+    const allIndexedFlows: IndexedFlow[] = [];
+    const flowsByTail = new Map<string, IndexedFlow[]>();
+    const paramTailFlows: IndexedFlow[] = [];
 
-      if (!changedSet.has(flowFile)) {
-        findings.push({
-          id: `correlator:fe-be:${key}`,
-          engine: 'correlator',
-          severity: 'blocking',
-          code: 'FE_BE_CONTRACT_DRIFT',
-          title: `Frontend caller '${flowFile}' uses breaking API endpoint ${ep.method} ${ep.path}`,
-          file: flowFile,
-          related_files: diff.buckets.openapi_files,
-          detail: `OpenAPI breaking change (${ep.change_code}: ${ep.detail}) affects outbound call '${flow.url}' in '${flowFile}', which was not updated in this diff.`,
-          remediation: `Update '${flowFile}' (and its request/response types) to match the new ${ep.method} ${ep.path} contract.`,
-        });
+    for (const flow of flows) {
+      const segs = normalizePathSegments(flow.url);
+      if (segs.length === 0) continue;
+      const item: IndexedFlow = {
+        flow,
+        file: normPath(flow.file),
+        method: flow.method ? flow.method.toUpperCase() : undefined,
+        segs,
+      };
+      allIndexedFlows.push(item);
+      const tail = segs[segs.length - 1]!;
+      if (tail === ':param') {
+        paramTailFlows.push(item);
+      } else {
+        const bucket = flowsByTail.get(tail);
+        if (bucket) bucket.push(item);
+        else flowsByTail.set(tail, [item]);
+      }
+    }
+
+    for (const ep of breakingEndpoints) {
+      const epSegs = normalizePathSegments(ep.path);
+      if (epSegs.length === 0) continue;
+      const epMethod = ep.method ? ep.method.toUpperCase() : undefined;
+      const epTail = epSegs[epSegs.length - 1]!;
+      const candidates = epTail === ':param'
+        ? allIndexedFlows
+        : [...(flowsByTail.get(epTail) ?? []), ...paramTailFlows];
+
+      for (const item of candidates) {
+        if (!segmentsMatchEndpoint(item.segs, item.method, epSegs, epMethod)) continue;
+        const key = `${item.file}::${ep.method}::${ep.path}`;
+        if (seenFeDrift.has(key)) continue;
+        seenFeDrift.add(key);
+
+        if (!changedSet.has(item.file)) {
+          findings.push({
+            id: `correlator:fe-be:${key}`,
+            engine: 'correlator',
+            severity: 'blocking',
+            code: 'FE_BE_CONTRACT_DRIFT',
+            title: `Frontend caller '${item.file}' uses breaking API endpoint ${ep.method} ${ep.path}`,
+            file: item.file,
+            related_files: diff.buckets.openapi_files,
+            detail: `OpenAPI breaking change (${ep.change_code}: ${ep.detail}) affects outbound call '${item.flow.url}' in '${item.file}', which was not updated in this diff.`,
+            remediation: `Update '${item.file}' (and its request/response types) to match the new ${ep.method} ${ep.path} contract.`,
+          });
+        }
       }
     }
   }
 
-  // 3. Untouched Consumers (Septum + Strata)
-  const allConsumers = [
-    ...((Array.isArray(septum?.metadata?.consumers) ? septum!.metadata!.consumers : []) as ConsumerImpactRef[]),
-    ...((Array.isArray(strata?.metadata?.consumers) ? strata!.metadata!.consumers : []) as ConsumerImpactRef[]),
-  ];
-  const untouchedBySource = new Map<string, { files: Set<string>; hasDynamicSpread: boolean }>();
-  for (const ref of allConsumers) {
-    const src = normPath(ref.source_file);
-    const dst = normPath(ref.consumer_file);
-    if (!src || !dst || src === dst || changedSet.has(dst)) continue;
-    const bucket = untouchedBySource.get(src) ?? { files: new Set<string>(), hasDynamicSpread: false };
-    bucket.files.add(dst);
-    if (ref.omission === 'DYNAMIC_SPREAD') bucket.hasDynamicSpread = true;
-    untouchedBySource.set(src, bucket);
-  }
-  for (const [src, info] of [...untouchedBySource.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    const consumers = [...info.files].sort().slice(0, 12);
-    findings.push({
-      id: `correlator:consumers:${src}`,
-      engine: 'correlator',
-      severity: 'warning',
-      code: 'UNTOUCHED_CONSUMER_DRIFT',
-      title: `${info.files.size} untouched consumer(s) depend on modified '${src}'`,
-      file: src,
-      related_files: consumers,
-      detail: `Untouched callers/dependents: ${consumers.join(', ')}${info.files.size > consumers.length ? ` (+${info.files.size - consumers.length} more)` : ''}.${info.hasDynamicSpread ? ' Dynamic prop spreads (DYNAMIC_SPREAD) were also detected.' : ''}`,
-      remediation: 'Verify public signature, emitted events, or response shapes did not silently break these untouched consumers.',
-    });
-  }
-
-  // 4. Targeted UI Verification Plan (Strata -> Spector)
+  // 3. Targeted UI Verification Plan (Strata -> Spector)
   const affectedRoutes = (Array.isArray(strata?.metadata?.affected_routes)
     ? strata!.metadata!.affected_routes
     : []) as string[];
   const uiPlan: UiVerificationTarget[] = [];
+  if (diff.buckets.ui_files.length > 10) {
+    limitations.push('ui_plan_source_files_truncated');
+  }
   const changedUi = diff.buckets.ui_files.slice(0, 10);
 
   if (affectedRoutes.length > 0) {
-    for (const route of affectedRoutes.slice(0, 10)) {
+    if (affectedRoutes.length > 10) {
+      limitations.push('ui_plan_routes_truncated');
+    }
+    const sampledRoutes = selectRepresentativeRoutes(affectedRoutes, 10);
+    for (const route of sampledRoutes) {
       uiPlan.push({
         route,
         source_files: changedUi,
         suggested_checks: ['spector_diagnose', 'spector_capture_screenshot'],
-        reason: 'Route renders or imports UI files modified in this diff.',
+        reason: affectedRoutes.length > sampledRoutes.length
+          ? `Representative route (${sampledRoutes.length} of ${affectedRoutes.length} affected routes) rendering modified UI files.`
+          : 'Route renders or imports UI files modified in this diff.',
       });
     }
   } else if (changedUi.length > 0) {
@@ -168,5 +243,5 @@ export function correlateCrossEngineDrift(
     });
   }
 
-  return { findings, ui_plan: uiPlan };
+  return { findings, ui_plan: uiPlan, limitations };
 }
