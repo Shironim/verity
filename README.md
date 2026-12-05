@@ -1,280 +1,87 @@
-# Verity — Multi-Language Spec-Drift Detector & Integrity Gate
+# Verity
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Runtime: Bun](https://img.shields.io/badge/Runtime-Bun-black.svg)](https://bun.sh)
-[![Protocol: MCP](https://img.shields.io/badge/Protocol-MCP%20Server-green.svg)](https://modelcontextprotocol.io)
+**Diff-first verification orchestrator and fingerprint-bound evidence ledger for AI-assisted development.**
 
-> **"Code as Truth, Docs as Intent"**  
-> Verity is a deterministic, multi-language integrity gate that detects when documentation, task briefs, and architectural decision records (ADRs) drift from actual code implementations.
+Verity connects specialist verification engines (`septum`, `strata`, `openapi-mcp`, `spector`, plus optional command `checks` and `junit` test runners) into one **$O(1)$ workspace-level verification run** and one fail-closed gate (`ALLOW` / `BLOCK`)—with zero mandatory `.md` contract files.
 
----
+## Why Verity
 
-## 1. The Spec-Drift Dilemma
+Specialist MCP servers inspect their own layer well, but regressions slip through the gaps between them—and AI agents often edit files *after* tests pass and still claim success. Verity closes five concrete gaps:
 
-In modern Spec-Driven Development, briefs and architectural records serve as the Single Source of Truth (SSOT). However, specifications suffer from **staleness vs code velocity**: code changes quickly, while narrative documents quietly rot into misleading artifacts (*spec drift*).
+1. **Cross-engine drift correlation:** Joins `openapi-mcp` breaking changes with `strata` outbound HTTP flows to block `FE_BE_CONTRACT_DRIFT` when a frontend caller was left untouched, and flags `PARTIAL_CLONE_UPDATE` when one file in a duplicate/template clone pair changes without its twin.
+2. **Cryptographic anti-stale-pass (`diff_fingerprint`):** Binds every run, live `spector` UI check, and waiver to a SHA-256 `diff_fingerprint` of the exact workspace diff (including brand-new repos with unborn `HEAD`). A 1-byte edit invalidates attachments (`DIFF_FINGERPRINT_MISMATCH`) and marks dossiers `STALE` (exit `2`).
+3. **Fail-closed stacked gate:** Engine errors, timeouts, `SQLITE_BUSY`, missing `required_engines`, and zero-engine runs (`UNVERIFIED`) all resolve to `BLOCK` (exit `2`)—never a false `ALLOW`.
+4. **$O(1)$ monorepo-ready orchestration:** `verity_verify` executes workspace-level queries (`septum_boundary`, paginated `strata map_workspace`, `$ref`-scoped `openapi-mcp` check/diff) instead of per-file N+1 fan-out, and emits a representative `ui_plan` for live Chrome checks.
+5. **Thin business invariants (`.verity/invariants.yml`):** Optional path-glob rules for cross-layer architectural invariants that static analyzers cannot infer on their own.
 
-- **Why not doc-tests?** Doc-tests verify snippet execution, but are blind to narrative rationale ("WHY").
-- **Why not LLM-on-commit?** Calling LLMs on every commit to audit docs is non-deterministic and exorbitantly wastes token budgets for a problem that is fundamentally deterministic.
-- **Why Verity?** Verity binds specifications to code anchors using **Git provenance (commit SHA)** and **normalized AST fingerprints** that are 100% immune to cosmetic reformatting (whitespace, trailing commas, Prettier/Pint).
+For module contracts and bounds, see [docs/feature/README.md](docs/feature/README.md).
 
----
+## Prerequisites & Quickstart
 
-## 2. The 4-Project Synergy Matrix
+Requires **Bun `>= 1.4.0`** (or a compiled standalone binary on Linux, macOS, or Windows).
 
-Verity synthesizes the strengths of three pioneering tools in the ecosystem:
-
-| Dimension | `drift` (Fiberplane) | `strata-mcp` (Frontend) | `codegraph` (Semantic) | **Verity** |
-|---|---|---|---|---|
-| **Primary Focus** | Spec-to-Code Staleness | Live AST Search & Graph | Symbol Navigation | **Spec-Drift Integrity Gate** |
-| **Vue SFC / Astro** | ❌ None (HTML raw) | ✅ Native AST Surgery | ⚠️ Partial | ✅ **Native AST Slicing (Ported)** |
-| **Git Provenance** | ⚠️ Static file hashes | ❌ N/A | ❌ N/A | ✅ **Commit SHA, Author, Message** |
-| **Anchor Storage** | Single `drift.lock` file | N/A | N/A | ✅ **Dual (Frontmatter + Inline)** |
-| **Interface** | CLI binary | MCP Server | CLI + MCP | ✅ **CLI + Native MCP Server** |
-| **Zero-LLM Cost** | ✅ Deterministic | ✅ Deterministic | ✅ Deterministic | ✅ **100% Deterministic** |
-
----
-
-## 3. Supported Languages & Architecture Tiers
-
-Verity features dedicated AST scanners and token normalizers designed for **100% cosmetic reformatting immunity** (immune to whitespace, line breaks, comments, and code formatters).
-
-To establish transparent reliability expectations, language support is categorized into two operational tiers:
-
-### Tier 1 — Battle-Tested
-The primary focus of the core engine, verified through daily dogfooding and used directly to build and maintain Verity itself. Features full AST slicing and production-grade edge-case coverage.
-
-| Language / Framework | Extensions | Extraction Capabilities | Immunity Guarantee |
-|---|---|---|---|
-| **TypeScript / JavaScript** | `.ts`, `.tsx`, `.js`, `.jsx` | Functions, classes, methods, types, interfaces | Prettier, ESLint, Biome |
-| **Vue SFC** | `.vue` | `<script>`, `<template>` events, `defineProps`, `defineEmits` | Prettier, vue-format |
-| **Astro** | `.astro` | Component frontmatter scripts, template bindings | Prettier Astro plugin |
-
-### Tier 2 — Extended & Community Support (Feedback Welcome)
-Implemented via modular tokenizing scanners and verified by unit test suites. Built on Verity's pluggable `ParserDispatcher` architecture—real-world edge-case reports and community contributions are actively welcomed.
-
-| Language | Extensions | Extraction Capabilities | Immunity Guarantee |
-|---|---|---|---|
-| **Rust** | `.rs` | Functions (`pub`, `async`, `const`), structs, enums, traits, `impl Type::method` | `rustfmt` |
-| **Python** | `.py` | Indentation-aware functions, classes, decorated methods (`Class::method`) | `black`, `ruff` |
-| **Go** | `.go` | Top-level functions, structs, interfaces, methods with receiver (`Type::Method`) | `gofmt`, `goimports` |
-| **PHP** | `.php` | Classes, interfaces, traits, methods (`Class::method`), attributes | `PHP-CS-Fixer`, `Pint` |
-| **C#** | `.cs` | Classes, records (positional/nominal), structs, interfaces, expression-bodied methods | `dotnet-format` |
-| **Java** | `.java` | Classes, records, interfaces, enums, annotated methods (`Class::method`) | `google-java-format` |
-| **Kotlin** | `.kt` | Data classes, sealed classes, companion objects, `suspend fun` | `ktlint` |
-| **Ruby** | `.rb` | Keyword-block scanner (`def/class/module ... end`), `Class#method`, `Class::method` | `rubocop` |
-| **Generic Fallback** | `*` | Graceful normalized text hashing with whitespace compaction | General whitespace |
-
-## 4. Quick Installation
-
-### Global Package Manager
-
-```bash
-# Install globally via Bun
-bun add -g @dimassetoid/verity
-
-# Or install globally via NPM
-npm install -g @dimassetoid/verity
-
-# Or run on-demand without installation
-npx @dimassetoid/verity init --yes
-bunx @dimassetoid/verity init --yes
-```
-
----
-
-## 5. CLI Usage & Core Commands
-
-### 1. Initialize an Autonomous Project Environment
-```bash
-# Full automated setup (Specs, Manifest, Handover, Git Hook, Agent Hooks, and Skills)
-verity init --yes
-
-# Or selective initialization
-verity init --hook --agent-hooks --skills
-```
-Sets up the complete Autonomous Spec-Driven Engineering Lifecycle:
-- `docs/brief/` and `INDEX.md`: SSOT specification repository with starter brief.
-- `handover/` and `INDEX.md`: Session handover documentation for AI agent context continuity.
-- `AGENTS.md`: AI Agent rules, anti-patterns, and boundary ownership standards.
-- `.git/hooks/pre-commit`: Local VCS gatekeeper preventing commits when specs are STALE.
-- `.agents/hooks/`: Agent Lifecycle Hooks (`verity-pre-invocation.cjs` and `verity-mutation-guard.cjs`).
-- `.agents/hooks.json`: Automated configuration manifest with Smart Merging for AI agent runners.
-- `.agents/skills/`: `to-brief` (boundary-safe specification creation) and `session-handover` (spec-verified context preservation).
-- `.gitignore`: Automatically appends `.agents/` and `.verity/` to prevent noise in git status.
-
-### 2. Link a Specification to Code Anchors
-```bash
-verity link docs/brief/2026-09/feature/auth.md src/auth.ts#login src/components/Login.vue#submitForm
-```
-Calculates AST fingerprints and seals the current Git HEAD commit SHA into the markdown frontmatter (or inline tag with `--inline`).
-
-### 3. Audit Spec Drift
-```bash
-# Standard interactive report
-verity check
-
-# Ultra-fast check using clean working tree cache (<= 5ms, ideal for agent hooks)
-verity check --quick
-
-# Check and update docs/brief/INDEX.md manifest
-verity check --sync-index
-
-# CI gate mode (exits with code 1 if STALE anchors are detected)
-verity check --ci
-```
-
-### 4. Search & Retrieve Accumulated Briefs
-```bash
-# Full-text fuzzy search across all monthly and category folders
-verity find "jwt authentication"
-
-# Reverse code target lookup: find all active briefs governing a file
-verity find --target src/auth/token.ts
-
-# Filter by category, status, or monthly period
-verity find --category feature --status "In Progress" --month 2026-09
-```
-
-### 5. Repository Health Status & Semantic Diff
-```bash
-# Snapshot overview of git state, active briefs, and anchor metrics
-verity status
-
-# Inspect semantic AST diff and git reconciliation diff against baseline
-verity diff src/auth/token.ts
-verity diff docs/brief/2026-09/feature/auth.md
-```
-
----
-
-## 6. Native MCP Server (AI Coding Agents)
-
-Verity includes a native Model Context Protocol (MCP) server running over stdio JSON-RPC with 100% full parity with the CLI interface.
-
-### Adding to Agent Configuration (`mcpServers`)
-
-Add to your `claude_desktop_config.json`, Cursor MCP settings, or Antigravity config:
-
-```json
-{
-  "mcpServers": {
-    "verity": {
-      "command": "verity",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-*(Or run directly with `bun run /path/to/verity/src/cli/index.ts mcp`)*.
-
-### Exposed MCP Tools (Full Parity)
-
-1. **`verity_check`**: Runs deterministic drift audit; returns structured JSON with OK/STALE statuses.
-2. **`verity_link`**: Links and seals brief documents to target files/symbols with Git HEAD SHA and AST fingerprints.
-3. **`verity_find`**: Unified search across hierarchical briefs via keywords, code targets, categories, and monthly folders.
-4. **`verity_diff`**: Inspects semantic AST changes and Git unified diff since baseline commit SHA.
-5. **`verity_status`**: High-level repository health summary (Git HEAD, total briefs, total anchors, and spec files).
-6. **`verity_init`**: Programmatically initializes a repository with Verity scaffolding, hooks, and guidelines.
-7. **`verity_sync_manifest`**: Deterministically synchronizes `docs/brief/INDEX.md` manifest.
-
----
-
-## 7. Pluggable Parser Architecture (Extensibility)
-
-Verity's `ParserDispatcher` implements an open pluggable registry pattern (*Open for Extension, Closed for Modification*):
-
-```typescript
-import { ParserDispatcher, type CodeParser, type ParseResult } from '@dimassetoid/verity';
-
-class CustomSqlParser implements CodeParser {
-  readonly supportedExtensions = ['.sql'];
-
-  async parse(filePath: string, content: string, targetSymbol?: string): Promise<ParseResult> {
-    return {
-      filePath,
-      targetSymbol,
-      found: true,
-      content,
-      normalizedContent: content.trim(),
-    };
-  }
-}
-
-// Register dynamically at runtime — zero modifications to core dispatcher code!
-const dispatcher = new ParserDispatcher();
-dispatcher.registerParser(new CustomSqlParser());
-```
-
----
-
-## 8. Architecture Overview
-
-```
-src/
-├── cli/
-│   ├── index.ts               # CLI Entrypoint (dual-mode)
-│   └── commands/
-│       ├── link.ts            # 'verity link' implementation
-│       ├── check.ts           # 'verity check' implementation
-│       ├── init.ts            # 'verity init' onboarding wizard
-│       ├── find.ts            # 'verity find' hierarchical search engine
-│       ├── status.ts          # 'verity status' environment summary
-│       ├── diff.ts            # 'verity diff' AST & git reconciliation diff
-│       └── mcp.ts             # 'verity mcp' stdio runner
-├── mcp/
-│   ├── server.ts              # MCP Server instance (@modelcontextprotocol/sdk)
-│   └── tools.ts               # 7 Core MCP Tool definitions & handlers
-├── core/
-│   ├── anchor/
-│   │   ├── reader.ts          # SSOT Brief document reader & metadata parser
-│   │   ├── search.ts          # Multi-criteria fuzzy search & reverse lookup engine
-│   │   ├── frontmatter.ts     # YAML frontmatter parser & serializer
-│   │   ├── inline.ts          # Inline <!-- @verity ... --> comment parser
-│   │   ├── scanner.ts         # Recursive markdown anchor scanner
-│   │   └── manifest.ts        # Derived-only manifest generator (INDEX.md)
-│   ├── parser/
-│   │   ├── dispatcher.ts      # Pluggable & extensible parser registry
-│   │   ├── typescript.ts      # TypeScript / JavaScript parser
-│   │   ├── mixed/
-│   │   │   ├── vue.ts         # Vue SFC parser (script, template, props, emits)
-│   │   │   └── astro.ts       # Astro frontmatter script extractor
-│   │   ├── php.ts             # PHP balanced-braces AST parser
-│   │   ├── go.ts              # Go declaration & receiver parser
-│   │   ├── python.ts          # Python indentation-aware parser
-│   │   ├── rust.ts            # Rust balanced-braces & impl parser
-│   │   ├── csharp.ts          # C# balanced-braces & attribute parser
-│   │   ├── jvm.ts             # JVM parser (Java & Kotlin)
-│   │   ├── ruby.ts            # Ruby keyword-block scanner (def/class/module ... end)
-│   │   └── fallback.ts        # Normalized whitespace-compacting fallback
-│   ├── fingerprint/
-│   │   └── normalizer.ts      # Reformat-proof AST token normalizer
-│   └── git/
-│       └── client.ts          # Git command wrapper (SHA, logs, diffs, renames)
-└── index.ts                   # Programmatic API
-templates/
-├── instructions.md            # Default AGENTS.md rules
-├── pre-commit-hook.sh         # Git pre-commit hook script
-├── hooks.json                 # Agent Lifecycle Hooks configuration template
-├── hooks/                     # Verity agent lifecycle hooks (pre-invocation, mutation-guard)
-└── skills/                    # Verity agent skills (to-brief, session-handover)
-```
-
----
-
-## 9. Testing & Quality Gate
-
-```bash
+```sh
+bun install
+bun run build
+bun run typecheck
 bun test
 ```
-Runs the automated test suite (112 tests across 16 files) covering:
-- AST Token Normalizer formatting and comment immunity
-- Vue SFC, Astro, PHP, Go, Python, Rust, C#, JVM, and Ruby parser extraction
-- Pluggable `ParserDispatcher` dynamic registration and extension overriding
-- CLI command execution and idempotent workspace initialization
-- Scalability edge-cases, Git move tracking, and MCP server tools
 
----
+Initialize and verify any Git repository (including a brand-new repo before its first commit):
 
-## 10. License
+```sh
+verity init --agent antigravity
+verity verify --base HEAD
+verity dossier
+```
 
-MIT License © 2026 Dimas Seto
+## Ecosystem Engines (Auto-Detected Cross-Platform)
+
+Verity works out of the box with zero configuration and checks installed engine binaries live on every run (`node_modules/.bin`, active `PATH`, and standard standalone installer directories across Linux, macOS, and Windows). When a relevant engine is missing or uninitialized, `verity init`, `verity plan`, and `verity verify` print OS-appropriate copy-paste install commands.
+
+| Engine | Package | Role in Verity |
+| --- | --- | --- |
+| **`septum`** | `@dimassetoid/septum-mcp` | 1-call architecture boundary & circular dependency gate (`septum_boundary`) + pre-edit symbol impact (`verity_plan`) |
+| **`strata`** | `@dimassetoid/strata-mcp` | Workspace clones, cycles, state hotspots, outbound HTTP flows & routes (`map_workspace`) + pre-edit impact (`verity_plan`) |
+| **`openapi-mcp`** | `@dimassetoid/openapi-mcp` | Strict OpenAPI/Swagger diagnostics and `$ref`-scoped breaking-change diff (including child `$ref` schema edits) |
+| **`spector`** | `@dimassetoid/spector` | Agent-in-the-loop live Chrome layout, WCAG 2.2 contrast, and screenshot verification bound to `diff_fingerprint` |
+
+## CLI Commands
+
+`plan`, `verify`, and `record` print human-readable Markdown in interactive TTY sessions and JSON automatically when piped or passed `--json`.
+
+| Command | Purpose | Exit Codes |
+| --- | --- | --- |
+| `verity plan [--files a,b] [--query "..."] [--root <dir>] [--json]` | Pre-edit triage: matched `.verity/invariants.yml`, clones, blast-radius consumers, and engine readiness. | `0` ok, `1` error |
+| `verity verify [--base HEAD] [--candidate working-tree] [--engines <list>] [--root <dir>] [--json]` | $O(1)$ diff-first verification across active engines, cross-engine drift correlation, and atomic `.verity/runs/<uuid>.json` write (auto-pruned ring buffer). | `0` `ALLOW`, `1` `FAIL`, `2` `UNKNOWN` / `UNVERIFIED` |
+| `verity record --run-id <uuid> [--spector-file ... \| --spector-json ...] [--finding-id ... --reason ... --reviewer ...] [--root <dir>] [--json]` | Attach live `spector` UI evidence or a `diff_fingerprint`-bound waiver. | `0` `ALLOW`, `1` `FAIL`, `2` `UNKNOWN` / `UNVERIFIED` |
+| `verity dossier [--run-id <uuid>] [--root <dir>] [--json]` | Render the latest ($O(1)$ via `latest.json`) or specified verification dossier in Markdown or JSON. | `0` `ALLOW && !stale`, `1` `FAIL`, `2` `UNKNOWN` / `UNVERIFIED` / `stale` |
+| `verity init [--agent agents\|claude-code\|codex\|opencode\|antigravity] [-p, --path <dir>] [--json]` | Install `use-verity` skill, harness instructions, MCP config, `.verity/invariants.yml`, `.gitignore` rules, and report engine readiness. | `0` ok, `1` error |
+| `verity mcp` | Start the Verity MCP server over `stdio`. | — |
+
+## MCP Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `verity_plan` | Pre-edit triage for target files or current diff (`{ rootDir?, files?, query? }`). |
+| `verity_verify` | Diff-first multi-engine verification and atomic run persistence (`{ rootDir?, base?, candidate?, engines? }`). |
+| `verity_record_evidence` | Attach `spector` UI evidence or waivers bound to `diff_fingerprint` (`{ rootDir?, runId, spector?, waiver? }`). |
+| `verity_dossier` | Render the verification dossier in `markdown` or `json` (`{ rootDir?, runId?, format? }`). |
+
+## Optional Configuration
+
+- **`.verity/invariants.yml`** — Path-glob invariants (`id`, `paths`, `rule`, `severity: blocking|warning`, `required_engines`). Max 128 KiB.
+- **`.verity/config.json`** — Optional `checks[]` (up to 16 command checks: `{ "id": "lint", "kind"?: "syntax"|"lint"|"typecheck"|"test"|"build"|"integration"|"security"|"custom", "command": ["..."], "required": true }`), `runner` (JUnit XML command containing `{junit_report}`), and `engines` overrides (`septum`, `strata`, `openapi` `enabled`/`command`/`timeout_ms`; `spector.enabled`, `spector.required_for_ui`). Max 256 KiB.
+
+## Development Scripts
+
+| Script | Command |
+| --- | --- |
+| Typecheck | `bun run typecheck` |
+| Full test suite | `bun test` (or `bun run test:fast`) |
+| Production build & declarations | `bun run build` |
+| Packaged tarball smoke test | `bun run package:smoke` |
+
+## License
+
+MIT
