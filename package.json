@@ -46,6 +46,7 @@
     "prepare": "husky",
     "start": "bun run src/cli/index.ts",
     "build": "bun build ./src/cli/index.ts --target bun --outfile ./dist/verity.js --external @modelcontextprotocol/sdk && bun build ./src/index.ts --target bun --outfile ./dist/index.js --external @modelcontextprotocol/sdk && bun run scripts/clean-package-types.ts && tsc -p tsconfig.build.json && bun run scripts/fix-declaration-imports.ts",
+    "compile:all": "bun run scripts/compile.ts",
     "test": "bun test",
     "test:fast": "bun run scripts/test-fast.ts",
     "typecheck": "tsc --noEmit",
