@@ -7,7 +7,9 @@ import {
   inspectEngineReadiness,
   satisfiesSemverRange,
 } from '../src/core/engine-readiness';
+import { createHash } from 'node:crypto';
 import {
+  detectVerityInstallChannel,
   executeVerityUpdate,
   selectCompatibleTargetVersion,
 } from '../src/cli/commands/update';
@@ -272,6 +274,53 @@ describe('verity engine compatibility & update orchestration', () => {
         cwd: tmpDir,
       });
       expect(initCalls.some((c) => c.bin.includes('openapi'))).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('detects standalone install channel and verifies SHA-256 during standalone self-update', async () => {
+    expect(detectVerityInstallChannel('/usr/local/bin/verity', '/$bunfs/root/verity')).toBe('standalone');
+    expect(detectVerityInstallChannel('/usr/local/bin/bun', '/home/u/.bun/install/global/node_modules/@dimassetoid/verity/dist/verity.js')).toBe('bun-global');
+    expect(detectVerityInstallChannel('/usr/bin/node', '/usr/lib/node_modules/@dimassetoid/verity/dist/verity.js')).toBe('npm-global');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'verity-self-update-'));
+    try {
+      const execPath = path.join(tmpDir, 'verity');
+      fs.writeFileSync(execPath, 'old-binary');
+      const newBytes = Buffer.from('new-standalone-binary-v9.9.9');
+      const sha = createHash('sha256').update(newBytes).digest('hex');
+      const asset = process.platform === 'win32'
+        ? 'verity-windows-x64.exe'
+        : `verity-${process.platform === 'darwin' ? 'darwin' : 'linux'}-${process.arch === 'arm64' ? 'arm64' : 'x64'}`;
+
+      const mockFetch = (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (u.endsWith('/releases/latest')) {
+          return new Response(JSON.stringify({ tag_name: 'v9.9.9' }), { status: 200 });
+        }
+        if (u.endsWith('/checksums.txt')) {
+          return new Response(`${sha}  ${asset}\n`, { status: 200 });
+        }
+        if (u.endsWith(`/${asset}`)) {
+          return new Response(newBytes, { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch;
+
+      const report = await executeVerityUpdate(
+        { check: false },
+        {
+          execPath,
+          entryPath: '/$bunfs/root/verity',
+          fetchFn: mockFetch,
+        },
+      );
+
+      expect(report.verity?.channel).toBe('standalone');
+      expect(report.verity?.updated).toBe(true);
+      expect(report.verity?.target_version).toBe('9.9.9');
+      expect(fs.readFileSync(execPath, 'utf8')).toBe('new-standalone-binary-v9.9.9');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

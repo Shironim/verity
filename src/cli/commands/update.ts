@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import packageMetadata from '../../../package.json';
 import {
@@ -27,9 +28,12 @@ export interface VeritySelfUpdateEntry {
   target_version: string | null;
   update_available: boolean;
   updated: boolean;
-  channel: 'bun-global' | 'npm-global';
+  channel: 'standalone' | 'bun-global' | 'npm-global';
   message: string;
 }
+
+const VERITY_GITHUB_REPO = 'Shironim/verity';
+const VERITY_BINARY_PREFIX = 'verity';
 
 export interface EngineUpdateEntry {
   engine: EcosystemEngineId;
@@ -53,9 +57,12 @@ import type { AdapterRuntime } from '../../core/adapters/types';
 export interface VerityUpdateDeps {
   execPath?: string;
   entryPath?: string;
+  platform?: NodeJS.Platform;
+  arch?: string;
   fetchFn?: typeof fetch;
   runCommandFn?: (bin: string, args: string[]) => { status: number; stdout?: string; stderr?: string };
   probeVersionFn?: (bin: string, prefixArgs?: string[]) => string | null;
+  fsOps?: Pick<typeof fs, 'writeFileSync' | 'chmodSync' | 'renameSync' | 'unlinkSync' | 'existsSync'>;
   runtime?: AdapterRuntime;
 }
 
@@ -80,10 +87,63 @@ export function detectPackageManager(
   return 'npm-global';
 }
 
+export function detectVerityInstallChannel(
+  execPath: string = process.execPath,
+  entryPath: string = process.argv[1] ?? '',
+): 'standalone' | 'bun-global' | 'npm-global' {
+  const execBase = path.basename(execPath).toLowerCase();
+  const isRuntime =
+    execBase === 'bun' ||
+    execBase === 'bun.exe' ||
+    execBase === 'node' ||
+    execBase === 'node.exe';
+
+  if (!isRuntime || entryPath.startsWith('/$bunfs/') || entryPath.startsWith('B:/~BUN/')) {
+    return 'standalone';
+  }
+  return detectPackageManager(execPath, entryPath);
+}
+
+export function resolveVerityReleaseAssetName(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string {
+  const osMap: Partial<Record<NodeJS.Platform, string>> = {
+    linux: 'linux',
+    darwin: 'darwin',
+    win32: 'windows',
+  };
+  const archMap: Record<string, string> = {
+    x64: 'x64',
+    arm64: 'arm64',
+  };
+  const targetOs = osMap[platform];
+  const targetArch = archMap[arch];
+  if (!targetOs || !targetArch) {
+    throw new Error(`Unsupported platform for standalone binary update: ${platform}/${arch}`);
+  }
+  if (platform === 'win32' && targetArch !== 'x64') {
+    throw new Error(`Unsupported Windows architecture: ${arch}`);
+  }
+  return `${VERITY_BINARY_PREFIX}-${targetOs}-${targetArch}${platform === 'win32' ? '.exe' : ''}`;
+}
+
+export function parseVerityChecksum(checksumsText: string, assetName: string): string | null {
+  for (const line of checksumsText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const match = trimmed.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+    if (match && path.basename(match[2]!.trim()) === assetName) {
+      return match[1]!.toLowerCase();
+    }
+  }
+  return null;
+}
+
 export function detectBinaryChannel(binaryPath: string): 'standalone' | 'bun-global' | 'npm-global' {
   let resolved = binaryPath;
   try {
-    resolved = realpathSync(binaryPath);
+    resolved = fs.realpathSync(binaryPath);
   } catch {
     // Keep original path if symlink resolution fails
   }
@@ -176,11 +236,38 @@ export function selectCompatibleTargetVersion(
   return null;
 }
 
+async function fetchLatestGithubReleaseVersion(
+  fetchFn: typeof fetch,
+  timeoutMs = 6000,
+): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchFn(`https://api.github.com/repos/${VERITY_GITHUB_REPO}/releases/latest`, {
+      signal: controller.signal,
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'verity-update' },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { tag_name?: unknown };
+    return typeof data.tag_name === 'string' && data.tag_name.trim()
+      ? normalizeVersion(data.tag_name)
+      : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function executeVerityUpdate(
   options: VerityUpdateOptions,
   deps: VerityUpdateDeps = {},
 ): Promise<VerityUpdateReport> {
   const fetchFn = deps.fetchFn ?? fetch;
+  const fsOps = deps.fsOps ?? fs;
+  const execPath = deps.execPath ?? process.execPath;
+  const platform = deps.platform ?? process.platform;
+  const arch = deps.arch ?? process.arch;
   const runCmd =
     deps.runCommandFn ??
     ((bin: string, args: string[]) => {
@@ -188,8 +275,7 @@ export async function executeVerityUpdate(
       return { status: res.status ?? 1, stdout: res.stdout, stderr: res.stderr };
     });
 
-  const channel = detectPackageManager(deps.execPath, deps.entryPath);
-  const pmBin = channel === 'bun-global' ? 'bun' : 'npm';
+  const channel = detectVerityInstallChannel(execPath, deps.entryPath);
   const report: VerityUpdateReport = {};
 
   const shouldUpdateSelf = !options.engines || Boolean(options.all);
@@ -199,9 +285,11 @@ export async function executeVerityUpdate(
     const currentVersion = packageMetadata.version;
     const pkgName = packageMetadata.name;
     const requested = options.version ? normalizeVersion(options.version) : null;
-    const { latest } = requested
-      ? { latest: requested }
-      : await fetchNpmPackageInfo(pkgName, fetchFn);
+    const latest = requested
+      ? requested
+      : channel === 'standalone'
+        ? (await fetchLatestGithubReleaseVersion(fetchFn)) ?? (await fetchNpmPackageInfo(pkgName, fetchFn)).latest
+        : (await fetchNpmPackageInfo(pkgName, fetchFn)).latest;
 
     if (!latest) {
       throw new Error(`Unable to resolve latest version for ${pkgName}.`);
@@ -213,17 +301,63 @@ export async function executeVerityUpdate(
 
     let updated = false;
     if (!options.check && updateAvailable) {
-      const pmArgs =
-        channel === 'bun-global'
-          ? ['add', '-g', `${pkgName}@${latest}`]
-          : ['install', '-g', `${pkgName}@${latest}`];
-      const proc = runCmd(pmBin, pmArgs);
-      if (proc.status !== 0) {
-        throw new Error(`Failed to update ${pkgName}: ${proc.stderr || proc.stdout || `exit ${proc.status}`}`);
+      if (channel === 'standalone') {
+        const assetName = resolveVerityReleaseAssetName(platform, arch);
+        const baseUrl = `https://github.com/${VERITY_GITHUB_REPO}/releases/download/v${latest}`;
+        const checksumRes = await fetchFn(`${baseUrl}/checksums.txt`);
+        if (!checksumRes.ok) {
+          throw new Error(`Failed to fetch checksums.txt for v${latest} (HTTP ${checksumRes.status}).`);
+        }
+        const expectedHash = parseVerityChecksum(await checksumRes.text(), assetName);
+        if (!expectedHash) {
+          throw new Error(`Checksum entry for ${assetName} not found in v${latest} checksums.txt.`);
+        }
+        const binRes = await fetchFn(`${baseUrl}/${assetName}`);
+        if (!binRes.ok) {
+          throw new Error(`Failed to download ${assetName} for v${latest} (HTTP ${binRes.status}).`);
+        }
+        const bytes = Buffer.from(await binRes.arrayBuffer());
+        const actualHash = createHash('sha256').update(bytes).digest('hex').toLowerCase();
+        if (actualHash !== expectedHash) {
+          throw new Error(`SHA-256 checksum mismatch for ${assetName}: expected ${expectedHash}, got ${actualHash}.`);
+        }
+        const tmpPath = `${execPath}.tmp-${process.pid}`;
+        try {
+          fsOps.writeFileSync(tmpPath, bytes);
+          if (platform !== 'win32') {
+            fsOps.chmodSync(tmpPath, 0o755);
+          } else if (fsOps.existsSync(execPath)) {
+            const oldPath = `${execPath}.old`;
+            if (fsOps.existsSync(oldPath)) fsOps.unlinkSync(oldPath);
+            fsOps.renameSync(execPath, oldPath);
+          }
+          fsOps.renameSync(tmpPath, execPath);
+        } catch (err) {
+          if (fsOps.existsSync(tmpPath)) {
+            try {
+              fsOps.unlinkSync(tmpPath);
+            } catch {
+              // ignore cleanup failure
+            }
+          }
+          throw err;
+        }
+        updated = true;
+      } else {
+        const pmBin = channel === 'bun-global' ? 'bun' : 'npm';
+        const pmArgs =
+          channel === 'bun-global'
+            ? ['add', '-g', `${pkgName}@${latest}`]
+            : ['install', '-g', `${pkgName}@${latest}`];
+        const proc = runCmd(pmBin, pmArgs);
+        if (proc.status !== 0) {
+          throw new Error(`Failed to update ${pkgName}: ${proc.stderr || proc.stdout || `exit ${proc.status}`}`);
+        }
+        updated = true;
       }
-      updated = true;
     }
 
+    const channelLabel = channel === 'standalone' ? 'standalone binary' : channel === 'bun-global' ? 'bun' : 'npm';
     report.verity = {
       package_name: pkgName,
       current_version: currentVersion,
@@ -232,7 +366,7 @@ export async function executeVerityUpdate(
       updated,
       channel,
       message: updated
-        ? `Updated ${pkgName} to v${latest} via ${pmBin}`
+        ? `Updated ${pkgName} to v${latest} via ${channelLabel}`
         : updateAvailable
           ? `Update available: v${currentVersion} -> v${latest} (${channel})`
           : `Already up to date (v${currentVersion})`,
