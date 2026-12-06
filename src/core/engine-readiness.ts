@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -26,6 +27,11 @@ export interface EngineReadinessEntry {
   status: EngineReadinessStatus;
   relevant: boolean;
   relevance_reason: string;
+  min_version?: string;
+  tested_range?: string;
+  installed_version?: string | null;
+  compatible?: boolean;
+  compatibility_warning?: string;
   binary_path?: string;
   index_path?: string;
   index_present?: boolean;
@@ -33,10 +39,12 @@ export interface EngineReadinessEntry {
   recommended_action?: string;
 }
 
-interface EngineCatalogSpec {
+export interface EngineCatalogSpec {
   engine: EcosystemEngineId;
   package_name: string;
   role: string;
+  min_version: string;
+  tested_range: string;
   binary_candidates: string[];
   index_rel_path?: string;
   install: EngineInstallCommands;
@@ -47,6 +55,8 @@ export const ENGINE_CATALOG: readonly EngineCatalogSpec[] = [
     engine: 'septum',
     package_name: '@dimassetoid/septum-mcp',
     role: 'Backend & polyglot architecture boundaries + symbol impact',
+    min_version: '0.6.0',
+    tested_range: '>=0.6.0 <0.8.0',
     binary_candidates: ['septum', 'septum-mcp'],
     index_rel_path: '.septum/septum.db',
     install: {
@@ -60,6 +70,8 @@ export const ENGINE_CATALOG: readonly EngineCatalogSpec[] = [
     engine: 'strata',
     package_name: '@dimassetoid/strata-mcp',
     role: 'Frontend/TS clones, outbound HTTP flows, component & route impact',
+    min_version: '0.13.0',
+    tested_range: '>=0.13.0 <0.15.0',
     binary_candidates: ['strata', 'strata-mcp'],
     index_rel_path: '.strata/graph.db',
     install: {
@@ -73,6 +85,8 @@ export const ENGINE_CATALOG: readonly EngineCatalogSpec[] = [
     engine: 'openapi',
     package_name: '@dimassetoid/openapi-mcp',
     role: 'OpenAPI/Swagger validation & semantic breaking-change diff',
+    min_version: '0.2.0',
+    tested_range: '>=0.2.0 <0.3.0',
     binary_candidates: ['openapi-mcp'],
     install: {
       bun: 'bun add -g @dimassetoid/openapi-mcp',
@@ -85,6 +99,8 @@ export const ENGINE_CATALOG: readonly EngineCatalogSpec[] = [
     engine: 'spector',
     package_name: '@dimassetoid/spector',
     role: 'Live Chrome UI/CSS forensics, WCAG 2.2 contrast & screenshot verification',
+    min_version: '1.2.0',
+    tested_range: '>=1.2.0 <1.3.0',
     binary_candidates: ['spector'],
     install: {
       npm: 'npm i -g @dimassetoid/spector',
@@ -95,6 +111,53 @@ export const ENGINE_CATALOG: readonly EngineCatalogSpec[] = [
     },
   },
 ] as const;
+
+export function parseSemver(raw: string): [number, number, number] | null {
+  const match = raw.trim().match(/v?(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+export function compareSemver(a: string, b: string): number {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i++) {
+    if (pa[i]! !== pb[i]!) return pa[i]! < pb[i]! ? -1 : 1;
+  }
+  return 0;
+}
+
+export function satisfiesSemverRange(version: string, range: string): boolean {
+  if (!parseSemver(version)) return false;
+  const clauses = range.trim().split(/\s+/).filter(Boolean);
+  for (const clause of clauses) {
+    const match = clause.match(/^(>=|<=|>|<|=)?v?(\d+\.\d+\.\d+)$/);
+    if (!match) return false;
+    const op = match[1] ?? '=';
+    const target = match[2]!;
+    const cmp = compareSemver(version, target);
+    if (op === '>=' && cmp < 0) return false;
+    if (op === '<=' && cmp > 0) return false;
+    if (op === '>' && cmp <= 0) return false;
+    if (op === '<' && cmp >= 0) return false;
+    if (op === '=' && cmp !== 0) return false;
+  }
+  return true;
+}
+
+export function probeEngineVersion(
+  bin: string,
+  prefixArgs: string[] = [],
+  runFn?: (cmd: string, args: string[]) => { status: number; stdout?: string; stderr?: string },
+): string | null {
+  const res = runFn
+    ? runFn(bin, [...prefixArgs, '--version'])
+    : spawnSync(bin, [...prefixArgs, '--version'], { encoding: 'utf8', timeout: 2000 });
+  const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
+  const match = combined.match(/v?(\d+\.\d+\.\d+)/);
+  return match ? match[1]! : null;
+}
 
 interface WorkspaceStackSignals {
   hasJsTs: boolean;
@@ -265,10 +328,13 @@ export function inspectEngineReadiness(options: {
   config?: VerificationConfig;
   diff?: GitDiffSnapshot;
   runtime?: AdapterRuntime;
+  probeVersions?: boolean;
+  probeVersionFn?: (bin: string, prefixArgs?: string[]) => string | null;
 }): EngineReadinessEntry[] {
   const { workspaceRoot, config, diff } = options;
   const runtime = options.runtime ?? createDefaultAdapterRuntime();
   const stack = diff ? undefined : detectWorkspaceStack(workspaceRoot);
+  const prober = options.probeVersionFn ?? ((bin: string, prefixArgs?: string[]) => probeEngineVersion(bin, prefixArgs));
 
   return ENGINE_CATALOG.map((spec) => {
     const pref = getEnginePreference(config, spec.engine);
@@ -307,6 +373,8 @@ export function inspectEngineReadiness(options: {
     }
 
     if (spec.index_rel_path && !indexPresent && spec.engine === 'septum') {
+      const installedVersion = options.probeVersions ? prober(resolved.bin, resolved.prefixArgs) : undefined;
+      const compat = buildCompatibilityInfo(spec, installedVersion);
       return {
         engine: spec.engine,
         package_name: spec.package_name,
@@ -314,6 +382,9 @@ export function inspectEngineReadiness(options: {
         status: 'needs_init',
         relevant,
         relevance_reason: reason,
+        min_version: spec.min_version,
+        tested_range: spec.tested_range,
+        ...compat,
         binary_path: resolved.bin,
         index_path: spec.index_rel_path,
         index_present: false,
@@ -322,6 +393,9 @@ export function inspectEngineReadiness(options: {
       };
     }
 
+    const installedVersion = options.probeVersions ? prober(resolved.bin, resolved.prefixArgs) : undefined;
+    const compat = buildCompatibilityInfo(spec, installedVersion);
+
     return {
       engine: spec.engine,
       package_name: spec.package_name,
@@ -329,6 +403,9 @@ export function inspectEngineReadiness(options: {
       status: 'ready',
       relevant,
       relevance_reason: reason,
+      min_version: spec.min_version,
+      tested_range: spec.tested_range,
+      ...compat,
       binary_path: resolved.bin,
       ...(spec.index_rel_path ? { index_path: spec.index_rel_path, index_present: indexPresent } : {}),
       install: spec.install,
@@ -337,6 +414,38 @@ export function inspectEngineReadiness(options: {
         : {}),
     };
   });
+}
+
+function buildCompatibilityInfo(
+  spec: EngineCatalogSpec,
+  installedVersion: string | null | undefined,
+): { installed_version?: string | null; compatible?: boolean; compatibility_warning?: string } {
+  if (installedVersion === undefined) return {};
+  if (installedVersion === null) {
+    return {
+      installed_version: null,
+      compatible: true,
+      compatibility_warning: `Could not probe ${spec.engine} version via --version`,
+    };
+  }
+  if (compareSemver(installedVersion, spec.min_version) < 0) {
+    return {
+      installed_version: installedVersion,
+      compatible: false,
+      compatibility_warning: `${spec.engine} v${installedVersion} is below minimum supported v${spec.min_version}`,
+    };
+  }
+  if (!satisfiesSemverRange(installedVersion, spec.tested_range)) {
+    return {
+      installed_version: installedVersion,
+      compatible: true,
+      compatibility_warning: `${spec.engine} v${installedVersion} is newer than tested range (${spec.tested_range}); run 'verity update' if available`,
+    };
+  }
+  return {
+    installed_version: installedVersion,
+    compatible: true,
+  };
 }
 
 export function formatEngineReadinessMarkdown(
