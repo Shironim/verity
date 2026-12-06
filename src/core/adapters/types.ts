@@ -87,6 +87,7 @@ export interface McpSession {
 }
 
 export interface AdapterRuntime {
+  readonly supportsInProcess?: boolean;
   runCommand(
     command: string,
     args: string[],

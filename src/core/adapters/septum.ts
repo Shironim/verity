@@ -1,3 +1,4 @@
+import { runSeptumInProcessSession } from './in-process-bridge';
 import { withEngineLock } from '../lock';
 import type { GitDiffSnapshot } from '../git-diff';
 import type { VerificationConfig } from '../verification/types';
@@ -63,25 +64,17 @@ export const septumAdapter: VerifierAdapter = {
   shouldRun(diff: GitDiffSnapshot, config?: VerificationConfig): boolean {
     if (config?.engines?.septum?.enabled === false) return false;
     if (!hasFileUnder(diff.workspace_root, '.septum/septum.db')) return false;
-    return diff.changed_files.length > 0;
+    return diff.buckets.backend_files.length > 0;
   },
 
   async execute(ctx: AdapterExecutionContext): Promise<LayerResult> {
     const started = Date.now();
     const { diff, config, runtime, signal } = ctx;
     const cfg = config?.engines?.septum;
-    const resolved = resolveAdapterCommand(cfg?.command, ['septum', 'septum-mcp'], diff.workspace_root, runtime);
-    if (!resolved) {
-      return {
-        engine: 'septum',
-        status: 'SKIPPED',
-        duration_ms: Date.now() - started,
-        findings: [],
-        limitations: ['septum executable not found in workspace or PATH'],
-      };
-    }
-
     const timeoutMs = cfg?.timeout_ms ?? 45_000;
+    const resolved = !cfg?.command && runtime.supportsInProcess
+      ? undefined
+      : resolveAdapterCommand(cfg?.command, ['septum', 'septum-mcp'], diff.workspace_root, runtime);
 
     try {
       return await withEngineLock(diff.workspace_root, 'septum', async () => {
@@ -90,15 +83,15 @@ export const septumAdapter: VerifierAdapter = {
         const seenConsumers = new Set<string>();
         const limitations: string[] = ['static_source_imports_only'];
 
-        const serveArgs = [...resolved.prefixArgs, 'serve'];
-        const payload = await runtime.withMcpSession(
-          resolved.bin,
-          serveArgs,
-          { cwd: diff.workspace_root, timeoutMs, signal },
-          async (session) => {
+        const runSeptumAudit = async (session: import('./types').McpSession) => {
             // Tier 1: O(1) authoritative boundary audit covering 100% of changed/workspace files.
-            // Use 'working_tree' for local edits and 'all' for committed diffs or unborn initial repos.
-            const scope = diff.candidate === 'working-tree' && !diff.unborn_head ? 'working_tree' : 'all';
+            // Use 'staged' for index diffs, 'working_tree' for local edits, and 'all' for committed diffs or unborn repos.
+            const scope =
+              diff.candidate === 'staged' && !diff.unborn_head
+                ? 'staged'
+                : diff.candidate === 'working-tree' && !diff.unborn_head
+                  ? 'working_tree'
+                  : 'all';
             const boundaryRes = await session.callTool('septum_boundary', {
               workspace_path: diff.workspace_root,
               scope,
@@ -210,8 +203,32 @@ export const septumAdapter: VerifierAdapter = {
               }
             }
             return { errorText: undefined, boundary, impacts, partialImpactFailures };
-          },
-        );
+        };
+
+        let payload: Awaited<ReturnType<typeof runSeptumAudit>> | undefined;
+        if (!cfg?.command && runtime.supportsInProcess) {
+          const inProc = await runSeptumInProcessSession(diff.workspace_root, { timeoutMs, signal }, runSeptumAudit);
+          if (inProc.handled) payload = inProc.value;
+        }
+        if (!payload) {
+          const cmd = resolved ?? resolveAdapterCommand(cfg?.command, ['septum', 'septum-mcp'], diff.workspace_root, runtime);
+          if (!cmd) {
+            return {
+              engine: 'septum',
+              status: 'SKIPPED',
+              duration_ms: Date.now() - started,
+              findings: [],
+              limitations: ['septum executable not found in workspace or PATH'],
+            };
+          }
+          const serveArgs = [...cmd.prefixArgs, 'serve'];
+          payload = await runtime.withMcpSession(
+            cmd.bin,
+            serveArgs,
+            { cwd: diff.workspace_root, timeoutMs, signal },
+            runSeptumAudit,
+          );
+        }
 
         if (payload.errorText) {
           return mapMcpErrorToLayer('septum', payload.errorText, started, limitations);
@@ -279,6 +296,34 @@ export const septumAdapter: VerifierAdapter = {
         }
 
         if (boundaryStatus === 'unknown') {
+          if (newViolations.length === 0) {
+            const rawMsg = typeof boundary.message === 'string' && boundary.message.trim()
+              ? boundary.message.trim()
+              : 'Septum boundary resolution is incomplete.';
+            const issues = Array.isArray(boundary.resolution_issues) ? boundary.resolution_issues : [];
+            const issueSample = issues
+              .slice(0, 3)
+              .map((iss) => {
+                const rec = (iss && typeof iss === 'object' ? iss : {}) as Record<string, unknown>;
+                const src = (rec.source && typeof rec.source === 'object' ? rec.source : {}) as Record<string, unknown>;
+                const file = typeof src.file === 'string' ? src.file : typeof rec.file === 'string' ? rec.file : '';
+                const target = typeof src.target === 'string' ? src.target : typeof rec.target === 'string' ? rec.target : '';
+                const reason = typeof rec.reason === 'string' ? rec.reason : '';
+                return [file, target, reason].filter(Boolean).join(':');
+              })
+              .filter(Boolean)
+              .join('; ');
+            findings.push({
+              id: 'septum:unknown:resolution',
+              engine: 'septum',
+              severity: 'warning',
+              code: 'ENGINE_EXECUTION_FAILED',
+              title: rawMsg,
+              detail: issueSample ? `${rawMsg} (${issueSample})` : rawMsg,
+              remediation:
+                "Resolve the unresolved/unsupported imports or waive 'septum:unknown:resolution' / 'engine:unknown:septum' if intentional.",
+            });
+          }
           return {
             engine: 'septum',
             status: newViolations.length > 0 ? 'FAIL' : 'UNKNOWN',

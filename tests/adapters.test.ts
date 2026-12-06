@@ -4,6 +4,13 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openapiAdapter, prioritizeFilesByBlastRadius, septumAdapter, strataAdapter, type AdapterRuntime } from '../src/core/adapters';
+import { closePooledMcpSessions, createDefaultAdapterRuntime, getPooledMcpSessionCount } from '../src/core/adapters/mcp-stdio-client';
+import {
+  closeInProcessBridges,
+  getInProcessSessionCount,
+  runSeptumInProcessSession,
+  runStrataInProcessSession,
+} from '../src/core/adapters/in-process-bridge';
 import { extractRelativeRefPaths } from '../src/core/adapters/openapi';
 import { evaluateSpectorLayer, normalizeSpectorEvidence } from '../src/core/adapters/spector';
 import type { GitDiffSnapshot } from '../src/core/git-diff';
@@ -651,5 +658,207 @@ components:
     expect(res.status).toBe('FAIL');
     expect(diffedTargetSpec).toBe('target/services/api/openapi.yml');
     expect(res.findings[0]?.code).toBe('API_BREAKING_CHANGE');
+  });
+
+  test('septumAdapter skips non-backend diffs and forwards scope=staged when candidate=staged', async () => {
+    const dir = createTempDir();
+    mkdirSync(join(dir, '.septum'), { recursive: true });
+    writeFileSync(join(dir, '.septum/septum.db'), '');
+
+    const nonCodeDiff = makeDiff(dir, {
+      changed_files: [
+        { path: '.gitignore', status: 'M', added_lines: 1, removed_lines: 0 },
+        { path: '.agents/hooks.json', status: 'A', added_lines: 10, removed_lines: 0 },
+      ],
+      buckets: {
+        ui_files: [],
+        js_ts_files: [],
+        backend_files: [],
+        openapi_files: [],
+        test_files: [],
+        config_files: [],
+      },
+    });
+    expect(septumAdapter.shouldRun(nonCodeDiff)).toBe(false);
+
+    let capturedScope: unknown;
+    const stagedDiff = makeDiff(dir, { candidate: 'staged' });
+    const runtime: AdapterRuntime = {
+      resolveBinary: () => '/usr/local/bin/septum',
+      runCommand: async () => ({ exit_code: 0, stdout: '', stderr: '' }),
+      withMcpSession: async (_cmd, _args, _opts, fn) =>
+        fn({
+          callTool: async (_name, args) => {
+            capturedScope = args.scope;
+            return {
+              text: JSON.stringify({
+                status: 'unknown',
+                message: 'Unresolved import',
+                resolution_issues: [{ source: { file: 'src/app.ts', target: 'node:test' }, reason: 'package_not_declared' }],
+              }),
+            };
+          },
+        }),
+    };
+
+    const res = await septumAdapter.execute({ diff: stagedDiff, runtime, mode: 'verify' });
+    expect(capturedScope).toBe('staged');
+    expect(res.status).toBe('UNKNOWN');
+    expect(res.findings[0]?.id).toBe('septum:unknown:resolution');
+    expect(res.findings[0]?.detail).toContain('node:test');
+  });
+
+  test('strataAdapter skips CSS from component_tree, maps monorepo urlPath+workspacePath, filters low-conf clones, and reports failing file', async () => {
+    const dir = createTempDir();
+    const diff = makeDiff(dir, {
+      changed_files: [
+        { path: 'web/app/assets/main.css', status: 'M', added_lines: 2, removed_lines: 0 },
+        { path: 'web/app/pages/baca.vue', status: 'M', added_lines: 3, removed_lines: 1 },
+        { path: 'web/app/components/Bad.vue', status: 'M', added_lines: 1, removed_lines: 0 },
+      ],
+      buckets: {
+        ui_files: ['web/app/assets/main.css', 'web/app/pages/baca.vue', 'web/app/components/Bad.vue'],
+        js_ts_files: ['web/app/pages/baca.vue', 'web/app/components/Bad.vue'],
+        backend_files: [],
+        openapi_files: [],
+        test_files: [],
+        config_files: [],
+      },
+    });
+
+    const treeQueriedFiles: string[] = [];
+    const runtime: AdapterRuntime = {
+      resolveBinary: () => '/usr/local/bin/strata',
+      runCommand: async () => ({ exit_code: 0, stdout: '', stderr: '' }),
+      withMcpSession: async (_cmd, _args, _opts, fn) =>
+        fn({
+          callTool: async (name, args) => {
+            if (name === 'map_workspace' && args.view === 'overview') {
+              return { text: JSON.stringify({ workspaceRevision: 'rev:3:ok', data: {} }) };
+            }
+            if (name === 'map_workspace' && args.view === 'health') {
+              return {
+                text: JSON.stringify({
+                  data: {
+                    duplicateCandidates: [
+                      {
+                        relPath: 'app/pages/baca.vue',
+                        duplicateRelPath: 'app/pages/login.vue',
+                        confidence: 'medium',
+                        verifiedSimilarSymbols: [],
+                      },
+                    ],
+                  },
+                }),
+              };
+            }
+            if (name === 'map_workspace' && args.view === 'routes') {
+              return {
+                text: JSON.stringify({
+                  data: {
+                    routes: [{ relPath: 'app/pages/baca.vue', workspacePath: 'web/app/pages/baca.vue', urlPath: '/baca' }],
+                  },
+                }),
+              };
+            }
+            if (name === 'map_workspace' && args.view === 'flows') {
+              return { text: JSON.stringify({ data: { flows: [] } }) };
+            }
+            if (name === 'query_graph' && args.query === 'component_tree') {
+              const targetFile = (args.target as { file: string }).file;
+              treeQueriedFiles.push(targetFile);
+              if (targetFile === 'web/app/components/Bad.vue') {
+                return { isError: true, text: '[NOT_FOUND] Indexed file not found: "web/app/components/Bad.vue"' };
+              }
+              return { text: JSON.stringify({ data: { nodes: [] } }) };
+            }
+            return { text: '{}' };
+          },
+        }),
+    };
+
+    const res = await strataAdapter.execute({ diff, runtime, mode: 'verify' });
+    expect(treeQueriedFiles).not.toContain('web/app/assets/main.css');
+    expect(treeQueriedFiles).toContain('web/app/components/Bad.vue');
+    expect(res.metadata?.affected_routes).toEqual(['/baca']);
+    expect(res.metadata?.clones).toEqual([]);
+    const errFinding = res.findings.find((f) => f.code === 'ENGINE_EXECUTION_FAILED');
+    expect(errFinding?.file).toBe('web/app/components/Bad.vue');
+    expect(errFinding?.detail).toContain('Indexed file not found');
+  });
+
+  test('createDefaultAdapterRuntime reuses warm pooled MCP sessions across calls and closes cleanly', async () => {
+    const dir = createTempDir();
+    const runtime = createDefaultAdapterRuntime({ poolSessions: true, sessionIdleTtlMs: 30_000 });
+    const echoScript = `
+      const readline = require('node:readline');
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        const req = JSON.parse(line);
+        if (req.method === 'initialize') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'mock', version: '1' } } }) + '\\n');
+        } else if (req.method === 'tools/call') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: String(process.pid) }] } }) + '\\n');
+        }
+      });
+    `;
+
+    try {
+      const pid1 = await runtime.withMcpSession(process.execPath, ['-e', echoScript], { cwd: dir }, async (s) => {
+        const res = await s.callTool('ping', {});
+        return res.text;
+      });
+      expect(getPooledMcpSessionCount()).toBe(1);
+
+      const pid2 = await runtime.withMcpSession(process.execPath, ['-e', echoScript], { cwd: dir }, async (s) => {
+        const res = await s.callTool('ping', {});
+        return res.text;
+      });
+      expect(pid2).toBe(pid1);
+      expect(getPooledMcpSessionCount()).toBe(1);
+    } finally {
+      await closePooledMcpSessions();
+    }
+    expect(getPooledMcpSessionCount()).toBe(0);
+  });
+
+  test('in-process bridge executes strata and septum tools over InMemoryTransport and respects VERITY_DISABLE_INPROCESS', async () => {
+    const dir = createTempDir();
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'verity-inproc-app', version: '1.0.0' }));
+    writeFileSync(join(dir, 'src', 'index.ts'), 'export function ping() { return 1; }\n');
+
+    try {
+      const strataRes = await runStrataInProcessSession(dir, { timeoutMs: 15_000 }, async (session) => {
+        return await session.callTool('map_workspace', { root: dir, view: 'overview', format: 'json' });
+      });
+      expect(strataRes.handled).toBe(true);
+      if (strataRes.handled) {
+        expect(strataRes.value.isError).toBe(false);
+        expect(strataRes.value.text).toContain('overview');
+      }
+
+      const septumRes = await runSeptumInProcessSession(dir, { timeoutMs: 15_000 }, async (session) => {
+        return await session.callTool('septum_map', { workspace_path: dir, action: 'catalog', format: 'json' });
+      });
+      expect(septumRes.handled).toBe(true);
+      expect(getInProcessSessionCount()).toBe(2);
+
+      const prevEnv = process.env.VERITY_DISABLE_INPROCESS;
+      process.env.VERITY_DISABLE_INPROCESS = '1';
+      try {
+        const disabledStrata = await runStrataInProcessSession(dir, {}, async () => 'x');
+        const disabledSeptum = await runSeptumInProcessSession(dir, {}, async () => 'x');
+        expect(disabledStrata.handled).toBe(false);
+        expect(disabledSeptum.handled).toBe(false);
+      } finally {
+        if (prevEnv === undefined) delete process.env.VERITY_DISABLE_INPROCESS;
+        else process.env.VERITY_DISABLE_INPROCESS = prevEnv;
+      }
+    } finally {
+      await closeInProcessBridges();
+    }
+    expect(getInProcessSessionCount()).toBe(0);
   });
 });
