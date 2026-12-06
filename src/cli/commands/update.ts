@@ -48,12 +48,15 @@ export interface VerityUpdateReport {
   engines?: EngineUpdateEntry[];
 }
 
+import type { AdapterRuntime } from '../../core/adapters/types';
+
 export interface VerityUpdateDeps {
   execPath?: string;
   entryPath?: string;
   fetchFn?: typeof fetch;
   runCommandFn?: (bin: string, args: string[]) => { status: number; stdout?: string; stderr?: string };
   probeVersionFn?: (bin: string, prefixArgs?: string[]) => string | null;
+  runtime?: AdapterRuntime;
 }
 
 interface NpmPackageMetadata {
@@ -240,6 +243,7 @@ export async function executeVerityUpdate(
     const workspaceRoot = options.rootDir ?? process.cwd();
     const readiness = inspectEngineReadiness({
       workspaceRoot,
+      runtime: deps.runtime,
       probeVersions: true,
       probeVersionFn: deps.probeVersionFn,
     });

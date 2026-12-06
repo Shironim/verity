@@ -82,9 +82,18 @@ describe('verity engine compatibility & update orchestration', () => {
       });
     }) as typeof fetch;
 
+    const mockRuntime = {
+      resolveBinary: (cands: string[]) => (cands.includes('septum') ? '/usr/local/bin/septum' : undefined),
+      runCommand: async () => ({ exit_code: 0, stdout: '', stderr: '' }),
+      withMcpSession: async () => {
+        throw new Error('unused');
+      },
+    };
+
     const report = await executeVerityUpdate(
       { engines: true, check: false, rootDir: process.cwd() },
       {
+        runtime: mockRuntime,
         fetchFn: mockFetch,
         probeVersionFn: (bin) => (bin.includes('septum') ? '0.6.0' : '9.9.9'),
         runCommandFn: (bin, args) => {
@@ -95,11 +104,9 @@ describe('verity engine compatibility & update orchestration', () => {
     );
 
     const septumEntry = report.engines?.find((e) => e.engine === 'septum');
-    if (septumEntry && septumEntry.status !== 'skipped_missing') {
-      expect(septumEntry.status).toBe('updated');
-      expect(septumEntry.target_version).toBe('0.7.0');
-      expect(calls.some((c) => c.args[0] === 'update' && c.args[1] === '0.7.0')).toBe(true);
-    }
+    expect(septumEntry?.status).toBe('updated');
+    expect(septumEntry?.target_version).toBe('0.7.0');
+    expect(calls.some((c) => c.args[0] === 'update' && c.args[1] === '0.7.0')).toBe(true);
   });
 
   it('verity init installs missing engines from standalone repo and falls back when old engine lacks update command', async () => {
@@ -144,28 +151,41 @@ describe('verity engine compatibility & update orchestration', () => {
       });
     }) as typeof fetch;
 
-    const changed = await promptAndProvisionEngines(process.cwd(), readiness, {
-      askFn: async () => 'y',
-      logFn: () => {},
-      updateDeps: {
-        fetchFn: mockFetch,
-        probeVersionFn: (bin) => (bin.includes('strata') ? '0.13.0' : '9.9.9'),
-        runCommandFn: (bin, args) => {
-          calls.push({ bin, args });
-          // Simulate old strata binary that does not have `update` subcommand
-          if (bin.includes('strata') && args[0] === 'update') {
-            return { status: 1, stderr: 'Unknown command: "update"' };
-          }
-          return { status: 0 };
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'verity-provision-'));
+    try {
+      const changed = await promptAndProvisionEngines(tmpDir, readiness, {
+        askFn: async () => 'y',
+        logFn: () => {},
+        recheckReadinessFn: () => [],
+        updateDeps: {
+          runtime: {
+            resolveBinary: (cands) => (cands.includes('strata') ? '/home/user/.local/bin/strata' : undefined),
+            runCommand: async () => ({ exit_code: 0, stdout: '', stderr: '' }),
+            withMcpSession: async () => {
+              throw new Error('unused');
+            },
+          },
+          fetchFn: mockFetch,
+          probeVersionFn: (bin) => (bin.includes('strata') ? '0.13.0' : '9.9.9'),
+          runCommandFn: (bin, args) => {
+            calls.push({ bin, args });
+            // Simulate old strata binary that does not have `update` subcommand
+            if (bin.includes('strata') && args[0] === 'update') {
+              return { status: 1, stderr: 'Unknown command: "update"' };
+            }
+            return { status: 0 };
+          },
         },
-      },
-    });
+      });
 
-    expect(changed).toBe(true);
-    // Installed missing spector via standalone script
-    expect(calls.some((c) => (c.bin === 'bash' || c.bin === 'powershell') && c.args.join(' ').includes('spector'))).toBe(true);
-    // Fallback to standalone script for outdated strata after `strata update` failed
-    expect(calls.some((c) => (c.bin === 'bash' || c.bin === 'powershell') && c.args.join(' ').includes('strata-mcp'))).toBe(true);
+      expect(changed).toBe(true);
+      // Installed missing spector via standalone script
+      expect(calls.some((c) => (c.bin === 'bash' || c.bin === 'powershell') && c.args.join(' ').includes('spector'))).toBe(true);
+      // Fallback to standalone script for outdated strata after `strata update` failed
+      expect(calls.some((c) => (c.bin === 'bash' || c.bin === 'powershell') && c.args.join(' ').includes('strata-mcp'))).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it('supports multi-harness selection, Antigravity global hooks/MCP notice, and Fase 3 workspace init', async () => {
