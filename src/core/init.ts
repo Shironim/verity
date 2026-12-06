@@ -123,19 +123,42 @@ function writeFileIfAbsent(path: string, content: string): boolean {
   }
 }
 
-function templatesDirectory(): string {
+declare const VERITY_EMBEDDED_INSTRUCTIONS_MD: string | undefined;
+declare const VERITY_EMBEDDED_SKILL_MD: string | undefined;
+
+function tryTemplatesDirectory(): string | null {
   const candidates = [
     resolve(import.meta.dir, '../../templates'),
     resolve(import.meta.dir, '../templates'),
     resolve(import.meta.dir, '../../../templates'),
   ];
-  const found = candidates.find(
-    (candidate) =>
-      existsSync(join(candidate, 'instructions.md')) &&
-      existsSync(join(candidate, 'skills/use-verity/SKILL.md')),
+  return (
+    candidates.find(
+      (candidate) =>
+        existsSync(join(candidate, 'instructions.md')) &&
+        existsSync(join(candidate, 'skills/use-verity/SKILL.md')),
+    ) ?? null
   );
-  if (!found) throw new Error('Verity templates are missing from the package.');
-  return found;
+}
+
+function loadInitTemplates(): { instructions: string; skill: string } {
+  const diskDir = tryTemplatesDirectory();
+  if (diskDir) {
+    return {
+      instructions: readFileSync(join(diskDir, 'instructions.md'), 'utf8'),
+      skill: readFileSync(join(diskDir, 'skills/use-verity/SKILL.md'), 'utf8'),
+    };
+  }
+  if (
+    typeof VERITY_EMBEDDED_INSTRUCTIONS_MD === 'string' &&
+    typeof VERITY_EMBEDDED_SKILL_MD === 'string'
+  ) {
+    return {
+      instructions: VERITY_EMBEDDED_INSTRUCTIONS_MD,
+      skill: VERITY_EMBEDDED_SKILL_MD,
+    };
+  }
+  throw new Error('Verity templates are missing from the package.');
 }
 
 function isGitIgnored(rootDir: string, targetPath: string): boolean {
@@ -319,7 +342,7 @@ export async function initializeWorkspace(options: InitOptions = {}): Promise<In
   const rootDir = resolve(options.cwd || process.cwd());
   assertNoSymlink(rootDir);
   if (!lstatSync(rootDir).isDirectory()) throw new Error(`Initialization target is not a directory: ${rootDir}`);
-  const templatesDir = templatesDirectory();
+  const loadedTemplates = loadInitTemplates();
 
   const verityDir = join(rootDir, '.verity');
   const verityDirCreated = ensureDirectory(verityDir);
@@ -340,8 +363,8 @@ export async function initializeWorkspace(options: InitOptions = {}): Promise<In
     }
   }
 
-  const templateInstructions = readFileSync(join(templatesDir, 'instructions.md'), 'utf8');
-  const skillTemplateContent = readFileSync(join(templatesDir, 'skills/use-verity/SKILL.md'), 'utf8');
+  const templateInstructions = loadedTemplates.instructions;
+  const skillTemplateContent = loadedTemplates.skill;
   const touchedInstructionFiles = new Set<string>();
   const skillDirectories: string[] = [];
   const mcpConfigPaths: string[] = [];
