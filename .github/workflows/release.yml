@@ -71,21 +71,44 @@ jobs:
             exit 1
           fi
 
-      - name: Build and pack release tarball
+      - name: Build and pack release binaries & tarball
         run: |
           bun run build
+          bun run compile:all
+          chmod +x install.sh
+          ./dist/verity-linux-x64 --version
+          TMP_SMOKE="$(mktemp -d)"
+          trap 'rm -rf "$TMP_SMOKE"' EXIT
+          git -C "$TMP_SMOKE" init
+          git -C "$TMP_SMOKE" config user.email "ci@example.com"
+          git -C "$TMP_SMOKE" config user.name "CI"
+          printf 'export const ok = true;\n' > "$TMP_SMOKE/index.ts"
+          git -C "$TMP_SMOKE" add .
+          git -C "$TMP_SMOKE" commit -m "init"
+          printf 'export const ok = false;\n' > "$TMP_SMOKE/index.ts"
+          ./dist/verity-linux-x64 init --agent antigravity --path "$TMP_SMOKE" --json
+          ./dist/verity-linux-x64 verify --base HEAD --root "$TMP_SMOKE" --json
+          ./dist/verity-linux-x64 dossier --root "$TMP_SMOKE"
           mkdir -p release-assets
+          cp dist/verity-linux-x64 dist/verity-linux-arm64 dist/verity-darwin-x64 dist/verity-darwin-arm64 dist/verity-windows-x64.exe release-assets/
           npm pack --pack-destination release-assets
           cd release-assets
-          sha256sum *.tgz > checksums.txt
+          sha256sum verity-* *.tgz > checksums.txt
           cat checksums.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            release-assets/verity-linux-x64
+            release-assets/verity-linux-arm64
+            release-assets/verity-darwin-x64
+            release-assets/verity-darwin-arm64
+            release-assets/verity-windows-x64.exe
             release-assets/*.tgz
             release-assets/checksums.txt
+            install.sh
+            install.ps1
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
