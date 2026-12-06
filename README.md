@@ -16,18 +16,37 @@ Specialist MCP servers inspect their own layer well, but regressions slip throug
 
 For module contracts and bounds, see [docs/feature/README.md](docs/feature/README.md).
 
-## Prerequisites & Quickstart
+## Installation & Quickstart
 
-Requires **Bun `>= 1.4.0`** (or a compiled standalone binary on Linux, macOS, or Windows).
+### Option 1: Standalone Binary (Recommended)
+
+Precompiled single binaries require no Bun or Node.js runtime and verify SHA-256 checksums (`checksums.txt`) during installation:
+
+**Linux & macOS:**
 
 ```sh
-bun install
-bun run build
-bun run typecheck
-bun test
+curl -fsSL https://raw.githubusercontent.com/Shironim/verity/master/install.sh | bash
 ```
 
-Initialize and verify any Git repository (including a brand-new repo before its first commit):
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/Shironim/verity/master/install.ps1 | iex
+```
+
+*(Binaries for `linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`, and `windows-x64.exe` are published on [GitHub Releases](https://github.com/Shironim/verity/releases).)*
+
+### Option 2: Via Bun or npm
+
+Requires **Bun `>= 1.4.0`**:
+
+```sh
+bun add -g @dimassetoid/verity
+# or
+npm install -g @dimassetoid/verity
+```
+
+Or initialize and verify any Git repository (including a brand-new repo before its first commit):
 
 ```sh
 verity init --agent antigravity
