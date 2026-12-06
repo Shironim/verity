@@ -8,7 +8,7 @@ Implemented in [git-diff.ts](../../src/core/git-diff.ts):
 
 1. **Ref Validation & Clean Git Env:** `validateRefName` rejects empty, flag-like (`-*`), NUL-containing, or >255-char refs. `cleanGitEnv` strips `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, and object-dir overrides before invoking `git --literal-pathspecs`.
 2. **Unborn `HEAD` Support (0-Commit Repos):** When `baseRef === 'HEAD'` on a freshly initialized repository with no commits yet, `collectGitDiff` falls back to Git's canonical `EMPTY_TREE_SHA` (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`) and sets `unborn_head: true`. All staged and untracked files are classified as `status: 'A'`.
-3. **Metadata-Only Diff (No Unified Patch Buffering):** Runs `git diff --name-status -z`, `--numstat -z`, `--raw -z`, and (when `candidate === 'working-tree'`) `git ls-files --others --exclude-standard -z` scoped to `workspaceRoot`. Avoiding `--unified` prevents large monorepo diffs or lockfiles from hitting stdout buffer caps. Paths inside `.verity/`, `.septum/`, and `.strata/` are excluded.
+3. **Metadata-Only Diff (No Unified Patch Buffering):** Runs `git diff --name-status -z`, `--numstat -z`, `--raw -z`, and (when `candidate === 'working-tree'`) `git ls-files --others --exclude-standard -z` scoped to `workspaceRoot` (`MAX_GIT_STDOUT_BYTES = 32 MiB`). Avoiding `--unified` prevents large monorepo diffs or lockfiles from hitting stdout buffer caps. Paths inside `.verity/`, `.septum/`, and `.strata/` are excluded.
 4. **Deterministic Fingerprinting:** Non-deleted working-tree files (up to 5 MiB per file, hashed in batches of 16 via `readBoundedWorkspaceFile`) are combined with `base_sha`, `candidate`, and `sha256(raw_diff)` into a 64-hex `diff_fingerprint`.
 5. **Single-Blob Commit Reads (`readGitFileAtCommit`):** Reads individual blobs via `git show <sha>:<repoRelPath>` without checking out a full Git worktree, used by `openapiAdapter` for `$ref`-scoped extraction.
 
@@ -29,6 +29,7 @@ Implemented in [git-diff.ts](../../src/core/git-diff.ts):
 
 Implemented in [invariants.ts](../../src/core/invariants.ts):
 
-- Loaded via `readBoundedWorkspaceFile` (max 128 KiB, symlink-rejected) and parsed with strict YAML (`uniqueKeys: true`, `maxAliasCount: 20`).
-- Each entry requires unique `id`, non-empty `paths` globs (`**`, `*`, `?`), `rule`, `severity` (`blocking` or `warning`, default `warning`), and optional `required_engines` (`string[]`).
-- **Gate Enforcement:** If a `blocking` invariant matches changed files and any engine listed in `required_engines` is missing or `SKIPPED`, `evaluateStackedGate` adds that engine to `unknown_engines` and escalates the gate to `BLOCK` (`verification: 'UNKNOWN'`).
+- Loaded via `readBoundedWorkspaceFile` (max 128 KiB, symlink-rejected) and parsed with strict YAML (`uniqueKeys: true`, `maxAliasCount: 20`). Supports top-level `exempt_paths`, `invariants`, and `auto_waivers`.
+- Each invariant entry requires unique `id`, non-empty `paths` globs (`**`, `*`, `?`), optional `co_change_paths`, `rule`, `severity` (`blocking` or `warning`, default `warning`), `required_engines` (`string[]`), `require_checks`, and `require_spector`.
+- Each `auto_waivers` entry requires unique `id`, `finding_id` glob (matched via `globToRegExp`), and `reason`, plus optional `engine`, `detail_pattern` (case-insensitive substring match against `title` + `detail`), and `paths` globs (matched against `finding.file` or changed paths).
+- **Gate Enforcement:** If a `blocking` invariant matches changed files and any engine listed in `required_engines` is missing or `SKIPPED`, `evaluateStackedGate` adds that engine to `unknown_engines` and escalates the gate to `BLOCK` (`verification: 'UNKNOWN'`). Matching `auto_waivers` rules automatically waive known-safe findings or `UNKNOWN` engine layers while recording synthetic waivers in `gate.waived_findings`.

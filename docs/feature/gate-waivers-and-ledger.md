@@ -6,11 +6,13 @@ Verity separates advisory gate evaluation (`evaluateStackedGate`) from atomic ev
 
 Implemented in [policy.ts](../../src/core/verification/policy.ts):
 
-- **Waiver Matching:** Waivers only suppress `blocking` findings when **both** `waiver.finding_id === finding.id` and `waiver.diff_fingerprint === input.diff_fingerprint`.
+- **Waiver Matching (`waivers` & `auto_waivers`):**
+  - Explicit waivers only suppress `blocking` findings or `UNKNOWN` layers (`engine:unknown:<engine>` or all layer findings) when **both** `waiver.finding_id === finding.id` and `waiver.diff_fingerprint === input.diff_fingerprint`.
+  - Rule-based `auto_waivers` from `.verity/invariants.yml` (`matchesAutoWaiver`) match `finding_id` globs (plus optional `engine`, `detail_pattern`, and `paths`) against `blocking` findings and `UNKNOWN` layers, recording deterministic audit-trail entries (`id: 'auto-waiver:<rule.id>'`, `reviewer: 'invariants.yml:auto_waivers'`) in `gate.waived_findings`.
 - **Layer Verdict Aggregation:**
   - `SKIPPED` $\rightarrow$ recorded in `skipped_engines`.
-  - `UNKNOWN` $\rightarrow$ recorded in `unknown_engines`.
-  - `FAIL` $\rightarrow$ recorded in `failed_engines` unless every blocking finding in that layer has a matching fingerprint-bound waiver.
+  - `UNKNOWN` $\rightarrow$ recorded in `unknown_engines` unless waived by `engine:unknown:<engine>` or every finding in the layer matches an explicit or `auto_waivers` rule. Waived `UNKNOWN` engines count as executed active engines rather than falling into `UNVERIFIED`.
+  - `FAIL` $\rightarrow$ recorded in `failed_engines` unless every blocking finding in that layer has a matching explicit or `auto_waivers` waiver.
 - **Invariant Escalation:** Any `blocking` invariant in `matched_invariants` whose `required_engines` includes a missing or `SKIPPED` engine adds that engine to `unknown_engines` and emits an `INVARIANT_MATCHED` warning.
 - **Engine Readiness Warnings & `UNVERIFIED` Protection:**
   - Relevant engines reported as `missing` or `needs_init` by `inspectEngineReadiness` emit `ENGINE_NOT_INSTALLED` / `ENGINE_NOT_INDEXED` warnings with OS-appropriate copy-paste install/init commands.

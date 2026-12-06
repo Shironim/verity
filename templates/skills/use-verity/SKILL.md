@@ -1,7 +1,8 @@
 ---
 name: use-verity
-description: Use when running Verity MCP tools (verity_plan, verity_verify, verity_record_evidence, verity_dossier) or CLI commands (verity plan, verify, record, dossier) to verify git diffs across septum, strata, openapi-mcp, spector, command checks, and JUnit runners.
+description: Use when running Verity MCP tools (verity_plan, verity_verify, verity_record_evidence, verity_dossier) or CLI commands (verity plan, verify, record, dossier, hook, stats, update) to verify git diffs across septum, strata, openapi-mcp, spector, command checks, and JUnit runners.
 ---
+<!-- managed-marker: verity-skill-v2 -->
 
 # Using Verity (Diff-First Verification Loop)
 
@@ -14,7 +15,9 @@ Verity requires **zero mandatory `.md` contracts**. It starts from `git diff`, c
 
 ## 2. Diff-First Verification (`verity_verify` / `verity verify`)
 
-- Run after editing (`base: "HEAD"`, `candidate: "working-tree"`, or an explicit commit range `candidate: "<sha>"`).
+- Run after editing (`base: "HEAD"`, `candidate: "working-tree"`, `candidate: "staged"`, or an explicit commit ref `<sha>`).
+- Pass `verbosity: "summary"` (or CLI `--summary --json`) on large UI diffs or multi-commit (`atomic-commit`) batches to get a lean payload (`run_id`, `diff_fingerprint`, `gate`, `layers` summary, `ui_plan`). Default `verbosity: "compact"` caps `related_files` and `ui_plan[].source_files` at 5 items per entry; use `verbosity: "full"` when complete lists are required.
+- **Atomic-commit staged batching:** When splitting a dirty working tree into multiple commits, stage each commit batch explicitly (`git add <paths>`), run `verity_verify({ candidate: "staged", verbosity: "summary" })`, and commit. `verity hook verify-gate` automatically evaluates the `staged` index on `git commit` commands (when staged changes exist and `-a`/`--all` is not used) so remaining unstaged files in `working-tree` do not trigger false `STALE_VERIFICATION_RUN` blocks.
 - **Fail-closed gate semantics:**
   - `ALLOW` (`PASS`, CLI exit `0`): zero unwaived blocking findings, zero failed/unknown engines, at least one active engine ran (or diff is empty), all blocking invariants satisfied.
   - `BLOCK` (`FAIL`, CLI exit `1`): unwaived `blocking` findings or failed required checks/tests.
@@ -28,12 +31,14 @@ Verity requires **zero mandatory `.md` contracts**. It starts from `git diff`, c
 ## 3. Live UI Verification & Waivers (`verity_record_evidence` / `verity record`)
 
 - If `ui_plan` lists affected routes:
-  1. Open each target route via Spector MCP (`spector_tabs` $\rightarrow$ `spector_diagnose` $\rightarrow$ `spector_capture_screenshot`).
-  2. Attach results via `verity_record_evidence` with `runId` and `spector: { route, status, source_files, console_errors, failed_requests, layout_issues, a11y_issues, screenshot_paths }`. Set `.verity/config.json` `engines.spector.required_for_ui: true` to make pending UI routes blocking.
+  1. Open each target route via Spector MCP (`spector_tabs` -> `spector_diagnose` -> `spector_capture_screenshot`).
+  2. Attach results via `verity_record_evidence` with `runId` and `spector: { route, status, source_files, console_errors, failed_requests, layout_issues, a11y_issues, screenshot_paths }`. Set `.verity/config.json` `engines.spector.required_for_ui: true` (or `require_spector: true` on critical `.verity/invariants.yml` paths) to make pending UI routes blocking.
 - For intentional breaking changes, record an explicit waiver via `verity_record_evidence` (`waiver: { finding_id, reason, reviewer }`) or `verity record --run-id <uuid> --finding-id <id> --reason <text> --reviewer <name>`.
+- For recurring known-safe framework patterns, configure rule-based `auto_waivers` in `.verity/invariants.yml` (`id`, `finding_id` glob, `reason`, optional `engine`, `detail_pattern`, `paths`)—matched findings/unknowns are waived automatically and recorded in `gate.waived_findings`.
 - **Fingerprint lock:** Any workspace edit after `verity_verify` invalidates `diff_fingerprint` (`DIFF_FINGERPRINT_MISMATCH`); re-run `verity_verify` before attaching evidence or waivers.
 
 ## 4. Human Review Dossier (`verity_dossier` / `verity dossier`)
 
 - Call `verity_dossier` (`format: "markdown"`) or run `verity dossier` (Markdown by default, `--json` for JSON) for a concise PR/review summary.
-- Check for `STALE: workspace changed after this run` (`stale: true`, CLI exit `2`); if stale, re-run `verity_verify` before claiming `ALLOW`.
+- **CLI Maintenance & Hooks:** `verity init` scaffolds harness hooks, starter `.verity/invariants.yml`, and starter `.verity/config.json` checks (auto-detecting `typecheck`/`test`/`build` in root and common app subdirectories such as `web/`); `verity hook <pre-edit|verify-gate> [--staged]` enforces invariant triage and verified-commit gates; `verity stats` summarizes telemetry; `verity update` self-updates binaries and engine versions.
+- **Optional `.verity/invariants.yml` fields:** `exempt_paths`, `auto_waivers`, plus per-invariant `co_change_paths`, `required_engines`, `require_checks`, and `require_spector`.

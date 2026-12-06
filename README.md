@@ -53,25 +53,28 @@ Verity works out of the box with zero configuration and checks installed engine 
 | Command | Purpose | Exit Codes |
 | --- | --- | --- |
 | `verity plan [--files a,b] [--query "..."] [--root <dir>] [--json]` | Pre-edit triage: matched `.verity/invariants.yml`, clones, blast-radius consumers, and engine readiness. | `0` ok, `1` error |
-| `verity verify [--base HEAD] [--candidate working-tree] [--engines <list>] [--root <dir>] [--json]` | $O(1)$ diff-first verification across active engines, cross-engine drift correlation, and atomic `.verity/runs/<uuid>.json` write (auto-pruned ring buffer). | `0` `ALLOW`, `1` `FAIL`, `2` `UNKNOWN` / `UNVERIFIED` |
+| `verity verify [--base HEAD] [--candidate working-tree\|staged\|<sha>] [--engines <list>] [--root <dir>] [--summary] [--json]` | $O(1)$ diff-first verification across active engines, cross-engine drift correlation, and atomic `.verity/runs/<uuid>.json` write (auto-pruned ring buffer; `--summary` emits lean JSON). | `0` `ALLOW`, `1` `FAIL`, `2` `UNKNOWN` / `UNVERIFIED` |
 | `verity record --run-id <uuid> [--spector-file ... \| --spector-json ...] [--finding-id ... --reason ... --reviewer ...] [--root <dir>] [--json]` | Attach live `spector` UI evidence or a `diff_fingerprint`-bound waiver. | `0` `ALLOW`, `1` `FAIL`, `2` `UNKNOWN` / `UNVERIFIED` |
 | `verity dossier [--run-id <uuid>] [--root <dir>] [--json]` | Render the latest ($O(1)$ via `latest.json`) or specified verification dossier in Markdown or JSON. | `0` `ALLOW && !stale`, `1` `FAIL`, `2` `UNKNOWN` / `UNVERIFIED` / `stale` |
-| `verity init [--agent agents\|claude-code\|codex\|opencode\|antigravity] [-p, --path <dir>] [--json]` | Install `use-verity` skill, harness instructions, MCP config, `.verity/invariants.yml`, `.gitignore` rules, and report engine readiness. | `0` ok, `1` error |
-| `verity mcp` | Start the Verity MCP server over `stdio`. | — |
+| `verity init [--agent antigravity,claude-code,codex,opencode] [-p, --path <dir>] [--force] [--json]` | Install `use-verity` skill, harness instructions, MCP config, hooks (`pre-edit` / `verify-gate` / git `pre-commit`), `.verity/invariants.yml`, starter `.verity/config.json`, `.gitignore` rules, and report engine readiness. | `0` ok, `1` error |
+| `verity hook <pre-edit\|verify-gate> [--claude\|--codex\|--opencode\|--git] [--staged] [--file <path>] [--root <dir>]` | Run non-blocking pre-edit invariant hints or fail-closed verify-gate commit/stop enforcement (supports staged `atomic-commit` batching). | `0` allow, `1/2` block |
+| `verity stats [--root <dir>] [--days <N>] [--json]` | Show Verity telemetry, hook evaluations, run outcomes, and connected MCP engine stats. | `0` ok, `1` error |
+| `verity update [version] [--check] [--engines] [--all] [--latest] [--root <dir>] [--json]` | Self-update `verity` and/or check/update compatible ecosystem engines. | `0` ok, `1` error |
+| `verity mcp` | Start the Verity MCP server over `stdio` (uses in-process bridge for `septum`/`strata` when importable, or warm LRU MCP stdio session pool; override via `VERITY_DISABLE_INPROCESS=1`). | — |
 
 ## MCP Tools
 
 | Tool | Purpose |
 | --- | --- |
 | `verity_plan` | Pre-edit triage for target files or current diff (`{ rootDir?, files?, query? }`). |
-| `verity_verify` | Diff-first multi-engine verification and atomic run persistence (`{ rootDir?, base?, candidate?, engines? }`). |
+| `verity_verify` | Diff-first multi-engine verification and atomic run persistence (`{ rootDir?, base?, candidate?, engines?, verbosity?: 'summary' \| 'compact' \| 'full' }`). |
 | `verity_record_evidence` | Attach `spector` UI evidence or waivers bound to `diff_fingerprint` (`{ rootDir?, runId, spector?, waiver? }`). |
 | `verity_dossier` | Render the verification dossier in `markdown` or `json` (`{ rootDir?, runId?, format? }`). |
 
 ## Optional Configuration
 
-- **`.verity/invariants.yml`** — Path-glob invariants (`id`, `paths`, `rule`, `severity: blocking|warning`, `required_engines`). Max 128 KiB.
-- **`.verity/config.json`** — Optional `checks[]` (up to 16 command checks: `{ "id": "lint", "kind"?: "syntax"|"lint"|"typecheck"|"test"|"build"|"integration"|"security"|"custom", "command": ["..."], "required": true }`), `runner` (JUnit XML command containing `{junit_report}`), and `engines` overrides (`septum`, `strata`, `openapi` `enabled`/`command`/`timeout_ms`; `spector.enabled`, `spector.required_for_ui`). Max 256 KiB.
+- **`.verity/invariants.yml`** — Top-level `exempt_paths`, `auto_waivers` (`id`, `finding_id`, `reason`, optional `engine`, `detail_pattern`, `paths`), plus path-glob invariants (`id`, `paths`, `co_change_paths`, `rule`, `severity: blocking|warning`, `required_engines`, `require_checks`, `require_spector`). Max 128 KiB.
+- **`.verity/config.json`** — Optional `checks[]` (up to 16 command checks, auto-detected by `verity init` from root and app subdirectories like `web/`), `runner` (JUnit XML command containing `{junit_report}`), and `engines` overrides (`septum`, `strata`, `openapi` `enabled`/`command`/`timeout_ms`; `spector.enabled`, `spector.required_for_ui`, `spector.base_url`). Max 256 KiB.
 
 ## Development Scripts
 
