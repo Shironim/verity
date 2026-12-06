@@ -3,6 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { openapiAdapter, prioritizeFilesByBlastRadius, septumAdapter, strataAdapter, type AdapterRuntime } from '../src/core/adapters';
 import { closePooledMcpSessions, createDefaultAdapterRuntime, getPooledMcpSessionCount } from '../src/core/adapters/mcp-stdio-client';
 import {
@@ -829,27 +831,64 @@ components:
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'verity-inproc-app', version: '1.0.0' }));
     writeFileSync(join(dir, 'src', 'index.ts'), 'export function ping() { return 1; }\n');
 
+    const makeMockEngineServer = (toolName: string, payload: Record<string, unknown>) => {
+      const server = new Server({ name: toolName, version: '1.0.0' }, { capabilities: { tools: {} } });
+      server.setRequestHandler(ListToolsRequestSchema, async () => ({
+        tools: [{ name: toolName, description: 'mock', inputSchema: { type: 'object' } }],
+      }));
+      server.setRequestHandler(CallToolRequestSchema, async () => ({
+        content: [{ type: 'text', text: JSON.stringify(payload) }],
+      }));
+      return server;
+    };
+
+    const strataModule = async () => ({
+      AnalysisSupervisor: class {
+        async close() {}
+      },
+      createMcpServer: () => makeMockEngineServer('map_workspace', { view: 'overview', data: {} }),
+    });
+
+    const septumModule = async () => ({
+      WorkspaceManager: class {
+        async close() {}
+      },
+      createMcpServer: () => makeMockEngineServer('septum_map', { status: 'ok', domains: [] }),
+    });
+
     try {
-      const strataRes = await runStrataInProcessSession(dir, { timeoutMs: 15_000 }, async (session) => {
-        return await session.callTool('map_workspace', { root: dir, view: 'overview', format: 'json' });
-      });
+      const strataRes = await runStrataInProcessSession(
+        dir,
+        { timeoutMs: 15_000, loadModuleFn: strataModule },
+        async (session) => {
+          return await session.callTool('map_workspace', { root: dir, view: 'overview', format: 'json' });
+        },
+      );
       expect(strataRes.handled).toBe(true);
       if (strataRes.handled) {
         expect(strataRes.value.isError).toBe(false);
         expect(strataRes.value.text).toContain('overview');
       }
 
-      const septumRes = await runSeptumInProcessSession(dir, { timeoutMs: 15_000 }, async (session) => {
-        return await session.callTool('septum_map', { workspace_path: dir, action: 'catalog', format: 'json' });
-      });
+      const septumRes = await runSeptumInProcessSession(
+        dir,
+        { timeoutMs: 15_000, loadModuleFn: septumModule },
+        async (session) => {
+          return await session.callTool('septum_map', { workspace_path: dir, action: 'catalog', format: 'json' });
+        },
+      );
       expect(septumRes.handled).toBe(true);
+      if (septumRes.handled) {
+        expect(septumRes.value.isError).toBe(false);
+        expect(septumRes.value.text).toContain('domains');
+      }
       expect(getInProcessSessionCount()).toBe(2);
 
       const prevEnv = process.env.VERITY_DISABLE_INPROCESS;
       process.env.VERITY_DISABLE_INPROCESS = '1';
       try {
-        const disabledStrata = await runStrataInProcessSession(dir, {}, async () => 'x');
-        const disabledSeptum = await runSeptumInProcessSession(dir, {}, async () => 'x');
+        const disabledStrata = await runStrataInProcessSession(dir, { loadModuleFn: strataModule }, async () => 'x');
+        const disabledSeptum = await runSeptumInProcessSession(dir, { loadModuleFn: septumModule }, async () => 'x');
         expect(disabledStrata.handled).toBe(false);
         expect(disabledSeptum.handled).toBe(false);
       } finally {

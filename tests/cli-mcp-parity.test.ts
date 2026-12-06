@@ -51,6 +51,13 @@ describe('Init, CLI, and MCP server v2 parity', () => {
 
   test('CLI and MCP server execute plan -> verify -> record -> dossier cleanly', async () => {
     const dir = createGitProject();
+    mkdirSync(join(dir, '.verity'), { recursive: true });
+    writeFileSync(
+      join(dir, '.verity/config.json'),
+      JSON.stringify({
+        checks: [{ id: 'runtime-check', kind: 'custom', required: true, command: [process.execPath, '--version'] }],
+      }),
+    );
     writeFileSync(join(dir, 'src/Page.vue'), '<template><div>Hi</div></template>\n');
 
     // Run CLI verify
@@ -311,6 +318,13 @@ describe('Init, CLI, and MCP server v2 parity', () => {
     expect((summary.warnings_summary[0] as any).related_files).toBeUndefined();
 
     const dir = createGitProject();
+    mkdirSync(join(dir, '.verity'), { recursive: true });
+    writeFileSync(
+      join(dir, '.verity/config.json'),
+      JSON.stringify({
+        checks: [{ id: 'runtime-check', kind: 'custom', required: true, command: [process.execPath, '--version'] }],
+      }),
+    );
     writeFileSync(join(dir, 'src/Page.vue'), '<template><div>Hi</div></template>\n');
     const cliSummary = spawnSync(process.execPath, ['run', cliEntry, 'verify', '--root', dir, '--summary', '--json'], {
       cwd: dir,

@@ -181,19 +181,24 @@ async function runWithPooledInProcessSession<T>(
 
 export async function runSeptumInProcessSession<T>(
   cwd: string,
-  options: { timeoutMs?: number; signal?: AbortSignal },
+  options: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    loadModuleFn?: () => Promise<DynamicModule | null>;
+  },
   fn: (session: McpSession) => Promise<T>,
 ): Promise<{ handled: true; value: T } | { handled: false }> {
   if (isDisabledByEnv()) return { handled: false };
-  const mod = await loadOptionalEngineModule('@dimassetoid/septum-mcp', 'septum');
+  const mod = options.loadModuleFn
+    ? await options.loadModuleFn()
+    : await loadOptionalEngineModule('@dimassetoid/septum-mcp', 'septum');
   if (!mod || typeof mod.createMcpServer !== 'function' || typeof mod.WorkspaceManager !== 'function') {
     return { handled: false };
   }
 
-  if (!sharedSeptumManager) {
-    sharedSeptumManager = new mod.WorkspaceManager();
-  }
-  const manager = sharedSeptumManager;
+  const manager = options.loadModuleFn
+    ? (new mod.WorkspaceManager() as { close: () => Promise<void> })
+    : (sharedSeptumManager ??= new mod.WorkspaceManager() as { close: () => Promise<void> });
   const value = await runWithPooledInProcessSession(
     'septum',
     cwd,
@@ -211,19 +216,24 @@ export async function runSeptumInProcessSession<T>(
 
 export async function runStrataInProcessSession<T>(
   cwd: string,
-  options: { timeoutMs?: number; signal?: AbortSignal },
+  options: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    loadModuleFn?: () => Promise<DynamicModule | null>;
+  },
   fn: (session: McpSession) => Promise<T>,
 ): Promise<{ handled: true; value: T } | { handled: false }> {
   if (isDisabledByEnv()) return { handled: false };
-  const mod = await loadOptionalEngineModule('@dimassetoid/strata-mcp', 'strata-mcp');
+  const mod = options.loadModuleFn
+    ? await options.loadModuleFn()
+    : await loadOptionalEngineModule('@dimassetoid/strata-mcp', 'strata-mcp');
   if (!mod || typeof mod.createMcpServer !== 'function' || typeof mod.AnalysisSupervisor !== 'function') {
     return { handled: false };
   }
 
-  if (!sharedStrataSupervisor) {
-    sharedStrataSupervisor = new mod.AnalysisSupervisor();
-  }
-  const supervisor = sharedStrataSupervisor;
+  const supervisor = options.loadModuleFn
+    ? (new mod.AnalysisSupervisor() as { close: () => Promise<void> })
+    : (sharedStrataSupervisor ??= new mod.AnalysisSupervisor() as { close: () => Promise<void> });
   const value = await runWithPooledInProcessSession(
     'strata',
     cwd,
