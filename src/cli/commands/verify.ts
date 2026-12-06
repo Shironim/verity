@@ -1,5 +1,6 @@
 import { renderDossierMarkdown } from '../../core/dossier';
 import { runDiffVerification } from '../../core/verification';
+import { formatSummaryRunResult } from '../../mcp/tools';
 
 export async function runVerifyCommand(options: {
   rootDir?: string;
@@ -7,6 +8,7 @@ export async function runVerifyCommand(options: {
   candidate?: string;
   engines?: string[];
   json?: boolean;
+  summary?: boolean;
 }): Promise<void> {
   const cancellation = new AbortController();
   const onInterrupt = (): void => cancellation.abort();
@@ -20,7 +22,7 @@ export async function runVerifyCommand(options: {
       signal: cancellation.signal,
     });
     if (options.json || !process.stdout.isTTY) {
-      console.log(JSON.stringify(result, null, 2));
+      console.log(JSON.stringify(options.summary ? formatSummaryRunResult(result) : result, null, 2));
     } else {
       console.log(renderDossierMarkdown(result));
     }

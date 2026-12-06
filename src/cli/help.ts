@@ -12,6 +12,9 @@ Commands:
   dossier     Render a 60-second human review dossier (Markdown or JSON).
   init        Install agent skill, instructions, and MCP configuration.
   mcp         Start the Verity MCP server over stdio.
+  hook        Run O(1) lifecycle guardrails (pre-edit, verify-gate).
+  stats       Show Verity telemetry, hooks, runs, and connected MCP ecosystem stats.
+  update      Update verity and/or compatible ecosystem engines (--check, --engines, --all).
 
 Options:
   -h, --help      Show help
@@ -31,7 +34,7 @@ Usage:
     case 'verify':
       console.log(`
 Usage:
-  verity verify [--base <ref>] [--candidate <ref|working-tree>] [--engines <list>] [--root <dir>] [--json]
+  verity verify [--base <ref>] [--candidate <ref|working-tree|staged>] [--engines <list>] [--root <dir>] [--summary] [--json]
 
 Exit codes:
   0  ALLOW (PASS)
@@ -58,7 +61,7 @@ Usage:
     case 'init':
       console.log(`
 Usage:
-  verity init [--agent agents|claude-code|codex|opencode|antigravity] [-p, --path <dir>] [--json]
+  verity init [--agent antigravity,claude-code,codex,opencode] [-p, --path <dir>] [--force] [--json]
 `);
       return true;
 
@@ -67,6 +70,27 @@ Usage:
       console.log(`
 Usage:
   verity mcp
+`);
+      return true;
+
+    case 'hook':
+      console.log(`
+Usage:
+  verity hook <pre-edit|verify-gate> [--claude|--codex|--opencode|--git] [--staged] [--file <path>] [--root <dir>]
+`);
+      return true;
+
+    case 'update':
+      console.log(`
+Usage:
+  verity update [version] [--check] [--engines] [--all] [--latest] [--root <dir>] [--json]
+`);
+      return true;
+
+    case 'stats':
+      console.log(`
+Usage:
+  verity stats [--root <dir>] [--days <N>] [--json]
 `);
       return true;
 

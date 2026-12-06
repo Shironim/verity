@@ -8,6 +8,18 @@ export const BOOLEAN_FLAGS = new Set([
   'v',
   'help',
   'h',
+  'check',
+  'engines',
+  'all',
+  'latest',
+  'claude',
+  'codex',
+  'opencode',
+  'git',
+  'staged',
+  'summary',
+  'force',
+  'f',
 ]);
 
 export interface ParsedCliArgs {

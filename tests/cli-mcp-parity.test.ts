@@ -8,6 +8,8 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { initializeWorkspace } from '../src/core/init';
 import { parseArgs } from '../src/cli/arguments';
 import { createMcpServer } from '../src/mcp/server';
+import { formatCompactRunResult, formatSummaryRunResult } from '../src/mcp/tools';
+import { RUN_SCHEMA, type VerityRunRecord } from '../src/core/verification/evidence-store';
 
 const tempDirs: string[] = [];
 const cliEntry = resolve(import.meta.dir, '../src/cli/index.ts');
@@ -83,6 +85,26 @@ describe('Init, CLI, and MCP server v2 parity', () => {
         'verity_record_evidence',
         'verity_verify',
       ]);
+      const verifyTool = listed.tools.find((t) => t.name === 'verity_verify');
+      expect((verifyTool?.inputSchema as any)?.properties?.candidate?.description).toContain('staged');
+      expect(verifyTool?.description).toContain('ui_plan');
+
+      const recordTool = listed.tools.find((t) => t.name === 'verity_record_evidence');
+      const spectorProps = (recordTool?.inputSchema as any)?.properties?.spector?.properties;
+      expect((recordTool?.inputSchema as any)?.properties?.spector?.required).toEqual(['route', 'status']);
+      expect(spectorProps?.route).toBeDefined();
+      expect(spectorProps?.failed_requests?.items?.type).toBe('object');
+      expect(spectorProps?.layout_issues?.items?.type).toBe('object');
+      expect(spectorProps?.a11y_issues?.items?.type).toBe('object');
+
+      const promptsList = await client.listPrompts();
+      expect(promptsList.prompts.map((p) => p.name).sort()).toEqual([
+        'plan-safe-change',
+        'record-ui-evidence',
+        'verify-before-commit',
+      ]);
+      const promptRes = await client.getPrompt({ name: 'verify-before-commit', arguments: { candidate: 'staged' } });
+      expect(JSON.stringify(promptRes.messages)).toContain('verity_verify');
 
       const planRes = await client.callTool({
         name: 'verity_plan',
@@ -95,14 +117,27 @@ describe('Init, CLI, and MCP server v2 parity', () => {
         arguments: { rootDir: dir, base: 'HEAD' },
       });
       expect(verifyRes.isError).toBeFalsy();
-      const mcpRun = JSON.parse((verifyRes.content[0] as { text: string }).text) as { run_id: string };
+      const mcpRun = JSON.parse((verifyRes.content[0] as { text: string }).text) as {
+        run_id: string;
+        changed_files_count: number;
+        changed_files_sample: string[];
+      };
+      expect(mcpRun.changed_files_count).toBeGreaterThanOrEqual(1);
+      expect(Array.isArray(mcpRun.changed_files_sample)).toBe(true);
 
       const recordRes = await client.callTool({
         name: 'verity_record_evidence',
         arguments: {
           rootDir: dir,
           runId: mcpRun.run_id,
-          spector: { route: '<dev-route-for-changed-ui>', status: 'PASS', notes: 'Checked visually' },
+          spector: {
+            route: '<dev-route-for-changed-ui>',
+            status: 'PASS',
+            failed_requests: [],
+            layout_issues: [],
+            a11y_issues: [],
+            notes: 'Checked visually',
+          },
         },
       });
       expect(recordRes.isError).toBeFalsy();
@@ -135,5 +170,173 @@ describe('Init, CLI, and MCP server v2 parity', () => {
     const missingBeforeFlag = parseArgs(['verify', '--base', '--json']);
     expect(missingBeforeFlag.flags.base).toBe(true);
     expect(missingBeforeFlag.flags.json).toBe(true);
+
+    const forceWithPositional = parseArgs(['init', '--force', '/tmp/demo']);
+    expect(forceWithPositional.flags.force).toBe(true);
+    expect(forceWithPositional.positional).toEqual(['init', '/tmp/demo']);
+  });
+
+  test('initializeWorkspace auto-detects starter checks from package.json without overwriting existing config', async () => {
+    const dir = createGitProject();
+    writeFileSync(
+      join(dir, 'package.json'),
+      JSON.stringify({
+        name: 'demo',
+        scripts: { typecheck: 'tsc --noEmit', test: 'bun test', build: 'bun build ./src/index.ts' },
+      }),
+    );
+    writeFileSync(join(dir, 'bun.lock'), '');
+
+    const res = await initializeWorkspace({ cwd: dir, agent: 'antigravity' });
+    expect(res.configStarterCreated).toBe(true);
+    const cfg = JSON.parse(readFileSync(join(dir, '.verity/config.json'), 'utf8')) as {
+      checks: Array<{ id: string; kind: string; required: boolean; command: string[] }>;
+    };
+    expect(cfg.checks.map((c) => c.id)).toEqual(['typecheck', 'test', 'build']);
+    expect(cfg.checks[0]?.command).toEqual(['bun', 'run', 'typecheck']);
+    expect(cfg.checks[2]?.required).toBe(false);
+
+    // Existing .verity/config.json must never be overwritten on re-init
+    writeFileSync(join(dir, '.verity/config.json'), JSON.stringify({ checks: [] }));
+    const res2 = await initializeWorkspace({ cwd: dir, agent: 'antigravity' });
+    expect(res2.configStarterCreated).toBe(false);
+    expect(JSON.parse(readFileSync(join(dir, '.verity/config.json'), 'utf8')).checks).toEqual([]);
+  });
+
+  test('initializeWorkspace detects subdirectory starter checks (e.g. web/) with cwd', async () => {
+    const dir = createGitProject();
+    mkdirSync(join(dir, 'web'), { recursive: true });
+    writeFileSync(
+      join(dir, 'web/package.json'),
+      JSON.stringify({
+        name: 'web-app',
+        scripts: { typecheck: 'nuxt typecheck', test: 'node --test' },
+      }),
+    );
+
+    const res = await initializeWorkspace({ cwd: dir, agent: 'antigravity' });
+    expect(res.configStarterCreated).toBe(true);
+    const cfg = JSON.parse(readFileSync(join(dir, '.verity/config.json'), 'utf8')) as {
+      checks: Array<{ id: string; cwd?: string; command: string[] }>;
+    };
+    expect(cfg.checks.map((c) => c.id)).toEqual(['web-typecheck', 'web-test']);
+    expect(cfg.checks[0]?.cwd).toBe('web');
+    expect(cfg.checks[0]?.command).toEqual(['npm', 'run', 'typecheck']);
+  });
+
+  test('verity_verify compact and summary modes trim related_files and ui_plan source_files to 5 items', async () => {
+    const manyFiles = Array.from({ length: 12 }, (_, i) => `web/app/components/Comp${i}.vue`);
+    const sampleRecord: VerityRunRecord = {
+      schema: RUN_SCHEMA,
+      run_id: '44444444-4444-4444-8444-444444444444',
+      verity_version: '1.0.0',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      workspace_root: '/tmp/demo',
+      base_ref: 'HEAD',
+      base_sha: 'a'.repeat(40),
+      candidate: 'staged',
+      candidate_sha: null,
+      diff_fingerprint: 'b'.repeat(64),
+      changed_files: manyFiles.map((path) => ({ path, status: 'M', added_lines: 1, removed_lines: 0 })),
+      matched_invariants: [],
+      layers: [
+        {
+          engine: 'spector',
+          status: 'WARN',
+          duration_ms: 0,
+          findings: [
+            {
+              id: 'spector:pending:/belajar',
+              engine: 'spector',
+              severity: 'warning',
+              code: 'UI_VERIFICATION_PENDING',
+              title: 'Route pending',
+              file: manyFiles[0],
+              related_files: manyFiles,
+              detail: 'Verify in Spector',
+            },
+          ],
+          limitations: [],
+        },
+      ],
+      correlated_findings: [],
+      ui_plan: [
+        {
+          route: '/belajar',
+          source_files: manyFiles,
+          suggested_checks: ['spector_diagnose'],
+          reason: 'Affected route',
+        },
+      ],
+      spector_evidence: [],
+      waivers: [],
+      gate: {
+        gate: 'ALLOW',
+        verification: 'PASS',
+        enforcement: 'advisory',
+        unwaived_blocking: [],
+        warnings: [
+          {
+            id: 'spector:pending:/belajar',
+            engine: 'spector',
+            severity: 'warning',
+            code: 'UI_VERIFICATION_PENDING',
+            title: 'Route pending',
+            file: manyFiles[0],
+            related_files: manyFiles,
+            detail: 'Verify in Spector',
+          },
+        ],
+        waived_findings: [],
+        failed_engines: [],
+        unknown_engines: [],
+        skipped_engines: [],
+        limitations: [],
+      },
+      evidence_path: '.verity/runs/44444444-4444-4444-8444-444444444444.json',
+    };
+
+    const compact = formatCompactRunResult(sampleRecord, 'compact') as any;
+    expect(compact.ui_plan[0].source_files.length).toBe(5);
+    expect(compact.ui_plan[0].source_files_count).toBe(12);
+    expect(compact.gate.warnings[0].related_files.length).toBe(5);
+    expect(compact.gate.warnings[0].related_files_count).toBe(12);
+
+    const summary = formatSummaryRunResult(sampleRecord);
+    expect(summary.run_id).toBe(sampleRecord.run_id);
+    expect(summary.gate.gate).toBe('ALLOW');
+    expect(summary.gate.warnings_count).toBe(1);
+    expect(summary.ui_plan[0]?.source_files.length).toBe(5);
+    expect((summary.warnings_summary[0] as any).related_files).toBeUndefined();
+
+    const dir = createGitProject();
+    writeFileSync(join(dir, 'src/Page.vue'), '<template><div>Hi</div></template>\n');
+    const cliSummary = spawnSync(process.execPath, ['run', cliEntry, 'verify', '--root', dir, '--summary', '--json'], {
+      cwd: dir,
+      encoding: 'utf8',
+    });
+    expect(cliSummary.status).toBe(0);
+    const parsedSummary = JSON.parse(cliSummary.stdout);
+    expect(parsedSummary.gate.warnings_count).toBeDefined();
+    expect(parsedSummary.changed_files_sample).toBeUndefined();
+
+    const server = createMcpServer();
+    const client = new Client({ name: 'test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const mcpSummary = await client.callTool({
+        name: 'verity_verify',
+        arguments: { rootDir: dir, verbosity: 'summary' },
+      });
+      expect(mcpSummary.isError).toBeFalsy();
+      const parsedMcp = JSON.parse((mcpSummary.content[0] as { text: string }).text);
+      expect(parsedMcp.gate.warnings_count).toBeDefined();
+      expect(parsedMcp.changed_files_sample).toBeUndefined();
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 });
