@@ -100,6 +100,7 @@ export function selectRepresentativeRoutes(routes: string[], limit: number = 10)
 export function correlateCrossEngineDrift(
   diff: GitDiffSnapshot,
   layers: LayerResult[],
+  options?: { spectorBaseUrl?: string },
 ): CorrelationOutput {
   const findings: DriftFinding[] = [];
   const limitations: string[] = [];
@@ -213,6 +214,9 @@ export function correlateCrossEngineDrift(
   const affectedRoutes = (Array.isArray(strata?.metadata?.affected_routes)
     ? strata!.metadata!.affected_routes
     : []) as string[];
+  const routeSources = (strata?.metadata?.route_sources && typeof strata.metadata.route_sources === 'object'
+    ? strata.metadata.route_sources
+    : {}) as Record<string, string[]>;
   const uiPlan: UiVerificationTarget[] = [];
   if (diff.buckets.ui_files.length > 10) {
     limitations.push('ui_plan_source_files_truncated');
@@ -224,10 +228,15 @@ export function correlateCrossEngineDrift(
       limitations.push('ui_plan_routes_truncated');
     }
     const sampledRoutes = selectRepresentativeRoutes(affectedRoutes, 10);
+    const baseUrl = options?.spectorBaseUrl?.trim().replace(/\/+$/, '');
     for (const route of sampledRoutes) {
+      const mappedSources = Array.isArray(routeSources[route]) && routeSources[route]!.length > 0
+        ? routeSources[route]!.slice(0, 10)
+        : changedUi;
+      const resolvedRoute = baseUrl && route.startsWith('/') ? `${baseUrl}${route}` : route;
       uiPlan.push({
-        route,
-        source_files: changedUi,
+        route: resolvedRoute,
+        source_files: mappedSources,
         suggested_checks: ['spector_diagnose', 'spector_capture_screenshot'],
         reason: affectedRoutes.length > sampledRoutes.length
           ? `Representative route (${sampledRoutes.length} of ${affectedRoutes.length} affected routes) rendering modified UI files.`

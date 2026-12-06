@@ -30,6 +30,7 @@ export interface VerityRunRecord {
   candidate: string;
   candidate_sha: string | null;
   diff_fingerprint: string;
+  content_fingerprint?: string;
   changed_files: ChangedFileEntry[];
   matched_invariants: MatchedInvariant[];
   layers: LayerResult[];

@@ -46,7 +46,7 @@ export interface VerificationConfig {
     septum?: EnginePreferenceConfig;
     strata?: EnginePreferenceConfig;
     openapi?: EnginePreferenceConfig;
-    spector?: { enabled?: boolean; required_for_ui?: boolean };
+    spector?: { enabled?: boolean; required_for_ui?: boolean; base_url?: string };
   };
 }
 

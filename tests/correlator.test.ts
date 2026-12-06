@@ -169,4 +169,24 @@ describe('correlateCrossEngineDrift', () => {
     expect(sampled).toContain('/checkout');
     expect(sampled).toContain('/orders');
   });
+
+  test('prepends spectorBaseUrl to leading-slash routes in ui_plan and uses per-route route_sources', () => {
+    const diff = makeDiff(['web/app/pages/baca.vue'], ['web/app/app.vue', 'web/app/pages/baca.vue']);
+    const layers: LayerResult[] = [
+      {
+        engine: 'strata',
+        status: 'PASS',
+        duration_ms: 5,
+        findings: [],
+        limitations: [],
+        metadata: {
+          affected_routes: ['/baca'],
+          route_sources: { '/baca': ['web/app/pages/baca.vue'] },
+        },
+      },
+    ];
+    const res = correlateCrossEngineDrift(diff, layers, { spectorBaseUrl: 'http://localhost:3000/' });
+    expect(res.ui_plan[0]?.route).toBe('http://localhost:3000/baca');
+    expect(res.ui_plan[0]?.source_files).toEqual(['web/app/pages/baca.vue']);
+  });
 });

@@ -8,7 +8,7 @@ import { isWithin, readBoundedWorkspaceFile } from './workspace-files';
 
 const execFileAsync = promisify(execFile);
 
-const MAX_GIT_STDOUT_BYTES = 4 * 1024 * 1024;
+const MAX_GIT_STDOUT_BYTES = 32 * 1024 * 1024;
 const MAX_HASHED_FILE_BYTES = 5 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 15_000;
 export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -42,6 +42,7 @@ export interface GitDiffSnapshot {
   candidate: string;
   candidate_sha: string | null;
   diff_fingerprint: string;
+  content_fingerprint?: string;
   changed_files: ChangedFileEntry[];
   buckets: DiffFileBuckets;
 }
@@ -72,11 +73,11 @@ function cleanGitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-async function runGit(cwd: string, args: string[]): Promise<string> {
+async function runGit(cwd: string, args: string[], preserveIndexEnv = false): Promise<string> {
   try {
     const result = await execFileAsync('git', ['--literal-pathspecs', ...args], {
       cwd,
-      env: cleanGitEnv(),
+      env: preserveIndexEnv ? process.env : cleanGitEnv(),
       maxBuffer: MAX_GIT_STDOUT_BYTES,
       timeout: GIT_TIMEOUT_MS,
     });
@@ -86,6 +87,33 @@ async function runGit(cwd: string, args: string[]): Promise<string> {
     const detail = (err.stderr || err.message || 'Git command failed.').trim();
     throw new AdapterInputError(`Git error (${args[0] ?? 'git'}): ${detail.slice(0, 400)}`);
   }
+}
+
+async function runGitBuffer(cwd: string, args: string[], preserveIndexEnv = false): Promise<Buffer> {
+  const result = await execFileAsync('git', ['--literal-pathspecs', ...args], {
+    cwd,
+    env: preserveIndexEnv ? process.env : cleanGitEnv(),
+    maxBuffer: MAX_HASHED_FILE_BYTES + 4096,
+    encoding: 'buffer',
+    timeout: GIT_TIMEOUT_MS,
+  });
+  return result.stdout as unknown as Buffer;
+}
+
+export async function getUnstagedDiffPaths(rootDir: string, paths: string[]): Promise<string[]> {
+  if (paths.length === 0) return [];
+  const workspaceRoot = await realpath(rootDir);
+  const repoRoot = (await runGit(workspaceRoot, ['rev-parse', '--show-toplevel'])).trim();
+  const out = await runGit(
+    repoRoot,
+    ['diff', '--no-ext-diff', '--name-only', '-z', '--', ...paths.map((p) => relative(repoRoot, resolve(workspaceRoot, p)) || p)],
+    true,
+  );
+  return out
+    .split('\0')
+    .filter(Boolean)
+    .map((repoRel) => toWorkspaceRelative(repoRoot, workspaceRoot, repoRel))
+    .filter((rel): rel is string => Boolean(rel));
 }
 
 async function isUnbornHead(repoRoot: string): Promise<boolean> {
@@ -229,16 +257,22 @@ export async function collectGitDiff(
       throw error;
     }
   }
-  const isWorkingTree = candidate.trim() === 'working-tree';
-  const candidateSha = isWorkingTree ? null : await resolveCommitSha(repoRoot, candidate, 'candidate');
+  const trimmedCandidate = candidate.trim();
+  const isWorkingTree = trimmedCandidate === 'working-tree';
+  const isStaged = trimmedCandidate === 'staged';
+  const candidateSha = isWorkingTree || isStaged ? null : await resolveCommitSha(repoRoot, candidate, 'candidate');
 
   const scopeArg = relative(repoRoot, workspaceRoot).split(sep).join('/') || '.';
-  const diffRange = candidateSha ? [baseSha, candidateSha] : [baseSha];
+  const diffRange = isStaged
+    ? ['--cached', baseSha]
+    : candidateSha
+      ? [baseSha, candidateSha]
+      : [baseSha];
 
   const [nameStatusRaw, numstatRaw, rawMeta, untrackedRaw] = await Promise.all([
-    runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--name-status', '-z', ...diffRange, '--', scopeArg]),
-    runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--numstat', '-z', ...diffRange, '--', scopeArg]),
-    runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--raw', '-z', ...diffRange, '--', scopeArg]),
+    runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--name-status', '-z', ...diffRange, '--', scopeArg], isStaged),
+    runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--numstat', '-z', ...diffRange, '--', scopeArg], isStaged),
+    runGit(repoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--raw', '-z', ...diffRange, '--', scopeArg], isStaged),
     isWorkingTree
       ? runGit(repoRoot, ['ls-files', '--others', '--exclude-standard', '-z', '--', scopeArg])
       : Promise.resolve(''),
@@ -301,9 +335,9 @@ export async function collectGitDiff(
 
   const changedFiles = [...entriesByPath.values()].sort((a, b) => a.path.localeCompare(b.path));
 
-  // For working-tree diffs, hash current bytes of non-deleted changed files so fingerprint catches edits reliably.
+  // For working-tree/staged diffs, hash current bytes of non-deleted changed files so fingerprint catches edits reliably.
   const workingHashes: Record<string, string> = {};
-  if (isWorkingTree) {
+  if (isWorkingTree || isStaged) {
     const toHash: ChangedFileEntry[] = [];
     for (const entry of changedFiles) {
       if (entry.status === 'D') continue;
@@ -318,6 +352,11 @@ export async function collectGitDiff(
       const hashedBatch = await Promise.all(
         batch.map(async (entry) => {
           try {
+            if (isStaged) {
+              const repoRel = relative(repoRoot, resolve(workspaceRoot, entry.path)).split(sep).join('/');
+              const bytes = await runGitBuffer(repoRoot, ['show', `:${repoRel}`], true);
+              return { path: entry.path, hash: createHash('sha256').update(bytes).digest('hex') };
+            }
             const abs = resolve(workspaceRoot, entry.path);
             const bytes = await readBoundedWorkspaceFile(abs, workspaceRoot, MAX_HASHED_FILE_BYTES);
             return { path: entry.path, hash: createHash('sha256').update(bytes).digest('hex') };
@@ -333,11 +372,22 @@ export async function collectGitDiff(
   }
 
   const rawDiffHash = createHash('sha256').update(rawMeta).digest('hex');
+  const candidateLabel = isStaged ? 'staged' : (candidateSha ?? 'working-tree');
+  const contentFingerprint = (isWorkingTree || isStaged)
+    ? createHash('sha256')
+        .update(
+          JSON.stringify({
+            base_sha: baseSha,
+            files: changedFiles.map((f) => [f.path, f.status === 'D' ? 'D' : (workingHashes[f.path] ?? null)]),
+          }),
+        )
+        .digest('hex')
+    : undefined;
   const diffFingerprint = createHash('sha256')
     .update(
       JSON.stringify({
         base_sha: baseSha,
-        candidate: candidateSha ?? 'working-tree',
+        candidate: candidateLabel,
         raw_diff_sha256: rawDiffHash,
         files: changedFiles.map((f) => [f.path, f.status, workingHashes[f.path] ?? null]),
       }),
@@ -350,9 +400,10 @@ export async function collectGitDiff(
     base_ref: baseRef,
     base_sha: baseSha,
     ...(unbornHead ? { unborn_head: true } : {}),
-    candidate: candidateSha ?? 'working-tree',
+    candidate: candidateLabel,
     candidate_sha: candidateSha,
     diff_fingerprint: diffFingerprint,
+    ...(contentFingerprint ? { content_fingerprint: contentFingerprint } : {}),
     changed_files: changedFiles,
     buckets: classifyChangedFiles(changedFiles),
   };

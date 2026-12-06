@@ -130,7 +130,7 @@ async function readVerificationConfigInternal(rootDir: string, optional: boolean
     }
     const rawEngines = settings.engines as Record<string, unknown>;
     const spectorRaw = rawEngines.spector;
-    let spectorCfg: { enabled?: boolean; required_for_ui?: boolean } | undefined;
+    let spectorCfg: { enabled?: boolean; required_for_ui?: boolean; base_url?: string } | undefined;
     if (spectorRaw !== undefined) {
       if (!spectorRaw || typeof spectorRaw !== 'object' || Array.isArray(spectorRaw)) {
         throw new Error('engines.spector must be an object.');
@@ -138,9 +138,26 @@ async function readVerificationConfigInternal(rootDir: string, optional: boolean
       const s = spectorRaw as Record<string, unknown>;
       if (s.enabled !== undefined && typeof s.enabled !== 'boolean') throw new Error('engines.spector.enabled must be a boolean.');
       if (s.required_for_ui !== undefined && typeof s.required_for_ui !== 'boolean') throw new Error('engines.spector.required_for_ui must be a boolean.');
+      let baseUrl: string | undefined;
+      if (s.base_url !== undefined) {
+        if (typeof s.base_url !== 'string' || !s.base_url.trim()) {
+          throw new Error('engines.spector.base_url must be a non-empty http(s) URL string.');
+        }
+        let parsedUrl: URL;
+        try {
+          parsedUrl = new URL(s.base_url.trim());
+        } catch {
+          throw new Error('engines.spector.base_url must be a valid http(s) URL.');
+        }
+        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+          throw new Error('engines.spector.base_url must use http: or https: protocol.');
+        }
+        baseUrl = s.base_url.trim().replace(/\/+$/, '');
+      }
       spectorCfg = {
         ...(s.enabled !== undefined ? { enabled: s.enabled } : {}),
         ...(s.required_for_ui !== undefined ? { required_for_ui: s.required_for_ui } : {}),
+        ...(baseUrl !== undefined ? { base_url: baseUrl } : {}),
       };
     }
     engines = {
