@@ -15,7 +15,12 @@ import { evaluateSpectorLayer, normalizeSpectorEvidence, type SpectorEvidenceInp
 import { correlateCrossEngineDrift } from '../correlator';
 import { inspectEngineReadiness, type EngineReadinessEntry } from '../engine-readiness';
 import { classifyChangedFiles, collectGitDiff, type ChangedFileEntry, type GitDiffSnapshot } from '../git-diff';
-import { loadRepoInvariants, matchInvariantsForPaths, type MatchedInvariant } from '../invariants';
+import {
+  loadInvariantsDocument,
+  loadRepoInvariants,
+  matchInvariantsForPaths,
+  type MatchedInvariant,
+} from '../invariants';
 import { isWithin, normalizeWorkspaceRelPath } from '../workspace-files';
 import { runChecksLayer } from './checks';
 import { readOptionalVerificationConfig } from './config';
@@ -70,7 +75,8 @@ export async function planVerification(options: PlanOptions = {}): Promise<PlanR
   const workspaceRoot = await realpath(options.rootDir ?? process.cwd());
   const runtime = options.runtime ?? createDefaultAdapterRuntime();
   const config = await readOptionalVerificationConfig(workspaceRoot);
-  const invariants = await loadRepoInvariants(workspaceRoot);
+  const invariantsDoc = await loadInvariantsDocument(workspaceRoot);
+  const invariants = invariantsDoc.invariants;
 
   const requestedFiles = (options.files ?? [])
     .map((f) => {
@@ -110,7 +116,7 @@ export async function planVerification(options: PlanOptions = {}): Promise<PlanR
     };
   }
 
-  const matchedInvariants = matchInvariantsForPaths(invariants, targetFiles);
+  const matchedInvariants = matchInvariantsForPaths(invariants, targetFiles, invariantsDoc.exempt_paths);
   const engineReadiness = inspectEngineReadiness({
     workspaceRoot,
     config,
@@ -145,8 +151,12 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
 
   const config = await readOptionalVerificationConfig(workspaceRoot);
   const diff = await collectGitDiff(workspaceRoot, baseRef, candidate);
-  const invariants = await loadRepoInvariants(workspaceRoot);
-  const matchedInvariants = matchInvariantsForPaths(invariants, diff.changed_files.map((c) => c.path));
+  const invariantsDoc = await loadInvariantsDocument(workspaceRoot);
+  const matchedInvariants = matchInvariantsForPaths(
+    invariantsDoc.invariants,
+    diff.changed_files.map((c) => c.path),
+    invariantsDoc.exempt_paths,
+  );
   const engineReadiness = inspectEngineReadiness({
     workspaceRoot,
     config,
@@ -167,8 +177,9 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
         limitations: [`skipped_by_engine_filter`],
       };
     }
-    if (!adapter.shouldRun(diff, config)) {
-      const readiness = engineReadiness.find((entry) => entry.engine === adapter.id);
+    const readiness = engineReadiness.find((entry) => entry.engine === adapter.id);
+    const shouldSkipByReadiness = Boolean(readiness && !readiness.relevant && adapter.id !== 'openapi');
+    if (shouldSkipByReadiness || !adapter.shouldRun(diff, config)) {
       const skipReason = readiness?.status === 'disabled'
         ? 'engine_disabled_in_config'
         : readiness?.relevant && readiness.status === 'needs_init'
@@ -195,7 +206,9 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
   }
 
   const layers = await Promise.all(layerPromises);
-  const correlation = correlateCrossEngineDrift(diff, layers);
+  const correlation = correlateCrossEngineDrift(diff, layers, {
+    spectorBaseUrl: config?.engines?.spector?.base_url,
+  });
 
   const spectorEnabled = config?.engines?.spector?.enabled !== false && (!engineFilter || engineFilter.has('spector'));
   if (spectorEnabled) {
@@ -213,7 +226,9 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
     correlated_findings: correlation.findings,
     matched_invariants: matchedInvariants,
     waivers: [],
+    auto_waivers: invariantsDoc.auto_waivers,
     ui_plan: correlation.ui_plan,
+    changed_file_paths: diff.changed_files.map((c) => c.path),
     changed_files_count: diff.changed_files.length,
     engine_readiness: engineReadiness,
     extra_limitations: correlation.limitations,
@@ -233,6 +248,7 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
     candidate: diff.candidate,
     candidate_sha: diff.candidate_sha,
     diff_fingerprint: diff.diff_fingerprint,
+    ...(diff.content_fingerprint ? { content_fingerprint: diff.content_fingerprint } : {}),
     changed_files: diff.changed_files,
     matched_invariants: matchedInvariants,
     layers,
@@ -269,6 +285,7 @@ export async function recordRunEvidence(options: RecordEvidenceOptions): Promise
   }
 
   const config = await readOptionalVerificationConfig(workspaceRoot);
+  const invariantsDoc = await loadInvariantsDocument(workspaceRoot);
   const normalizedSpector = options.spector ? normalizeSpectorEvidence(options.spector) : undefined;
   let newWaiver: WaiverRecord | undefined;
   if (options.waiver) {
@@ -307,7 +324,9 @@ export async function recordRunEvidence(options: RecordEvidenceOptions): Promise
       correlated_findings: current.correlated_findings,
       matched_invariants: current.matched_invariants,
       waivers,
+      auto_waivers: invariantsDoc.auto_waivers,
       ui_plan: current.ui_plan,
+      changed_file_paths: current.changed_files.map((c) => c.path),
       changed_files_count: current.changed_files.length,
       engine_readiness: current.engine_readiness,
       extra_limitations: current.gate.limitations.filter((l) => l.startsWith('ui_plan_')),

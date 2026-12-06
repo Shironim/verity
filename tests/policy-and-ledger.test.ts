@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import type { AdapterRuntime } from '../src/core/adapters';
 import { renderDossierMarkdown } from '../src/core/dossier';
 import { formatEngineReadinessMarkdown } from '../src/core/engine-readiness';
-import { loadRepoInvariants, matchInvariantsForPaths } from '../src/core/invariants';
+import { loadInvariantsDocument, loadRepoInvariants, matchInvariantsForPaths } from '../src/core/invariants';
 import { loadLatestRun, publishRunRecord, RUN_SCHEMA, type VerityRunRecord } from '../src/core/verification/evidence-store';
 import { readOptionalVerificationConfig } from '../src/core/verification/config';
 import { runCommandChecks } from '../src/core/verification/checks';
@@ -406,5 +406,162 @@ describe('Stacked gate, invariants, and atomic evidence ledger', () => {
     expect(latest).not.toBe('NOT_FOUND');
     expect(latest).not.toBe('INVALID');
     expect((latest as VerityRunRecord).run_id).toBe(ids[4]);
+  });
+
+  test('non-code/docs/config/asset diff skips irrelevant engines and passes as ALLOW (no_applicable_engines_for_diff)', async () => {
+    const dir = createRepo();
+    mkdirSync(join(dir, '.septum'), { recursive: true });
+    writeFileSync(join(dir, '.septum/septum.db'), '');
+    mkdirSync(join(dir, '.agents'), { recursive: true });
+    writeFileSync(join(dir, '.gitignore'), 'node_modules/\n');
+    writeFileSync(join(dir, '.env.example'), 'PORT=3000\n');
+    writeFileSync(join(dir, '.agents/hooks.json'), '{}\n');
+    writeFileSync(join(dir, 'manual.pdf'), '%PDF-1.4\n');
+
+    let septumCalled = false;
+    const runtime: AdapterRuntime = {
+      resolveBinary: (cands) => (cands.includes('septum') ? '/usr/local/bin/septum' : undefined),
+      runCommand: async () => ({ exit_code: 0, stdout: '', stderr: '' }),
+      withMcpSession: async () => {
+        septumCalled = true;
+        throw new Error('should not execute septum when irrelevant');
+      },
+    };
+
+    const run = await runDiffVerification({ rootDir: dir, base: 'HEAD', runtime });
+    expect(septumCalled).toBe(false);
+    expect(run.layers.find((l) => l.engine === 'septum')?.status).toBe('SKIPPED');
+    expect(run.gate.verification).toBe('PASS');
+    expect(run.gate.gate).toBe('ALLOW');
+    expect(run.gate.limitations).toContain('no_applicable_engines_for_diff');
+  });
+
+  test('waiving engine:unknown:<engine> for matching diff_fingerprint resolves UNKNOWN block to ALLOW', () => {
+    const fp = 'd'.repeat(64);
+    const gate = evaluateStackedGate({
+      diff_fingerprint: fp,
+      layers: [
+        {
+          engine: 'septum',
+          status: 'UNKNOWN',
+          duration_ms: 5,
+          findings: [
+            {
+              id: 'septum:unknown:resolution',
+              engine: 'septum',
+              severity: 'warning',
+              code: 'ENGINE_EXECUTION_FAILED',
+              title: 'Incomplete resolution',
+              detail: 'node:test',
+            },
+          ],
+          limitations: [],
+        },
+      ],
+      correlated_findings: [],
+      matched_invariants: [],
+      waivers: [
+        {
+          id: 'w1',
+          finding_id: 'engine:unknown:septum',
+          diff_fingerprint: fp,
+          reason: 'Confirmed dynamic runtime import',
+          reviewer: 'dimas',
+          created_at: new Date().toISOString(),
+        },
+      ],
+      ui_plan: [],
+    });
+    expect(gate.unknown_engines).toEqual([]);
+    expect(gate.verification).toBe('PASS');
+    expect(gate.gate).toBe('ALLOW');
+  });
+
+  test('validates engines.spector.base_url in .verity/config.json and normalizes trailing slash', async () => {
+    const dir = createRepo();
+    mkdirSync(join(dir, '.verity'), { recursive: true });
+    writeFileSync(
+      join(dir, '.verity/config.json'),
+      JSON.stringify({
+        checks: [],
+        engines: {
+          spector: { enabled: true, required_for_ui: false, base_url: 'http://localhost:3000/' },
+        },
+      }),
+    );
+    const cfg = await readOptionalVerificationConfig(dir);
+    expect(cfg?.engines?.spector?.base_url).toBe('http://localhost:3000');
+
+    writeFileSync(
+      join(dir, '.verity/config.json'),
+      JSON.stringify({
+        checks: [],
+        engines: { spector: { base_url: 'ftp://localhost:3000' } },
+      }),
+    );
+    await expect(readOptionalVerificationConfig(dir)).rejects.toThrow(/http: or https:/);
+  });
+
+  test('loads auto_waivers from .verity/invariants.yml and auto-waives matching UNKNOWN septum layers with audit trail', async () => {
+    const dir = createRepo();
+    mkdirSync(join(dir, '.verity'), { recursive: true });
+    writeFileSync(
+      join(dir, '.verity/invariants.yml'),
+      [
+        'invariants: []',
+        'auto_waivers:',
+        '  - id: WAIVE-NUXT-KNOWN-SAFE',
+        '    finding_id: "septum:unknown:resolution"',
+        '    engine: "septum"',
+        '    detail_pattern: "tsconfig_paths"',
+        '    paths: ["web/**"]',
+        '    reason: "Nuxt generated aliases are verified by nuxt typecheck."',
+      ].join('\n'),
+    );
+
+    const doc = await loadInvariantsDocument(dir);
+    expect(doc.auto_waivers.length).toBe(1);
+    expect(doc.auto_waivers[0]?.id).toBe('WAIVE-NUXT-KNOWN-SAFE');
+
+    const fp = 'e'.repeat(64);
+    const gate = evaluateStackedGate({
+      diff_fingerprint: fp,
+      layers: [
+        {
+          engine: 'septum',
+          status: 'UNKNOWN',
+          duration_ms: 5,
+          findings: [
+            {
+              id: 'septum:unknown:resolution',
+              engine: 'septum',
+              severity: 'warning',
+              code: 'ENGINE_EXECUTION_FAILED',
+              title: 'Septum boundary resolution is incomplete.',
+              detail: 'web/app/components/Alert.vue:vue:tsconfig_paths',
+            },
+          ],
+          limitations: [],
+        },
+      ],
+      correlated_findings: [],
+      matched_invariants: [],
+      waivers: [],
+      auto_waivers: doc.auto_waivers,
+      ui_plan: [],
+      changed_file_paths: ['web/app/components/Alert.vue'],
+      changed_files_count: 1,
+    });
+
+    expect(gate.unknown_engines).toEqual([]);
+    expect(gate.verification).toBe('PASS');
+    expect(gate.gate).toBe('ALLOW');
+    expect(gate.waived_findings.length).toBe(1);
+    expect(gate.waived_findings[0]?.waiver.id).toBe('auto-waiver:WAIVE-NUXT-KNOWN-SAFE');
+    expect(gate.waived_findings[0]?.waiver.reviewer).toBe('invariants.yml:auto_waivers');
+
+    // Invalid auto_waivers shape must throw
+    writeFileSync(join(dir, '.verity/invariants.yml'), 'auto_waivers:\n  - id: BAD\n');
+    await expect(loadInvariantsDocument(dir)).rejects.toThrow(/finding_id/);
   });
 });

@@ -1,6 +1,6 @@
 import type { DriftFinding, EngineId, LayerResult, UiVerificationTarget } from '../adapters/types';
 import type { EngineReadinessEntry } from '../engine-readiness';
-import type { MatchedInvariant } from '../invariants';
+import { globToRegExp, matchesAutoWaiver, type AutoWaiverRule, type MatchedInvariant } from '../invariants';
 
 export interface WaiverRecord {
   id: string;
@@ -17,7 +17,9 @@ export interface StackedGateInput {
   correlated_findings: DriftFinding[];
   matched_invariants: MatchedInvariant[];
   waivers: WaiverRecord[];
+  auto_waivers?: AutoWaiverRule[];
   ui_plan: UiVerificationTarget[];
+  changed_file_paths?: string[];
   changed_files_count?: number;
   engine_readiness?: EngineReadinessEntry[];
   extra_limitations?: string[];
@@ -37,12 +39,78 @@ export interface StackedGateResult {
 }
 
 export function evaluateStackedGate(input: StackedGateInput): StackedGateResult {
+  const invariantFindings: DriftFinding[] = [];
+  const changedPaths = input.changed_file_paths ?? [];
+  const checksLayer = input.layers.find((l) => l.engine === 'checks');
+  const spectorLayer = input.layers.find((l) => l.engine === 'spector');
+
+  for (const inv of input.matched_invariants) {
+    if (inv.co_change_paths?.length && changedPaths.length > 0) {
+      const coMatchers = inv.co_change_paths.map(globToRegExp);
+      const hasCoChange = changedPaths.some((p) => coMatchers.some((re) => re.test(p)));
+      if (!hasCoChange) {
+        invariantFindings.push({
+          id: `invariant:co-change:${inv.id}`,
+          engine: 'invariants',
+          severity: inv.severity,
+          code: 'INVARIANT_MATCHED',
+          title: `Invariant '${inv.id}' requires co-change matching [${inv.co_change_paths.join(', ')}]`,
+          file: inv.matched_files[0],
+          related_files: inv.matched_files,
+          detail: `${inv.rule} Changed files matched ${inv.paths.join(', ')}, but none matched co_change_paths.`,
+          remediation: `Update a matching file in [${inv.co_change_paths.join(', ')}] or record a justified waiver for '${`invariant:co-change:${inv.id}`}'.`,
+        });
+      }
+    }
+
+    if (inv.require_checks?.length) {
+      const checkDetails = Array.isArray(checksLayer?.metadata?.checks)
+        ? (checksLayer!.metadata!.checks as Array<{ id?: string; status?: string }>)
+        : [];
+      for (const reqCheck of inv.require_checks) {
+        const matchedCheck = checkDetails.find((c) => c.id === reqCheck);
+        if (!matchedCheck || matchedCheck.status !== 'PASS') {
+          invariantFindings.push({
+            id: `invariant:check:${inv.id}:${reqCheck}`,
+            engine: 'invariants',
+            severity: inv.severity,
+            code: 'INVARIANT_MATCHED',
+            title: `Invariant '${inv.id}' requires check '${reqCheck}' to PASS`,
+            file: inv.matched_files[0],
+            related_files: inv.matched_files,
+            detail: `${inv.rule} Check '${reqCheck}' status is '${matchedCheck?.status ?? 'NOT_CONFIGURED'}'.`,
+            remediation: `Configure and pass check '${reqCheck}' in .verity/config.json, or record a waiver.`,
+          });
+        }
+      }
+    }
+
+    if (inv.require_spector) {
+      const spectorPassedOrRan = spectorLayer?.status === 'PASS' || spectorLayer?.status === 'FAIL';
+      if (!spectorPassedOrRan) {
+        invariantFindings.push({
+          id: `invariant:spector:${inv.id}`,
+          engine: 'invariants',
+          severity: inv.severity,
+          code: 'INVARIANT_MATCHED',
+          title: `Invariant '${inv.id}' requires live Spector UI verification`,
+          file: inv.matched_files[0],
+          related_files: inv.matched_files,
+          detail: `${inv.rule} Live Spector evidence has not been attached to this run.`,
+          remediation: `Verify UI with Spector MCP and attach via verity_record_evidence, or record a waiver.`,
+        });
+      }
+    }
+  }
+
   const allFindings: DriftFinding[] = [
     ...input.layers.flatMap((l) => l.findings),
     ...input.correlated_findings,
+    ...invariantFindings,
   ];
 
-  // Match waivers strictly against both finding_id AND current diff_fingerprint.
+  // Match waivers strictly against both finding_id AND current diff_fingerprint,
+  // or via rule-based auto_waivers configured in .verity/invariants.yml.
   const activeWaiversByFinding = new Map<string, WaiverRecord>();
   for (const waiver of input.waivers) {
     if (waiver.diff_fingerprint === input.diff_fingerprint) {
@@ -50,15 +118,46 @@ export function evaluateStackedGate(input: StackedGateInput): StackedGateResult 
     }
   }
 
+  const autoWaiverRules = input.auto_waivers ?? [];
+  const resolveWaiverForTarget = (target: {
+    id: string;
+    engine?: string;
+    title?: string;
+    detail?: string;
+    file?: string;
+  }): WaiverRecord | undefined => {
+    const explicit = activeWaiversByFinding.get(target.id);
+    if (explicit) return explicit;
+    for (const rule of autoWaiverRules) {
+      if (matchesAutoWaiver(rule, target, changedPaths)) {
+        return {
+          id: `auto-waiver:${rule.id}`,
+          finding_id: target.id,
+          diff_fingerprint: input.diff_fingerprint,
+          reason: rule.reason,
+          reviewer: 'invariants.yml:auto_waivers',
+          created_at: new Date().toISOString(),
+        };
+      }
+    }
+    return undefined;
+  };
+
   const unwaivedBlocking: DriftFinding[] = [];
   const warnings: DriftFinding[] = [];
   const waivedFindings: Array<{ finding: DriftFinding; waiver: WaiverRecord }> = [];
+  const seenWaivedFindingIds = new Set<string>();
+  const recordWaived = (finding: DriftFinding, waiver: WaiverRecord): void => {
+    if (seenWaivedFindingIds.has(finding.id)) return;
+    seenWaivedFindingIds.add(finding.id);
+    waivedFindings.push({ finding, waiver });
+  };
 
   for (const finding of allFindings) {
     if (finding.severity === 'blocking') {
-      const waiver = activeWaiversByFinding.get(finding.id);
+      const waiver = resolveWaiverForTarget(finding);
       if (waiver) {
-        waivedFindings.push({ finding, waiver });
+        recordWaived(finding, waiver);
       } else {
         unwaivedBlocking.push(finding);
       }
@@ -75,11 +174,31 @@ export function evaluateStackedGate(input: StackedGateInput): StackedGateResult 
     if (layer.status === 'SKIPPED') {
       skippedEngines.push(layer.engine);
     } else if (layer.status === 'UNKNOWN') {
-      unknownEngines.push(layer.engine);
+      const engineUnknownWaiver = resolveWaiverForTarget({
+        id: `engine:unknown:${layer.engine}`,
+        engine: layer.engine,
+        title: `Engine '${layer.engine}' returned UNKNOWN`,
+        detail: layer.limitations.join(', '),
+      });
+      const matchedFindingWaivers = layer.findings.map((f) => ({
+        finding: f,
+        waiver: resolveWaiverForTarget(f),
+      }));
+      const allFindingsWaived =
+        layer.findings.length > 0 && matchedFindingWaivers.every((item) => Boolean(item.waiver));
+      if (engineUnknownWaiver || allFindingsWaived) {
+        for (const item of matchedFindingWaivers) {
+          if (item.waiver) {
+            recordWaived(item.finding, item.waiver);
+          }
+        }
+      } else {
+        unknownEngines.push(layer.engine);
+      }
     } else if (layer.status === 'FAIL') {
       // If every blocking finding in this layer was validly waived, don't fail the layer.
       const layerUnwaived = layer.findings.some(
-        (f) => f.severity === 'blocking' && !activeWaiversByFinding.has(f.id),
+        (f) => f.severity === 'blocking' && !resolveWaiverForTarget(f),
       );
       const hasBlockingFindings = layer.findings.some((f) => f.severity === 'blocking');
       if (layerUnwaived || !hasBlockingFindings) {
@@ -130,16 +249,40 @@ export function evaluateStackedGate(input: StackedGateInput): StackedGateResult 
     });
   }
 
-  // Detect zero-engine runs on non-empty diffs so Verity never returns a false ALLOW/PASS when nothing was verified.
+  // Detect zero-engine runs on non-empty diffs when at least one engine is relevant (or readiness wasn't supplied),
+  // while treating pure non-code/docs/config/asset diffs with zero relevant engines as PASS (not_applicable_to_diff).
+  const waivedUnknownEngines = new Set(
+    input.layers
+      .filter((layer) => layer.status === 'UNKNOWN' && !unknownEngines.includes(layer.engine))
+      .map((layer) => layer.engine),
+  );
   const ranActiveEngine = input.layers.some((layer) => {
     if (layer.engine === 'spector') {
       return layer.status === 'PASS' || layer.status === 'FAIL';
     }
-    return layer.status === 'PASS' || layer.status === 'WARN' || layer.status === 'FAIL';
+    return (
+      layer.status === 'PASS' ||
+      layer.status === 'WARN' ||
+      layer.status === 'FAIL' ||
+      waivedUnknownEngines.has(layer.engine)
+    );
   });
+  const hasRelevantEngine =
+    !input.engine_readiness ||
+    input.engine_readiness.length === 0 ||
+    input.engine_readiness.some((entry) => entry.relevant) ||
+    input.matched_invariants.length > 0;
+  const notApplicableDiff =
+    (input.changed_files_count ?? 0) > 0 &&
+    !ranActiveEngine &&
+    !hasRelevantEngine &&
+    unwaivedBlocking.length === 0 &&
+    failedEngines.length === 0 &&
+    unknownEngines.length === 0;
   const isUnverified =
     (input.changed_files_count ?? 0) > 0 &&
     !ranActiveEngine &&
+    hasRelevantEngine &&
     unwaivedBlocking.length === 0 &&
     failedEngines.length === 0 &&
     unknownEngines.length === 0;
@@ -173,6 +316,7 @@ export function evaluateStackedGate(input: StackedGateInput): StackedGateResult 
       ...input.layers.flatMap((l) => l.limitations),
       ...(input.extra_limitations ?? []),
       ...(input.ui_plan.length > 0 ? ['ui_verification_requires_live_spector_evidence'] : []),
+      ...(notApplicableDiff ? ['no_applicable_engines_for_diff'] : []),
       ...(isUnverified ? ['no_verification_engines_ran'] : []),
     ]),
   ].sort();
