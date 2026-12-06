@@ -2,18 +2,26 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   CallToolRequestSchema,
+  GetPromptRequestSchema,
+  ListPromptsRequestSchema,
   ListToolsRequestSchema,
+  McpError,
+  ErrorCode,
   type CallToolResult,
 } from '@modelcontextprotocol/sdk/types.js';
 import { VERITY_TOOLS, findTool } from './tools';
+import { getVerityPrompt, listVerityPrompts } from './prompts';
 import packageMetadata from '../../package.json';
+import { closePooledMcpSessions } from '../core/adapters/mcp-stdio-client';
+import { closeInProcessBridges } from '../core/adapters/in-process-bridge';
+import { VerityTelemetry } from '../core/telemetry/telemetry';
 
 export const VERITY_INSTRUCTIONS = `Verity MCP Server — Diff-First Verification Orchestrator & Evidence Ledger
 - Use 'verity_plan' before editing to check matched invariants (.verity/invariants.yml), clone/duplicate risks, and blast-radius consumers.
-- Use 'verity_verify' after editing to verify git diff across active engines (septum, strata, openapi, checks, junit), correlate cross-engine drift, and generate an atomic run under .verity/runs/.
-- When 'verity_verify' returns 'ui_plan' routes, run Spector MCP checks on those routes and record the result via 'verity_record_evidence'.
-- Use 'verity_dossier' to produce a concise 60-second review summary for human approval or PR handoff.
-Gate status ALLOW/BLOCK is advisory and strictly bound to the current diff_fingerprint.`;
+- Use 'verity_verify' after editing (candidate: 'working-tree', 'staged', or commit ref; pass verbosity: 'summary' on large diffs or atomic-commit batches) to verify git diff across active engines (septum, strata, openapi, checks, junit), correlate cross-engine drift, and generate an atomic run under .verity/runs/.
+- Fail-closed discipline: never treat verification='UNKNOWN' or 'UNVERIFIED' as ALLOW; inspect gate.unwaived_blocking and gate.limitations. MCP gate status ALLOW/BLOCK is advisory, whereas installed git pre-commit and Stop/verify-gate hooks enforce blocking until verified (and auto-scope to staged changes on staged git commit commands).
+- When 'verity_verify' returns 'ui_plan' routes, run Spector MCP checks on those routes and record the result (or a justified waiver, or rule-based auto_waivers in .verity/invariants.yml) via 'verity_record_evidence', strictly bound to the current diff_fingerprint.
+- Use 'verity_dossier' to render a concise 60-second review summary for human approval or PR handoff.`;
 
 export function createMcpServer(): Server {
   const server = new Server(
@@ -24,10 +32,26 @@ export function createMcpServer(): Server {
     {
       capabilities: {
         tools: {},
+        prompts: {},
       },
       instructions: VERITY_INSTRUCTIONS,
     },
   );
+
+  server.setRequestHandler(ListPromptsRequestSchema, async () => {
+    return listVerityPrompts();
+  });
+
+  server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+    try {
+      return getVerityPrompt(request.params.name, request.params.arguments);
+    } catch (error) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     return {
@@ -40,11 +64,17 @@ export function createMcpServer(): Server {
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToolResult> => {
+    const startedMs = performance.now();
     const { name, arguments: args = {} } = request.params;
+    const argsRecord = args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
+    const workspaceRoot =
+      typeof argsRecord.rootDir === 'string' && argsRecord.rootDir.trim()
+        ? argsRecord.rootDir.trim()
+        : process.cwd();
     const tool = findTool(name);
 
     if (!tool) {
-      return {
+      const unknownResult: CallToolResult = {
         isError: true,
         content: [
           {
@@ -53,22 +83,58 @@ export function createMcpServer(): Server {
           },
         ],
       };
+      VerityTelemetry.recordToolResponse(
+        {
+          tool: name,
+          durationMs: Math.round(performance.now() - startedMs),
+          workspaceRoot,
+          errorCode: 'UNKNOWN_TOOL',
+        },
+        unknownResult
+      );
+      return unknownResult;
     }
 
     try {
-      return await tool.handler(args);
+      const result = await tool.handler(args);
+      VerityTelemetry.recordToolResponse(
+        {
+          tool: name,
+          durationMs: Math.round(performance.now() - startedMs),
+          workspaceRoot,
+        },
+        result
+      );
+      return result;
     } catch (err: unknown) {
-      return {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      const errResult: CallToolResult = {
         isError: true,
         content: [
           {
             type: 'text',
-            text: `Tool error (${name}): ${err instanceof Error ? err.message : String(err)}`,
+            text: `Tool error (${name}): ${errorMessage}`,
           },
         ],
       };
+      VerityTelemetry.recordToolResponse(
+        {
+          tool: name,
+          durationMs: Math.round(performance.now() - startedMs),
+          workspaceRoot,
+          errorCode: 'INTERNAL_ERROR',
+          errorMessage,
+        },
+        errResult
+      );
+      return errResult;
     }
   });
+
+  server.onclose = () => {
+    void closePooledMcpSessions();
+    void closeInProcessBridges();
+  };
 
   return server;
 }
