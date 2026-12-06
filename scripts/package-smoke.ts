@@ -56,6 +56,11 @@ try {
   run('git', ['init'], projectDir);
   run('git', ['config', 'user.email', 'smoke@example.com'], projectDir);
   run('git', ['config', 'user.name', 'Smoke Test'], projectDir);
+  writeFileSync(
+    join(projectDir, 'package.json'),
+    JSON.stringify({ name: 'smoke-project', private: true, scripts: { typecheck: 'bun --version' } }, null, 2),
+  );
+  writeFileSync(join(projectDir, 'bun.lock'), '');
   writeFileSync(join(projectDir, 'src/app.ts'), 'export const version = 1;\n');
   run('git', ['add', '.'], projectDir);
   run('git', ['commit', '-m', 'init'], projectDir);
@@ -65,8 +70,9 @@ try {
   const versionOutput = run(binary, ['--version'], projectDir).trim();
   assert(versionOutput === `verity v${packageJson.version}`, `Unexpected version: ${versionOutput}`);
 
-  run(binary, ['init', '--agent', 'agents', '--json'], projectDir);
+  run(binary, ['init', '--agent', 'antigravity', '--json'], projectDir);
   assert(existsSync(join(projectDir, '.verity/invariants.yml')), 'Starter invariants.yml was not created.');
+  assert(existsSync(join(projectDir, '.verity/config.json')), 'Starter config.json was not created.');
   assert(existsSync(join(projectDir, '.agents/skills/use-verity/SKILL.md')), 'use-verity skill was not installed.');
   assert(existsSync(join(projectDir, 'AGENTS.md')), 'AGENTS.md was not installed.');
 
