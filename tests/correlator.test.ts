@@ -190,3 +190,110 @@ describe('correlateCrossEngineDrift', () => {
     expect(res.ui_plan[0]?.source_files).toEqual(['web/app/pages/baca.vue']);
   });
 });
+
+test('correlates a root endpoint and preserves method and non-root matching', () => {
+  const status = { status: 'PASS' as const, duration_ms: 0, findings: [], limitations: [] };
+  const changes = ['/', '/health'].map(path => ({ method: 'GET', path, breaking: true, change_code: 'TEST', detail: 'Changed response' }));
+  const result = correlateCrossEngineDrift(makeDiff(['openapi.yml']), [
+    { ...status, engine: 'openapi', metadata: { endpoint_changes: changes } },
+    { ...status, engine: 'strata', metadata: { flows: [
+      { file: 'root.ts', method: 'GET', url: '/?mode=check' },
+      { file: 'post.ts', method: 'POST', url: '/' },
+      { file: 'health.ts', method: 'GET', url: '/health' },
+      { file: 'fragment.ts', method: 'GET', url: '#anchor' },
+    ] } },
+  ]);
+  expect(result.findings.filter(f => f.code === 'FE_BE_CONTRACT_DRIFT').map(f => f.file).sort()).toEqual(['health.ts', 'root.ts']);
+});
+
+test('correlator preserves service identity across origins and flags ambiguous cross-origin matches as warnings', () => {
+  const baseLayer = { status: 'PASS' as const, duration_ms: 0, findings: [], limitations: [] };
+  const diff = makeDiff(['openapi.yml']);
+
+  // 1. Declared server_urls: partner API with identical GET /products must NOT trigger blocking drift, while internal caller DOES.
+  const scoped = correlateCrossEngineDrift(diff, [
+    {
+      ...baseLayer,
+      engine: 'openapi',
+      metadata: {
+        endpoint_changes: [
+          {
+            method: 'GET',
+            path: '/products',
+            change_code: 'RESPONSE_PROPERTY_REMOVED',
+            breaking: true,
+            detail: 'inStock removed',
+            spec_file: 'openapi.yml',
+            server_urls: ['https://api.internal.test'],
+          },
+        ],
+      },
+    },
+    {
+      ...baseLayer,
+      engine: 'strata',
+      metadata: {
+        flows: [
+          { file: 'src/partnerClient.ts', method: 'GET', url: 'https://partner.example.com/products' },
+          { file: 'src/internalClient.ts', method: 'GET', url: 'https://api.internal.test/products' },
+        ],
+      },
+    },
+  ]);
+  const scopedDrift = scoped.findings.filter((f) => f.code === 'FE_BE_CONTRACT_DRIFT');
+  expect(scopedDrift.length).toBe(1);
+  expect(scopedDrift[0]?.file).toBe('src/internalClient.ts');
+  expect(scopedDrift[0]?.severity).toBe('blocking');
+
+  // 2. No server_urls and no configured service_origins: cross-origin match is downgraded to warning candidate.
+  const ambiguous = correlateCrossEngineDrift(diff, [
+    {
+      ...baseLayer,
+      engine: 'openapi',
+      metadata: {
+        endpoint_changes: [
+          { method: 'GET', path: '/products', change_code: 'RESPONSE_PROPERTY_REMOVED', breaking: true, detail: 'inStock removed' },
+        ],
+      },
+    },
+    {
+      ...baseLayer,
+      engine: 'strata',
+      metadata: {
+        flows: [{ file: 'src/partnerClient.ts', method: 'GET', url: 'https://partner.example.com/products' }],
+      },
+    },
+  ]);
+  expect(ambiguous.findings[0]?.code).toBe('FE_BE_CONTRACT_DRIFT');
+  expect(ambiguous.findings[0]?.severity).toBe('warning');
+  expect(ambiguous.findings[0]?.title).toContain('Ambiguous candidate');
+
+  // 3. Server URL with custom proxy base path (/gateway/v2) still matches internal caller.
+  const proxied = correlateCrossEngineDrift(diff, [
+    {
+      ...baseLayer,
+      engine: 'openapi',
+      metadata: {
+        endpoint_changes: [
+          {
+            method: 'GET',
+            path: '/products',
+            change_code: 'RESPONSE_PROPERTY_REMOVED',
+            breaking: true,
+            detail: 'inStock removed',
+            server_urls: ['https://api.internal.test/gateway/v2'],
+          },
+        ],
+      },
+    },
+    {
+      ...baseLayer,
+      engine: 'strata',
+      metadata: {
+        flows: [{ file: 'src/proxyClient.ts', method: 'GET', url: 'https://api.internal.test/gateway/v2/products' }],
+      },
+    },
+  ]);
+  expect(proxied.findings[0]?.severity).toBe('blocking');
+  expect(proxied.findings[0]?.file).toBe('src/proxyClient.ts');
+});

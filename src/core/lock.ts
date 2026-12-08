@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { lstat, open, readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ensureWorkspaceSubdir } from './workspace-files';
@@ -15,11 +16,18 @@ interface LockPayload {
   pid: number;
   engine: string;
   acquired_at: string;
+  token: string;
+}
+
+interface BreakingGuardPayload {
+  pid: number;
+  token: string;
 }
 
 const DEFAULT_LOCK_TIMEOUT_MS = 65_000;
 const DEFAULT_STALE_MS = 180_000;
 const CORRUPT_LOCK_GRACE_MS = 2_000;
+const BREAK_GUARD_STALE_MS = 5_000;
 
 function isPidAlive(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -31,26 +39,39 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-async function tryBreakStaleLock(lockPath: string, staleMs: number): Promise<boolean> {
+async function unlinkIfTokenMatches(filePath: string, expectedToken: string): Promise<void> {
   try {
-    const info = await lstat(lockPath);
+    const info = await lstat(filePath);
+    if (info.isSymbolicLink()) return;
+    const raw = await readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as { token?: unknown };
+    if (parsed && typeof parsed.token === 'string' && parsed.token === expectedToken) {
+      await unlink(filePath);
+    }
+  } catch {
+    // ENOENT, parse error, or token mismatch: never unlink blindly.
+  }
+}
+
+async function tryBreakStaleBreakingGuard(guardPath: string): Promise<boolean> {
+  try {
+    const info = await lstat(guardPath);
     if (info.isSymbolicLink()) return false;
-    const raw = await readFile(lockPath, 'utf8');
     const ageMs = Date.now() - info.mtimeMs;
+    const raw = await readFile(guardPath, 'utf8');
     try {
-      const parsed = JSON.parse(raw) as Partial<LockPayload>;
+      const parsed = JSON.parse(raw) as Partial<BreakingGuardPayload>;
       if (typeof parsed.pid === 'number' && !isPidAlive(parsed.pid)) {
-        await unlink(lockPath);
+        await unlink(guardPath);
         return true;
       }
-      if (ageMs > staleMs) {
-        await unlink(lockPath);
+      if (ageMs > BREAK_GUARD_STALE_MS) {
+        await unlink(guardPath);
         return true;
       }
     } catch {
-      // Newly created file may briefly appear empty before write completes.
-      if (ageMs > CORRUPT_LOCK_GRACE_MS) {
-        await unlink(lockPath);
+      if (ageMs > BREAK_GUARD_STALE_MS) {
+        await unlink(guardPath);
         return true;
       }
     }
@@ -58,6 +79,89 @@ async function tryBreakStaleLock(lockPath: string, staleMs: number): Promise<boo
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
   }
   return false;
+}
+
+async function withBreakingGuard<T>(
+  lockPath: string,
+  fn: () => Promise<T>,
+  maxWaitMs = 1_500,
+): Promise<{ acquired: true; value: T } | { acquired: false }> {
+  const guardPath = `${lockPath}.breaking`;
+  const guardToken = randomUUID();
+  const guardPayload: BreakingGuardPayload = {
+    pid: process.pid,
+    token: guardToken,
+  };
+  const deadline = Date.now() + maxWaitMs;
+  let backoffMs = 10;
+
+  while (true) {
+    try {
+      const handle = await open(guardPath, 'wx', 0o600);
+      try {
+        await handle.writeFile(JSON.stringify(guardPayload) + '\n', 'utf8');
+      } catch (writeErr) {
+        await handle.close().catch(() => {});
+        await unlink(guardPath).catch(() => {});
+        throw writeErr;
+      }
+      await handle.close();
+
+      try {
+        const value = await fn();
+        return { acquired: true, value };
+      } finally {
+        await unlinkIfTokenMatches(guardPath, guardToken);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+        return { acquired: false };
+      }
+      const broke = await tryBreakStaleBreakingGuard(guardPath);
+      if (broke) continue;
+      if (Date.now() >= deadline) {
+        return { acquired: false };
+      }
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, backoffMs));
+      backoffMs = Math.min(50, backoffMs + 10);
+    }
+  }
+}
+
+async function tryBreakStaleLock(lockPath: string, staleMs: number): Promise<boolean> {
+  const guardResult = await withBreakingGuard(
+    lockPath,
+    async () => {
+      try {
+        const info = await lstat(lockPath);
+        if (info.isSymbolicLink()) return false;
+        const raw = await readFile(lockPath, 'utf8');
+        const ageMs = Date.now() - info.mtimeMs;
+        try {
+          const parsed = JSON.parse(raw) as Partial<LockPayload>;
+          if (typeof parsed.pid === 'number' && !isPidAlive(parsed.pid)) {
+            await unlink(lockPath);
+            return true;
+          }
+          if (ageMs > staleMs) {
+            await unlink(lockPath);
+            return true;
+          }
+        } catch {
+          // Newly created file may briefly appear empty before write completes.
+          if (ageMs > CORRUPT_LOCK_GRACE_MS) {
+            await unlink(lockPath);
+            return true;
+          }
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      }
+      return false;
+    },
+    500,
+  );
+  return guardResult.acquired ? guardResult.value : false;
 }
 
 export async function withEngineLock<T>(
@@ -78,6 +182,7 @@ export async function withEngineLock<T>(
     pid: process.pid,
     engine: engineName,
     acquired_at: new Date().toISOString(),
+    token: randomUUID(),
   };
 
   let acquired = false;
@@ -87,9 +192,12 @@ export async function withEngineLock<T>(
       const handle = await open(lockPath, 'wx', 0o600);
       try {
         await handle.writeFile(JSON.stringify(payload) + '\n', 'utf8');
-      } finally {
-        await handle.close();
+      } catch (writeErr) {
+        await handle.close().catch(() => {});
+        await unlink(lockPath).catch(() => {});
+        throw writeErr;
       }
+      await handle.close();
       acquired = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
@@ -106,6 +214,15 @@ export async function withEngineLock<T>(
   try {
     return await fn();
   } finally {
-    await unlink(lockPath).catch(() => {});
+    const guard = await withBreakingGuard(
+      lockPath,
+      async () => {
+        await unlinkIfTokenMatches(lockPath, payload.token);
+      },
+      1_500,
+    ).catch(() => ({ acquired: false as const }));
+    if (!guard.acquired) {
+      await unlinkIfTokenMatches(lockPath, payload.token);
+    }
   }
 }

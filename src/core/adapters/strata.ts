@@ -440,10 +440,28 @@ export const strataAdapter: VerifierAdapter = {
         for (const flow of flowItems) {
           const file = resolveRelPath(diff.workspace_root, flow.workspacePath ?? flow.filePath ?? flow.relPath ?? flow.file ?? flow.sourceFile);
           const url = typeof flow.url === 'string' ? flow.url : typeof flow.path === 'string' ? flow.path : undefined;
+          const rawUrl = typeof flow.rawUrl === 'string'
+            ? flow.rawUrl
+            : typeof flow.raw_url === 'string'
+              ? flow.raw_url
+              : undefined;
+          const resolutionStatus = typeof flow.resolutionStatus === 'string'
+            ? flow.resolutionStatus
+            : typeof flow.resolution_status === 'string'
+              ? flow.resolution_status
+              : undefined;
+          const sourceRef = typeof flow.sourceRef === 'string'
+            ? flow.sourceRef
+            : typeof flow.source_ref === 'string'
+              ? flow.source_ref
+              : undefined;
           if (file && url) {
             flows.push({
               file,
               url,
+              ...(rawUrl ? { raw_url: rawUrl } : {}),
+              ...(resolutionStatus ? { resolution_status: resolutionStatus } : {}),
+              ...(sourceRef ? { source_ref: sourceRef } : {}),
               ...(typeof flow.method === 'string' ? { method: flow.method.toUpperCase() } : {}),
               ...(typeof flow.sourceSymbol === 'string' ? { source_symbol: flow.sourceSymbol } : {}),
               ...(typeof flow.backendTargetHint === 'string' ? { backend_target_hint: flow.backendTargetHint } : {}),

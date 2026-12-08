@@ -7,6 +7,7 @@ import type {
   CommandCheckConfig,
   CommandCheckKind,
   EnginePreferenceConfig,
+  OpenApiEngineConfig,
   RunnerConfig,
   VerificationConfig,
 } from './types';
@@ -51,6 +52,34 @@ function parseEngineConfig(raw: unknown, name: string): EnginePreferenceConfig |
     ...(row.enabled !== undefined ? { enabled: row.enabled } : {}),
     ...(row.command !== undefined ? { command: row.command as string[] } : {}),
     ...(row.timeout_ms !== undefined ? { timeout_ms: row.timeout_ms } : {}),
+  };
+}
+
+function parseOpenApiEngineConfig(raw: unknown): OpenApiEngineConfig | undefined {
+  const base = parseEngineConfig(raw, 'openapi');
+  if (!base) return undefined;
+  const row = raw as Record<string, unknown>;
+  let serviceOrigins: string[] | undefined;
+  if (row.service_origins !== undefined) {
+    if (!Array.isArray(row.service_origins) || row.service_origins.some((o) => typeof o !== 'string' || !o.trim())) {
+      throw new AdapterInputError('engines.openapi.service_origins must be an array of non-empty http(s) URL strings.');
+    }
+    serviceOrigins = row.service_origins.map((rawOrigin) => {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(rawOrigin.trim());
+      } catch {
+        throw new AdapterInputError(`engines.openapi.service_origins entry '${rawOrigin}' must be a valid http(s) URL.`);
+      }
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        throw new AdapterInputError(`engines.openapi.service_origins entry '${rawOrigin}' must use http: or https: protocol.`);
+      }
+      return parsedUrl.origin.toLowerCase();
+    });
+  }
+  return {
+    ...base,
+    ...(serviceOrigins !== undefined ? { service_origins: [...new Set(serviceOrigins)] } : {}),
   };
 }
 
@@ -163,7 +192,7 @@ async function readVerificationConfigInternal(rootDir: string, optional: boolean
     engines = {
       septum: parseEngineConfig(rawEngines.septum, 'septum'),
       strata: parseEngineConfig(rawEngines.strata, 'strata'),
-      openapi: parseEngineConfig(rawEngines.openapi, 'openapi'),
+      openapi: parseOpenApiEngineConfig(rawEngines.openapi),
       spector: spectorCfg,
     };
   }

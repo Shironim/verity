@@ -9,12 +9,13 @@ import {
   septumAdapter,
   strataAdapter,
   type AdapterRuntime,
+  type EngineId,
   type LayerResult,
 } from '../adapters';
-import { evaluateSpectorLayer, normalizeSpectorEvidence, type SpectorEvidenceInput } from '../adapters/spector';
+import { evaluateSpectorLayer, normalizeSpectorEvidence, validateSpectorEvidenceTarget, type SpectorEvidenceInput } from '../adapters/spector';
 import { correlateCrossEngineDrift } from '../correlator';
 import { inspectEngineReadiness, type EngineReadinessEntry } from '../engine-readiness';
-import { classifyChangedFiles, collectGitDiff, type ChangedFileEntry, type GitDiffSnapshot } from '../git-diff';
+import { classifyChangedFiles, collectGitDiff, listUnstagedWorkingTreeDrift, type ChangedFileEntry, type GitDiffSnapshot } from '../git-diff';
 import {
   loadInvariantsDocument,
   loadRepoInvariants,
@@ -143,6 +144,29 @@ export async function planVerification(options: PlanOptions = {}): Promise<PlanR
   };
 }
 
+function buildStagedDriftLayer(engine: EngineId, driftPaths: string[]): LayerResult {
+  const sample = driftPaths.slice(0, 5).join(', ');
+  return {
+    engine,
+    status: 'UNKNOWN',
+    duration_ms: 0,
+    findings: [
+      {
+        id: `${engine}:staged-working-tree-drift`,
+        engine,
+        severity: 'blocking',
+        code: 'STAGED_WORKING_TREE_DRIFT',
+        title: `Cannot verify staged snapshot with ${engine}: working tree differs from Git index`,
+        file: driftPaths[0],
+        related_files: driftPaths.slice(0, 10),
+        detail: `Working tree has unstaged edits on ${driftPaths.length} tracked file(s) (${sample}). ${engine} reads working-tree files, so staged verification is blocked fail-closed.`,
+        remediation: 'Stage or stash unstaged edits so the working tree matches the Git index, then re-run `verity verify --candidate staged`.',
+      },
+    ],
+    limitations: ['staged_working_tree_drift'],
+  };
+}
+
 export async function runDiffVerification(options: VerifyDiffOptions = {}): Promise<VerityRunRecord> {
   const workspaceRoot = await realpath(options.rootDir ?? process.cwd());
   const baseRef = options.base?.trim() || 'HEAD';
@@ -165,6 +189,7 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
   });
 
   const engineFilter = options.engines?.length ? new Set(options.engines.map((e) => e.trim().toLowerCase())) : undefined;
+  const unstagedDrift = diff.candidate === 'staged' ? await listUnstagedWorkingTreeDrift(workspaceRoot) : [];
   const staticAdapters = [septumAdapter, strataAdapter, openapiAdapter];
 
   const layerPromises: Array<Promise<LayerResult>> = staticAdapters.map(async (adapter): Promise<LayerResult> => {
@@ -195,19 +220,31 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
         limitations: [skipReason],
       };
     }
+    if ((adapter.id === 'strata' || (adapter.id === 'septum' && diff.unborn_head)) && unstagedDrift.length > 0) {
+      return buildStagedDriftLayer(adapter.id, unstagedDrift);
+    }
     return adapter.execute({ diff, config, runtime, mode: 'verify', signal: options.signal });
   });
 
   if (config?.checks.length && (!engineFilter || engineFilter.has('checks'))) {
-    layerPromises.push(runChecksLayer(workspaceRoot, config, options.signal));
+    layerPromises.push(
+      unstagedDrift.length > 0
+        ? Promise.resolve(buildStagedDriftLayer('checks', unstagedDrift))
+        : runChecksLayer(workspaceRoot, config, options.signal),
+    );
   }
   if (config?.runner && (!engineFilter || engineFilter.has('junit'))) {
-    layerPromises.push(runJUnitLayer(workspaceRoot, config.runner, options.signal));
+    layerPromises.push(
+      unstagedDrift.length > 0
+        ? Promise.resolve(buildStagedDriftLayer('junit', unstagedDrift))
+        : runJUnitLayer(workspaceRoot, config.runner, options.signal),
+    );
   }
 
   const layers = await Promise.all(layerPromises);
   const correlation = correlateCrossEngineDrift(diff, layers, {
     spectorBaseUrl: config?.engines?.spector?.base_url,
+    openapiServiceOrigins: config?.engines?.openapi?.service_origins,
   });
 
   const spectorEnabled = config?.engines?.spector?.enabled !== false && (!engineFilter || engineFilter.has('spector'));
@@ -216,6 +253,7 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
       correlation.ui_plan,
       [],
       Boolean(config?.engines?.spector?.required_for_ui),
+      config?.engines?.spector?.base_url,
     );
     layers.push(spectorLayer);
   }
@@ -276,6 +314,12 @@ export async function recordRunEvidence(options: RecordEvidenceOptions): Promise
     throw new AdapterInputError(`Verification run '${options.runId}' was not found or is invalid.`);
   }
 
+  const config = await readOptionalVerificationConfig(workspaceRoot);
+  const normalizedSpector = options.spector ? normalizeSpectorEvidence(options.spector) : undefined;
+  if (normalizedSpector) {
+    validateSpectorEvidenceTarget(normalizedSpector, existing.ui_plan, config?.engines?.spector?.base_url);
+  }
+
   // Bind attachment strictly to the current workspace diff fingerprint so stale waivers/UI checks cannot pass silently.
   const currentDiff = await collectGitDiff(workspaceRoot, existing.base_ref, existing.candidate);
   if (currentDiff.diff_fingerprint !== existing.diff_fingerprint) {
@@ -284,9 +328,7 @@ export async function recordRunEvidence(options: RecordEvidenceOptions): Promise
     );
   }
 
-  const config = await readOptionalVerificationConfig(workspaceRoot);
   const invariantsDoc = await loadInvariantsDocument(workspaceRoot);
-  const normalizedSpector = options.spector ? normalizeSpectorEvidence(options.spector) : undefined;
   let newWaiver: WaiverRecord | undefined;
   if (options.waiver) {
     if (!options.waiver.finding_id.trim() || !options.waiver.reason.trim() || !options.waiver.reviewer.trim()) {
@@ -312,6 +354,7 @@ export async function recordRunEvidence(options: RecordEvidenceOptions): Promise
       current.ui_plan,
       spectorEvidence,
       Boolean(config?.engines?.spector?.required_for_ui),
+      config?.engines?.spector?.base_url,
     );
     const layers = [
       ...current.layers.filter((l) => l.engine !== 'spector'),

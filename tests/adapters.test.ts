@@ -14,7 +14,7 @@ import {
   runStrataInProcessSession,
 } from '../src/core/adapters/in-process-bridge';
 import { extractRelativeRefPaths } from '../src/core/adapters/openapi';
-import { evaluateSpectorLayer, normalizeSpectorEvidence } from '../src/core/adapters/spector';
+import { evaluateSpectorLayer, normalizeSpectorEvidence, validateSpectorEvidenceTarget } from '../src/core/adapters/spector';
 import type { GitDiffSnapshot } from '../src/core/git-diff';
 
 const tempDirs: string[] = [];
@@ -255,6 +255,101 @@ describe('Engine adapters', () => {
 
     const passed = evaluateSpectorLayer(uiPlan, [normalizeSpectorEvidence({ route: '/checkout', status: 'PASS' })], true);
     expect(passed.status).toBe('PASS');
+  });
+
+  test('Spector binds a concrete URL to the exact dynamic plan target and origin', () => {
+    const route = 'http://localhost:3000/products/[sku]';
+    const other = 'http://localhost:3000/orders/[id]';
+    const uiPlan = [route, other].map((route) => ({ route, source_files: [], suggested_checks: [], reason: 'changed' }));
+    const sample = normalizeSpectorEvidence({
+      route: 'http://localhost:3000/products/mug/?variant=large#stock',
+      planned_route: route,
+      status: 'PASS',
+    });
+    expect(() => validateSpectorEvidenceTarget(sample, uiPlan)).not.toThrow();
+    expect(() => validateSpectorEvidenceTarget({ ...sample, planned_route: '/products/[sku]' }, uiPlan)).toThrow('exact target');
+    expect(() => validateSpectorEvidenceTarget({ ...sample, planned_route: '/products/[sku]' }, [
+      { ...uiPlan[0]!, route: '/products/[sku]' },
+    ])).not.toThrow();
+    expect(evaluateSpectorLayer(uiPlan, [sample], true).metadata).toEqual({
+      verified_routes: [route],
+      pending_routes: [other],
+    });
+
+    for (const route of [
+      '/products/mug',
+      'http://localhost:3001/products/mug',
+      'https://localhost:3000/products/mug',
+      'http://user@localhost:3000/products/mug',
+      'http://localhost:3000/orders/mug',
+      'http://localhost:3000/products/',
+      'http://localhost:3000/products/mug/extra',
+      'http://localhost:3000/products/[sku]',
+      'http://localhost:3000/products/%5Bsku%5D',
+      'http://localhost:3000/products/mug%2Fextra',
+      'http://localhost:3000/products/%zz',
+    ]) {
+      expect(() => validateSpectorEvidenceTarget({ ...sample, route }, uiPlan)).toThrow('concrete HTTP(S) URL');
+    }
+    const oldTemplateEvidence = normalizeSpectorEvidence({ route, status: 'PASS' });
+    expect(() => validateSpectorEvidenceTarget(oldTemplateEvidence, uiPlan)).toThrow('concrete Chrome URL');
+    expect(evaluateSpectorLayer(uiPlan, [oldTemplateEvidence], true).metadata?.pending_routes).toEqual([route, other]);
+
+    const failed = { ...sample, route: 'http://localhost:3000/products/lamp', status: 'FAIL' as const };
+    const result = evaluateSpectorLayer([uiPlan[0]!], [sample, failed], true);
+    expect(result.status).toBe('FAIL');
+    expect(result.findings.map((finding) => finding.code)).toEqual(['UI_REGRESSION_DETECTED']);
+  });
+
+  test('Spector blocks bare <dev-route-for-changed-ui> placeholder PASS and requires concrete URL + screenshot', () => {
+    const placeholder = '<dev-route-for-changed-ui>';
+    const uiPlan = [{ route: placeholder, source_files: ['src/App.vue'], suggested_checks: [], reason: 'unmapped' }];
+
+    const barePass = normalizeSpectorEvidence({ route: placeholder, status: 'PASS' });
+    expect(() => validateSpectorEvidenceTarget(barePass, uiPlan)).toThrow(/Cannot verify placeholder/);
+    const pendingRes = evaluateSpectorLayer(uiPlan, [barePass], true);
+    expect(pendingRes.status).toBe('FAIL');
+    expect(pendingRes.findings[0]?.code).toBe('UI_VERIFICATION_PENDING');
+    expect(pendingRes.metadata?.pending_routes).toEqual([placeholder]);
+
+    const noScreenshotPass = normalizeSpectorEvidence({
+      route: 'http://localhost:3000/dashboard',
+      planned_route: placeholder,
+      status: 'PASS',
+    });
+    expect(() => validateSpectorEvidenceTarget(noScreenshotPass, uiPlan)).toThrow(/screenshot_paths/);
+    expect(evaluateSpectorLayer(uiPlan, [noScreenshotPass], true).status).toBe('FAIL');
+
+    const wrongOriginPass = normalizeSpectorEvidence({
+      route: 'http://localhost:4000/dashboard',
+      planned_route: placeholder,
+      status: 'PASS',
+      screenshot_paths: ['artifacts/dash.png'],
+    });
+    expect(() => validateSpectorEvidenceTarget(wrongOriginPass, uiPlan, 'http://localhost:3000')).toThrow(/does not match configured/);
+
+    const validPass = normalizeSpectorEvidence({
+      route: 'http://localhost:3000/dashboard',
+      planned_route: placeholder,
+      status: 'PASS',
+      screenshot_paths: ['artifacts/dash.png'],
+    });
+    expect(() => validateSpectorEvidenceTarget(validPass, uiPlan, 'http://localhost:3000')).not.toThrow();
+    const verifiedRes = evaluateSpectorLayer(uiPlan, [validPass], true, 'http://localhost:3000');
+    expect(verifiedRes.status).toBe('PASS');
+    expect(verifiedRes.metadata?.verified_routes).toEqual([placeholder]);
+    expect(verifiedRes.metadata?.evidence_provenance).toEqual([
+      { route: 'http://localhost:3000/dashboard', planned_route: placeholder, provenance: 'browser_artifact' },
+    ]);
+
+    const concreteFailNoShot = normalizeSpectorEvidence({
+      route: 'http://localhost:3000/dashboard',
+      planned_route: placeholder,
+      status: 'FAIL',
+      console_errors: ['TypeError: x is undefined'],
+    });
+    expect(() => validateSpectorEvidenceTarget(concreteFailNoShot, uiPlan)).not.toThrow();
+    expect(evaluateSpectorLayer(uiPlan, [concreteFailNoShot], true).status).toBe('FAIL');
   });
 
   test('strataAdapter fails closed (UNKNOWN) on health/flows/inspect errors and flags diff truncation', async () => {

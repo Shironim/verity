@@ -39,13 +39,17 @@ export interface EnginePreferenceConfig {
   timeout_ms?: number;
 }
 
+export interface OpenApiEngineConfig extends EnginePreferenceConfig {
+  service_origins?: string[];
+}
+
 export interface VerificationConfig {
   runner?: RunnerConfig;
   checks: CommandCheckConfig[];
   engines?: {
     septum?: EnginePreferenceConfig;
     strata?: EnginePreferenceConfig;
-    openapi?: EnginePreferenceConfig;
+    openapi?: OpenApiEngineConfig;
     spector?: { enabled?: boolean; required_for_ui?: boolean; base_url?: string };
   };
 }

@@ -116,6 +116,21 @@ export async function getUnstagedDiffPaths(rootDir: string, paths: string[]): Pr
     .filter((rel): rel is string => Boolean(rel));
 }
 
+/**
+ * Lists tracked workspace-relative paths whose working-tree bytes differ from the Git index.
+ */
+export async function listUnstagedWorkingTreeDrift(rootDir: string): Promise<string[]> {
+  const workspaceRoot = await realpath(rootDir);
+  const repoRoot = (await runGit(workspaceRoot, ['rev-parse', '--show-toplevel'])).trim();
+  const out = await runGit(repoRoot, ['diff', '--no-ext-diff', '--name-only', '-z'], true);
+  return out
+    .split('\0')
+    .filter(Boolean)
+    .map((repoRel) => toWorkspaceRelative(repoRoot, workspaceRoot, repoRel))
+    .filter((rel): rel is string => Boolean(rel))
+    .sort();
+}
+
 async function isUnbornHead(repoRoot: string): Promise<boolean> {
   try {
     await runGit(repoRoot, ['symbolic-ref', '-q', 'HEAD']);
@@ -409,6 +424,36 @@ export async function collectGitDiff(
   };
 }
 
+async function readGitBlob(
+  repoRoot: string,
+  objectSpec: string,
+  repoRelPath: string,
+  maxBytes: number,
+  preserveIndexEnv: boolean,
+): Promise<Buffer | null> {
+  const normalizedPath = repoRelPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalizedPath || normalizedPath.includes('\0') || normalizedPath.split('/').includes('..')) {
+    throw new AdapterInputError(`Invalid repository-relative path '${repoRelPath}'.`);
+  }
+  try {
+    const result = await execFileAsync('git', ['--literal-pathspecs', 'show', `${objectSpec}:${normalizedPath}`], {
+      cwd: repoRoot,
+      env: preserveIndexEnv ? process.env : cleanGitEnv(),
+      encoding: 'buffer',
+      maxBuffer: maxBytes,
+      timeout: GIT_TIMEOUT_MS,
+    });
+    return result.stdout as unknown as Buffer;
+  } catch (error) {
+    const err = error as { stderr?: Buffer | string; code?: string | number };
+    const stderr = Buffer.isBuffer(err.stderr) ? err.stderr.toString('utf8') : String(err.stderr ?? '');
+    if (/exists on disk, but not in|does not exist in|path .* not in|invalid object name/i.test(stderr) || err.code === 128) {
+      return null;
+    }
+    throw error;
+  }
+}
+
 /**
  * Reads a single file blob from a Git commit via `git show <sha>:<repoRelPath>` without
  * checking out the entire repository. Returns `null` if the path does not exist at `commitSha`.
@@ -420,25 +465,17 @@ export async function readGitFileAtCommit(
   maxBytes: number = MAX_HASHED_FILE_BYTES,
 ): Promise<Buffer | null> {
   const safeSha = validateRefName(commitSha, 'commit SHA');
-  const normalizedPath = repoRelPath.replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!normalizedPath || normalizedPath.includes('\0') || normalizedPath.split('/').includes('..')) {
-    throw new AdapterInputError(`Invalid repository-relative path '${repoRelPath}'.`);
-  }
-  try {
-    const result = await execFileAsync('git', ['--literal-pathspecs', 'show', `${safeSha}:${normalizedPath}`], {
-      cwd: repoRoot,
-      env: cleanGitEnv(),
-      encoding: 'buffer',
-      maxBuffer: maxBytes,
-      timeout: GIT_TIMEOUT_MS,
-    });
-    return result.stdout as unknown as Buffer;
-  } catch (error) {
-    const err = error as { stderr?: Buffer | string; code?: string | number };
-    const stderr = Buffer.isBuffer(err.stderr) ? err.stderr.toString('utf8') : String(err.stderr ?? '');
-    if (/exists on disk, but not in|does not exist in|path .* not in/i.test(stderr) || err.code === 128) {
-      return null;
-    }
-    throw error;
-  }
+  return readGitBlob(repoRoot, safeSha, repoRelPath, maxBytes, false);
+}
+
+/**
+ * Reads a single file blob from the Git index via `git show :<repoRelPath>` without
+ * touching the working tree. Returns `null` if the path is not staged in the index.
+ */
+export async function readGitFileAtIndex(
+  repoRoot: string,
+  repoRelPath: string,
+  maxBytes: number = MAX_HASHED_FILE_BYTES,
+): Promise<Buffer | null> {
+  return readGitBlob(repoRoot, '', repoRelPath, maxBytes, true);
 }

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { parseDocument } from 'yaml';
-import { EMPTY_TREE_SHA, readGitFileAtCommit, type GitDiffSnapshot } from '../git-diff';
+import { EMPTY_TREE_SHA, readGitFileAtCommit, readGitFileAtIndex, type GitDiffSnapshot } from '../git-diff';
 import type { VerificationConfig } from '../verification/types';
 import { isWithin, readBoundedWorkspaceFile } from '../workspace-files';
 import {
@@ -194,6 +194,44 @@ async function materializeRefScopedSpecs(options: {
   return written;
 }
 
+function extractOpenApiServerUrls(source: string): string[] {
+  try {
+    const doc = parseDocument(source, { uniqueKeys: false });
+    if (doc.errors.length > 0) return [];
+    const parsed = doc.toJS({ maxAliasCount: 50 });
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+    const spec = parsed as Record<string, unknown>;
+    const urls: string[] = [];
+
+    if (Array.isArray(spec.servers)) {
+      for (const entry of spec.servers) {
+        if (!entry || typeof entry !== 'object') continue;
+        const rawUrl = (entry as Record<string, unknown>).url;
+        if (typeof rawUrl === 'string' && rawUrl.trim()) {
+          urls.push(rawUrl.trim());
+        }
+      }
+    }
+
+    if (typeof spec.host === 'string' && spec.host.trim()) {
+      const host = spec.host.trim();
+      const basePath = typeof spec.basePath === 'string' ? spec.basePath.trim() : '';
+      const rawSchemes = Array.isArray(spec.schemes)
+        ? spec.schemes.filter((s): s is string => typeof s === 'string' && /^(?:https?)$/i.test(s.trim()))
+        : [];
+      const schemes = rawSchemes.length > 0 ? rawSchemes : ['https'];
+      for (const scheme of schemes) {
+        const suffix = basePath ? (basePath.startsWith('/') ? basePath : `/${basePath}`) : '';
+        urls.push(`${scheme.toLowerCase()}://${host}${suffix}`);
+      }
+    }
+
+    return [...new Set(urls)];
+  } catch {
+    return [];
+  }
+}
+
 function parseDiffEndpoint(entry: Record<string, unknown>): { method: string; path: string } {
   const rawMethod = typeof entry.method === 'string' ? entry.method.trim().toUpperCase() : '';
   const rawPath = typeof entry.path === 'string' ? entry.path.trim() : '';
@@ -255,10 +293,13 @@ export const openapiAdapter: VerifierAdapter = {
       }
     };
 
+    const isStaged = diff.candidate === 'staged';
     const readCandidateFile = (workspaceRel: string): Promise<Buffer | null> =>
       diff.candidate_sha
         ? readGitFileAtCommit(diff.repo_root, diff.candidate_sha, toRepoRel(workspaceRel), MAX_SPEC_COPY_BYTES)
-        : readWorkingFile(workspaceRel);
+        : isStaged
+          ? readGitFileAtIndex(diff.repo_root, toRepoRel(workspaceRel), MAX_SPEC_COPY_BYTES)
+          : readWorkingFile(workspaceRel);
 
     const affectedSpecSet = new Set<string>(diff.buckets.openapi_files);
     const indirectTriggeredSpecs = new Set<string>();
@@ -300,7 +341,7 @@ export const openapiAdapter: VerifierAdapter = {
           return Boolean(meta && meta.status !== 'A' && meta.status !== 'D');
         });
 
-    const needsSandbox = Boolean(diff.candidate_sha) || specsToDiff.length > 0;
+    const needsSandbox = Boolean(diff.candidate_sha) || isStaged || specsToDiff.length > 0;
     const sandboxRoot = needsSandbox ? await mkdtemp(join(tmpdir(), 'verity-oas-diff-')) : undefined;
 
     try {
@@ -310,23 +351,23 @@ export const openapiAdapter: VerifierAdapter = {
         const nonDeletedSpecs = targetSpecs.filter(
           (specRel) => diff.changed_files.find((c) => c.path === specRel)?.status !== 'D',
         );
-        if (diff.candidate_sha) {
-          const candSha = diff.candidate_sha;
-          await materializeRefScopedSpecs({
-            entryRelPaths: nonDeletedSpecs,
-            targetDir: targetCopyRoot,
-            readFileBytes: (rel) => readGitFileAtCommit(diff.repo_root, candSha, toRepoRel(rel), MAX_SPEC_COPY_BYTES),
-          });
-        } else {
-          await materializeRefScopedSpecs({
-            entryRelPaths: nonDeletedSpecs,
-            targetDir: targetCopyRoot,
-            readFileBytes: readWorkingFile,
-          });
-        }
+        await materializeRefScopedSpecs({
+          entryRelPaths: nonDeletedSpecs,
+          targetDir: targetCopyRoot,
+          readFileBytes: diff.candidate_sha || isStaged ? readCandidateFile : readWorkingFile,
+        });
       }
 
-      const checkRoot = diff.candidate_sha && targetCopyRoot ? targetCopyRoot : diff.workspace_root;
+      const checkRoot = (diff.candidate_sha || isStaged) && targetCopyRoot ? targetCopyRoot : diff.workspace_root;
+      const specServerUrls = new Map<string, string[]>();
+      const getSpecServerUrls = async (specRel: string): Promise<string[]> => {
+        const cached = specServerUrls.get(specRel);
+        if (cached) return cached;
+        const bytes = await readCandidateFile(specRel);
+        const extracted = bytes ? extractOpenApiServerUrls(bytes.toString('utf8')) : [];
+        specServerUrls.set(specRel, extracted);
+        return extracted;
+      };
       for (const specRel of targetSpecs) {
         const changedMeta = diff.changed_files.find((c) => c.path === specRel);
         if (changedMeta?.status === 'D') continue;
@@ -437,12 +478,21 @@ export const openapiAdapter: VerifierAdapter = {
               const breaking = Array.isArray(parsedDiff.breaking) ? (parsedDiff.breaking as Array<Record<string, unknown>>) : [];
               const nonBreaking = Array.isArray(parsedDiff.nonBreaking) ? (parsedDiff.nonBreaking as Array<Record<string, unknown>>) : [];
 
+              const serverUrls = await getSpecServerUrls(specRel);
               for (const b of breaking) {
                 const { method, path } = parseDiffEndpoint(b);
                 const changeCode = String(b.code ?? 'BREAKING_CHANGE');
                 const endpointLabel = [method, path].filter(Boolean).join(' ') || 'unknown endpoint';
                 const detail = String(b.message ?? `${changeCode} on ${endpointLabel}`);
-                endpointChanges.push({ method, path, change_code: changeCode, breaking: true, detail });
+                endpointChanges.push({
+                  method,
+                  path,
+                  change_code: changeCode,
+                  breaking: true,
+                  detail,
+                  spec_file: specRel,
+                  ...(serverUrls.length > 0 ? { server_urls: serverUrls } : {}),
+                });
                 findings.push({
                   id: `openapi:breaking:${specRel}:${method}:${path}:${changeCode}`,
                   engine: 'openapi',
@@ -460,7 +510,15 @@ export const openapiAdapter: VerifierAdapter = {
                 const changeCode = String(nb.code ?? 'NON_BREAKING_CHANGE');
                 const endpointLabel = [method, path].filter(Boolean).join(' ') || 'unknown endpoint';
                 const detail = String(nb.message ?? `${changeCode} on ${endpointLabel}`);
-                endpointChanges.push({ method, path, change_code: changeCode, breaking: false, detail });
+                endpointChanges.push({
+                  method,
+                  path,
+                  change_code: changeCode,
+                  breaking: false,
+                  detail,
+                  spec_file: specRel,
+                  ...(serverUrls.length > 0 ? { server_urls: serverUrls } : {}),
+                });
               }
             } catch {
               sawInfraUnknown = true;

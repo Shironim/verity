@@ -22,28 +22,96 @@ interface PooledSessionEntry {
   tail: Promise<unknown>;
   idleTimer?: ReturnType<typeof setTimeout>;
   closed: boolean;
+  closePromise?: Promise<void>;
 }
 
 const pooledSessions = new Map<string, PooledSessionEntry>();
+const inflightStdioInits = new Map<string, Promise<PooledSessionEntry>>();
+
+function createAbortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error(typeof signal?.reason === 'string' && signal.reason ? signal.reason : 'Aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  signal.throwIfAborted?.();
+  throw createAbortError(signal);
+}
+
+async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  throwIfAborted(signal);
+  if (!signal) return await promise;
+
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_, reject) => {
+    onAbort = () => {
+      reject(createAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+
+  try {
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
 
 function isTransportBrokenError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
   return /not connected|transport closed|connection closed|epipe|broken pipe|eof|stdio/i.test(msg);
 }
 
-async function evictPooledSession(key: string): Promise<void> {
-  const entry = pooledSessions.get(key);
-  if (!entry) return;
-  pooledSessions.delete(key);
+async function closePooledEntry(entry: PooledSessionEntry): Promise<void> {
+  if (entry.closePromise) {
+    await entry.closePromise;
+    return;
+  }
   entry.closed = true;
-  if (entry.idleTimer) clearTimeout(entry.idleTimer);
-  await entry.client.close().catch(() => {});
-  await entry.transport.close().catch(() => {});
+  if (entry.idleTimer) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = undefined;
+  }
+  entry.closePromise = (async () => {
+    await entry.client.close().catch(() => {});
+    await entry.transport.close().catch(() => {});
+  })();
+  await entry.closePromise;
+}
+
+async function evictPooledSession(key: string, expectedEntry?: PooledSessionEntry): Promise<void> {
+  const current = pooledSessions.get(key);
+  if (expectedEntry) {
+    if (current === expectedEntry) {
+      pooledSessions.delete(key);
+    }
+    await closePooledEntry(expectedEntry);
+    return;
+  }
+  if (!current) return;
+  pooledSessions.delete(key);
+  await closePooledEntry(current);
 }
 
 export async function closePooledMcpSessions(): Promise<void> {
-  const keys = [...pooledSessions.keys()];
-  await Promise.all(keys.map((k) => evictPooledSession(k)));
+  while (inflightStdioInits.size > 0 || pooledSessions.size > 0) {
+    const pendingInits = [...inflightStdioInits.values()];
+    if (pendingInits.length > 0) {
+      const settled = await Promise.allSettled(pendingInits);
+      for (const result of settled) {
+        if (result.status === 'fulfilled') {
+          await evictPooledSession(result.value.key, result.value);
+        }
+      }
+    }
+    const keys = [...pooledSessions.keys()];
+    if (keys.length > 0) {
+      await Promise.all(keys.map((k) => evictPooledSession(k)));
+    }
+  }
 }
 
 export function getPooledMcpSessionCount(): number {
@@ -71,6 +139,8 @@ async function openFreshMcpSession(
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<{ client: Client; transport: StdioClientTransport; session: McpSession }> {
+  throwIfAborted(signal);
+
   const client = new Client({ name: 'verity-orchestrator', version: '1.0.0' });
   const transport = new StdioClientTransport({
     command,
@@ -86,13 +156,20 @@ async function openFreshMcpSession(
     }, timeoutMs);
   });
 
-  const onAbort = () => {
-    transport.close().catch(() => {});
-  };
-  signal?.addEventListener('abort', onAbort, { once: true });
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_, reject) => {
+    if (!signal) return;
+    onAbort = () => {
+      transport.close().catch(() => {});
+      reject(createAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 
   try {
-    await Promise.race([client.connect(transport), deadlinePromise]);
+    await Promise.race(
+      signal ? [client.connect(transport), deadlinePromise, abortPromise] : [client.connect(transport), deadlinePromise],
+    );
     return { client, transport, session: makeMcpSession(client) };
   } catch (error) {
     await client.close().catch(() => {});
@@ -100,9 +177,84 @@ async function openFreshMcpSession(
     throw error;
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer);
-    signal?.removeEventListener('abort', onAbort);
+    if (onAbort) signal?.removeEventListener('abort', onAbort);
   }
 }
+
+async function getOrCreatePooledEntry(
+  key: string,
+  command: string,
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ entry: PooledSessionEntry; isReused: boolean }> {
+  throwIfAborted(signal);
+
+  const existing = pooledSessions.get(key);
+  if (existing && !existing.closed) {
+    return { entry: existing, isReused: true };
+  }
+
+  const inflight = inflightStdioInits.get(key);
+  if (inflight) {
+    const entry = await raceWithAbort(inflight, signal);
+    if (!entry.closed) {
+      return { entry, isReused: true };
+    }
+    return await getOrCreatePooledEntry(key, command, args, cwd, timeoutMs, signal);
+  }
+
+  let initPromise!: Promise<PooledSessionEntry>;
+  initPromise = (async () => {
+    await Promise.resolve();
+    try {
+      while (pooledSessions.size >= MAX_POOLED_SESSIONS) {
+        const oldestKey = pooledSessions.keys().next().value;
+        if (!oldestKey) break;
+        await evictPooledSession(oldestKey);
+      }
+
+      const opened = await openFreshMcpSession(command, args, cwd, timeoutMs);
+
+      while (pooledSessions.size >= MAX_POOLED_SESSIONS) {
+        const oldestKey = pooledSessions.keys().next().value;
+        if (!oldestKey) break;
+        await evictPooledSession(oldestKey);
+      }
+
+      const created: PooledSessionEntry = {
+        key,
+        client: opened.client,
+        transport: opened.transport,
+        session: opened.session,
+        tail: Promise.resolve(),
+        closed: false,
+      };
+      const displaced = pooledSessions.get(key);
+      if (displaced && displaced !== created) {
+        await evictPooledSession(key, displaced);
+      }
+      pooledSessions.set(key, created);
+      return created;
+    } finally {
+      if (inflightStdioInits.get(key) === initPromise) {
+        inflightStdioInits.delete(key);
+      }
+    }
+  })();
+
+  inflightStdioInits.set(key, initPromise);
+  initPromise.catch(() => {});
+  const entry = await raceWithAbort(initPromise, signal);
+  return { entry, isReused: false };
+}
+
+type QueueOutcome<T> =
+  | { kind: 'ok'; value: T }
+  | { kind: 'closed_before_start' }
+  | { kind: 'transport_broken'; error: unknown }
+  | { kind: 'error'; error: unknown };
 
 export function createDefaultAdapterRuntime(runtimeOptions: AdapterRuntimeOptions = {}): AdapterRuntime {
   const poolEnabled = Boolean(runtimeOptions.poolSessions);
@@ -139,6 +291,7 @@ export function createDefaultAdapterRuntime(runtimeOptions: AdapterRuntimeOption
       const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
       if (!poolEnabled) {
+        throwIfAborted(options.signal);
         const opened = await openFreshMcpSession(command, args, options.cwd, timeoutMs, options.signal);
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
         const deadlinePromise = new Promise<never>((_, reject) => {
@@ -146,95 +299,178 @@ export function createDefaultAdapterRuntime(runtimeOptions: AdapterRuntimeOption
             reject(new Error(`MCP session '${command} ${args.join(' ')}' timed out after ${timeoutMs}ms.`));
           }, timeoutMs);
         });
-        const onAbort = () => {
-          opened.transport.close().catch(() => {});
-        };
-        options.signal?.addEventListener('abort', onAbort, { once: true });
+        let onAbort: (() => void) | undefined;
+        const abortPromise = new Promise<never>((_, reject) => {
+          if (!options.signal) return;
+          onAbort = () => {
+            opened.transport.close().catch(() => {});
+            reject(createAbortError(options.signal));
+          };
+          options.signal.addEventListener('abort', onAbort, { once: true });
+        });
         try {
-          return await Promise.race([fn(opened.session), deadlinePromise]);
+          return await Promise.race(
+            options.signal
+              ? [fn(opened.session), deadlinePromise, abortPromise]
+              : [fn(opened.session), deadlinePromise],
+          );
         } finally {
           if (timeoutTimer) clearTimeout(timeoutTimer);
-          options.signal?.removeEventListener('abort', onAbort);
+          if (onAbort) options.signal?.removeEventListener('abort', onAbort);
           await opened.client.close().catch(() => {});
           await opened.transport.close().catch(() => {});
         }
       }
 
       const key = `${command}\0${args.join('\0')}\0${options.cwd}`;
-      const runOnEntry = async (entry: PooledSessionEntry): Promise<T> => {
+
+      const runOnEntry = async (entry: PooledSessionEntry): Promise<QueueOutcome<T>> => {
+        if (entry.closed) {
+          return { kind: 'closed_before_start' };
+        }
+        throwIfAborted(options.signal);
+
         if (entry.idleTimer) {
           clearTimeout(entry.idleTimer);
           entry.idleTimer = undefined;
         }
-        // Refresh LRU order
-        pooledSessions.delete(key);
-        pooledSessions.set(key, entry);
+        if (pooledSessions.get(key) === entry) {
+          // Refresh LRU order
+          pooledSessions.delete(key);
+          pooledSessions.set(key, entry);
+        }
 
+        let timedOut = false;
+        let aborted = false;
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
         const deadlinePromise = new Promise<never>((_, reject) => {
           timeoutTimer = setTimeout(() => {
+            timedOut = true;
             reject(new Error(`MCP session '${command} ${args.join(' ')}' timed out after ${timeoutMs}ms.`));
           }, timeoutMs);
         });
+
+        let onAbort: (() => void) | undefined;
+        const abortPromise = new Promise<never>((_, reject) => {
+          if (!options.signal) return;
+          onAbort = () => {
+            aborted = true;
+            reject(createAbortError(options.signal));
+          };
+          options.signal.addEventListener('abort', onAbort, { once: true });
+        });
+
         try {
-          return await Promise.race([fn(entry.session), deadlinePromise]);
+          const value = await Promise.race(
+            options.signal
+              ? [fn(entry.session), deadlinePromise, abortPromise]
+              : [fn(entry.session), deadlinePromise],
+          );
+          return { kind: 'ok', value };
+        } catch (err) {
+          if (timedOut || aborted) {
+            await evictPooledSession(key, entry);
+            return { kind: 'error', error: err };
+          }
+          if (isTransportBrokenError(err)) {
+            await evictPooledSession(key, entry);
+            return { kind: 'transport_broken', error: err };
+          }
+          return { kind: 'error', error: err };
         } finally {
           if (timeoutTimer) clearTimeout(timeoutTimer);
-          if (!entry.closed) {
+          if (onAbort) options.signal?.removeEventListener('abort', onAbort);
+          if (!entry.closed && !timedOut && !aborted) {
             entry.idleTimer = setTimeout(() => {
-              void evictPooledSession(key);
+              void evictPooledSession(key, entry);
             }, idleTtlMs);
             entry.idleTimer.unref();
           }
         }
       };
 
-      let entry = pooledSessions.get(key);
-      let isReused = Boolean(entry && !entry.closed);
-      if (!entry || entry.closed) {
-        while (pooledSessions.size >= MAX_POOLED_SESSIONS) {
-          const oldestKey = pooledSessions.keys().next().value;
-          if (!oldestKey) break;
-          await evictPooledSession(oldestKey);
+      const runQueuedOnEntry = (targetEntry: PooledSessionEntry): Promise<QueueOutcome<T>> => {
+        if (options.signal?.aborted) {
+          return Promise.reject(createAbortError(options.signal));
         }
-        const opened = await openFreshMcpSession(command, args, options.cwd, timeoutMs, options.signal);
-        entry = {
-          key,
-          client: opened.client,
-          transport: opened.transport,
-          session: opened.session,
-          tail: Promise.resolve(),
-          closed: false,
-        };
-        pooledSessions.set(key, entry);
-        isReused = false;
-      }
 
-      const runQueued = (targetEntry: PooledSessionEntry): Promise<T> => {
-        const next = targetEntry.tail.then(() => runOnEntry(targetEntry));
-        targetEntry.tail = next.catch(() => {});
-        return next;
+        let started = false;
+        let queueAborted = false;
+        let onQueueAbort: (() => void) | undefined;
+
+        const abortWhileQueued = new Promise<never>((_, reject) => {
+          if (!options.signal) return;
+          onQueueAbort = () => {
+            if (started) return;
+            queueAborted = true;
+            reject(createAbortError(options.signal));
+          };
+          options.signal.addEventListener('abort', onQueueAbort, { once: true });
+        });
+
+        const next = targetEntry.tail.then(async (): Promise<QueueOutcome<T>> => {
+          if (onQueueAbort) {
+            options.signal?.removeEventListener('abort', onQueueAbort);
+          }
+          if (queueAborted || options.signal?.aborted) {
+            throw createAbortError(options.signal);
+          }
+          if (targetEntry.closed) {
+            return { kind: 'closed_before_start' };
+          }
+          started = true;
+          return await runOnEntry(targetEntry);
+        });
+        targetEntry.tail = next.then(
+          () => {},
+          () => {},
+        );
+
+        if (!options.signal) {
+          return next;
+        }
+        return Promise.race([next, abortWhileQueued]).finally(() => {
+          if (onQueueAbort) {
+            options.signal?.removeEventListener('abort', onQueueAbort);
+          }
+        });
       };
 
-      try {
-        return await runQueued(entry);
-      } catch (err) {
-        if (isReused && isTransportBrokenError(err)) {
-          await evictPooledSession(key);
-          const reopened = await openFreshMcpSession(command, args, options.cwd, timeoutMs, options.signal);
-          const freshEntry: PooledSessionEntry = {
-            key,
-            client: reopened.client,
-            transport: reopened.transport,
-            session: reopened.session,
-            tail: Promise.resolve(),
-            closed: false,
-          };
-          pooledSessions.set(key, freshEntry);
-          return await runQueued(freshEntry);
+      const initial = await getOrCreatePooledEntry(key, command, args, options.cwd, timeoutMs, options.signal);
+      let currentEntry = initial.entry;
+      let currentReused = initial.isReused;
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        throwIfAborted(options.signal);
+        if (currentEntry.closed) {
+          const fresh = await getOrCreatePooledEntry(key, command, args, options.cwd, timeoutMs, options.signal);
+          currentEntry = fresh.entry;
+          currentReused = fresh.isReused;
         }
-        throw err;
+
+        const outcome = await runQueuedOnEntry(currentEntry);
+        if (outcome.kind === 'closed_before_start') {
+          const fresh = await getOrCreatePooledEntry(key, command, args, options.cwd, timeoutMs, options.signal);
+          currentEntry = fresh.entry;
+          currentReused = fresh.isReused;
+          continue;
+        }
+        if (outcome.kind === 'transport_broken') {
+          if (currentReused && !options.signal?.aborted) {
+            const fresh = await getOrCreatePooledEntry(key, command, args, options.cwd, timeoutMs, options.signal);
+            currentEntry = fresh.entry;
+            currentReused = false;
+            continue;
+          }
+          throw outcome.error;
+        }
+        if (outcome.kind === 'error') {
+          throw outcome.error;
+        }
+        return outcome.value;
       }
+
+      throw new Error(`MCP session '${command} ${args.join(' ')}' closed repeatedly before execution.`);
     },
   };
 }

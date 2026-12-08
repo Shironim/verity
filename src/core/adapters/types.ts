@@ -21,6 +21,8 @@ export interface DriftFinding {
   remediation?: string;
 }
 
+export const UNMAPPED_UI_ROUTE_PLACEHOLDER = '<dev-route-for-changed-ui>';
+
 export interface UiVerificationTarget {
   route: string;
   source_files: string[];
@@ -49,6 +51,9 @@ export interface OutboundFlowRef {
   file: string;
   method?: string;
   url: string;
+  raw_url?: string;
+  resolution_status?: string;
+  source_ref?: string;
   source_symbol?: string;
   backend_target_hint?: string;
 }
@@ -59,6 +64,8 @@ export interface EndpointChangeRef {
   change_code: string;
   breaking: boolean;
   detail: string;
+  spec_file?: string;
+  server_urls?: string[];
 }
 
 export interface LayerResult {

@@ -170,9 +170,10 @@ export async function runJUnitLayer(
       });
     }
 
+    const executedCount = report.cases.length - skippedCount;
     const status = findings.some((f) => f.severity === 'blocking')
       ? 'FAIL'
-      : proc.exit_code !== 0
+      : proc.exit_code !== 0 || executedCount === 0
         ? 'UNKNOWN'
         : 'PASS';
 
@@ -183,10 +184,13 @@ export async function runJUnitLayer(
       findings,
       limitations: [
         'junit_pass_does_not_prove_assertion_strength',
+        ...(executedCount === 0 ? ['junit_no_cases_executed'] : []),
         ...(failedCases.length > 25 ? ['junit_failed_cases_truncated'] : []),
       ],
       metadata: {
         total_cases: report.cases.length,
+        executed_cases: executedCount,
+        passed_cases: executedCount - failedCases.length,
         failed_cases: failedCases.length,
         skipped_cases: skippedCount,
         exit_code: proc.exit_code,

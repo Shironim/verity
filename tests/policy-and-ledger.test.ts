@@ -500,6 +500,25 @@ describe('Stacked gate, invariants, and atomic evidence ledger', () => {
       }),
     );
     await expect(readOptionalVerificationConfig(dir)).rejects.toThrow(/http: or https:/);
+
+    writeFileSync(
+      join(dir, '.verity/config.json'),
+      JSON.stringify({
+        checks: [],
+        engines: { openapi: { service_origins: ['https://API.internal.test/v1', 'https://api.internal.test/v2'] } },
+      }),
+    );
+    const openapiCfg = await readOptionalVerificationConfig(dir);
+    expect(openapiCfg?.engines?.openapi?.service_origins).toEqual(['https://api.internal.test']);
+
+    writeFileSync(
+      join(dir, '.verity/config.json'),
+      JSON.stringify({
+        checks: [],
+        engines: { openapi: { service_origins: ['ftp://api.internal.test'] } },
+      }),
+    );
+    await expect(readOptionalVerificationConfig(dir)).rejects.toThrow(/http: or https:/);
   });
 
   test('loads auto_waivers from .verity/invariants.yml and auto-waives matching UNKNOWN septum layers with audit trail', async () => {
@@ -564,4 +583,24 @@ describe('Stacked gate, invariants, and atomic evidence ledger', () => {
     writeFileSync(join(dir, '.verity/invariants.yml'), 'auto_waivers:\n  - id: BAD\n');
     await expect(loadInvariantsDocument(dir)).rejects.toThrow(/finding_id/);
   });
+});
+
+test('CLI blocks verification when the JUnit runner skips every case', () => {
+  const dir = createRepo();
+  writeFileSync(join(dir, 'src/billing.ts'), 'export const price = 200;\n');
+  mkdirSync(join(dir, '.verity'));
+  writeFileSync(join(dir, '.verity/config.json'), JSON.stringify({
+    runner: {
+      command: [process.execPath, '-e',
+        'require("node:fs").writeFileSync(process.argv[1], \'<testsuite><testcase name="skip"><skipped/></testcase></testsuite>\')',
+        '{junit_report}'],
+    },
+  }));
+  const cli = join(import.meta.dir, '../src/cli/index.ts');
+  const result = Bun.spawnSync([process.execPath, cli, 'verify', '--engines=junit', '--json'], { cwd: dir });
+  if (!result.stdout.length) throw new Error(result.stderr.toString());
+  const record = JSON.parse(result.stdout.toString());
+  expect(result.exitCode).toBe(2);
+  expect(record.gate).toMatchObject({ gate: 'BLOCK', verification: 'UNKNOWN' });
+  expect(record.gate.unknown_engines).toContain('junit');
 });

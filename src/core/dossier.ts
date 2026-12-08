@@ -1,3 +1,9 @@
+import {
+  isBracketRouteTemplate,
+  isUnmappedUiPlaceholder,
+  spectorEvidenceTarget,
+  type NormalizedSpectorEvidence,
+} from './adapters/spector';
 import { formatEngineReadinessMarkdown } from './engine-readiness';
 import type { VerityRunRecord } from './verification/evidence-store';
 
@@ -64,14 +70,34 @@ export function renderDossierMarkdown(
   if (run.ui_plan.length > 0 || run.spector_evidence.length > 0) {
     lines.push(`## ${section++}. Live UI Verification (\`spector\`)`);
     lines.push('');
+    const evidenceByTarget = new Map<string, NormalizedSpectorEvidence[]>();
+    for (const evidence of run.spector_evidence) {
+      const target = spectorEvidenceTarget(evidence);
+      if (target === undefined) continue;
+      const samples = evidenceByTarget.get(target);
+      if (samples) samples.push(evidence);
+      else evidenceByTarget.set(target, [evidence]);
+    }
     for (const target of run.ui_plan) {
-      const ev = run.spector_evidence.find((e) => e.route === target.route);
-      if (ev) {
-        lines.push(`- \`${target.route}\` -> **${ev.status}** (${target.source_files.join(', ')})`);
-        if (ev.screenshot_paths?.length) lines.push(`  - Screenshots: ${ev.screenshot_paths.join(', ')}`);
-      } else {
+      const samples = evidenceByTarget.get(target.route);
+      if (!samples) {
         lines.push(`- \`${target.route}\` -> **PENDING** (files: ${target.source_files.join(', ')})`);
-        lines.push(`  - Next: run ${target.suggested_checks.join(' -> ')} via Spector MCP, then record with \`verity_record_evidence\`.`);
+        const checks = target.suggested_checks.join(' -> ');
+        lines.push(
+          isUnmappedUiPlaceholder(target.route)
+            ? `  - Next: open the concrete local URL in Chrome, capture a screenshot via ${checks}, and record with \`planned_route: "${target.route}"\` (or record an explicit waiver).`
+            : isBracketRouteTemplate(target.route)
+              ? `  - Next: open a concrete URL, run ${checks} via Spector MCP and record it with this \`planned_route\`.`
+              : `  - Next: run ${checks} via Spector MCP, then record with \`verity_record_evidence\`.`,
+        );
+        continue;
+      }
+      const status = samples.some((sample) => sample.status === 'FAIL') ? 'FAIL' : 'PASS';
+      lines.push(`- \`${target.route}\` -> **${status}** (${target.source_files.join(', ')})`);
+      for (const sample of samples) {
+        const provenance = sample.provenance ?? (sample.screenshot_paths?.length ? 'browser_artifact' : 'agent_assertion');
+        if (sample.planned_route) lines.push(`  - Observed URL: \`${sample.route}\` (**${sample.status}**, ${provenance})`);
+        if (sample.screenshot_paths?.length) lines.push(`  - Screenshots: ${sample.screenshot_paths.join(', ')}`);
       }
     }
     lines.push('');

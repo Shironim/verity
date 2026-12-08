@@ -1,10 +1,11 @@
-import type {
-  ClonePairRef,
-  DriftFinding,
-  EndpointChangeRef,
-  LayerResult,
-  OutboundFlowRef,
-  UiVerificationTarget,
+import {
+  UNMAPPED_UI_ROUTE_PLACEHOLDER,
+  type ClonePairRef,
+  type DriftFinding,
+  type EndpointChangeRef,
+  type LayerResult,
+  type OutboundFlowRef,
+  type UiVerificationTarget,
 } from './adapters/types';
 import type { GitDiffSnapshot } from './git-diff';
 
@@ -23,10 +24,49 @@ function normalizePathSegments(rawUrl: string): string[] {
   const withoutOrigin = /^[a-z]+:\/\/[^/]+/i.test(withoutQuery)
     ? withoutQuery.replace(/^[a-z]+:\/\/[^/]+/i, '')
     : withoutQuery;
+  if (withoutOrigin === '/' || (withoutOrigin === '' && withoutQuery !== '')) return ['/'];
   return withoutOrigin
     .split('/')
     .filter(Boolean)
     .map((seg) => (/^\$\{[^}]+\}$|^:[A-Za-z0-9_]+$|^\{[^}]+\}$/.test(seg) ? ':param' : seg));
+}
+
+function parseUrlOriginAndSegments(rawUrl: string): { origin?: string; segs: string[] } {
+  const trimmed = rawUrl.trim();
+  const originMatch = trimmed.match(/^([a-z]+:\/\/[^/?#]+)(.*)$/i);
+  if (!originMatch) {
+    return { segs: normalizePathSegments(trimmed) };
+  }
+  const parsedOrigin = URL.parse(originMatch[1]!);
+  const origin = parsedOrigin && parsedOrigin.origin !== 'null' ? parsedOrigin.origin.toLowerCase() : undefined;
+  const rest = originMatch[2] || '/';
+  return { origin, segs: normalizePathSegments(rest) };
+}
+
+function resolveEndpointServiceIdentity(
+  ep: EndpointChangeRef,
+  configuredOrigins?: string[],
+): { declaredOrigins: Set<string>; basePathCandidates: string[][] } {
+  const declaredOrigins = new Set<string>();
+  const basePathCandidates: string[][] = [];
+  const rawUrls = [...(ep.server_urls ?? []), ...(configuredOrigins ?? [])];
+  for (const raw of rawUrls) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+      const segs = normalizePathSegments(trimmed);
+      if (segs.length > 0 && segs[0] !== '/') basePathCandidates.push(segs);
+      continue;
+    }
+    const parsed = URL.parse(trimmed);
+    if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) continue;
+    declaredOrigins.add(parsed.origin.toLowerCase());
+    const segs = normalizePathSegments(parsed.pathname);
+    if (segs.length > 0 && segs[0] !== '/') {
+      basePathCandidates.push(segs);
+    }
+  }
+  return { declaredOrigins, basePathCandidates };
 }
 
 function segmentsMatchEndpoint(
@@ -38,7 +78,8 @@ function segmentsMatchEndpoint(
   if (flowMethod && epMethod && flowMethod !== epMethod) {
     return false;
   }
-  if (epSegs.length === 0 || flowSegs.length < epSegs.length) return false;
+  if (epSegs[0] === '/') return flowSegs.length === 1 && flowSegs[0] === '/';
+  if (flowSegs[0] === '/' || epSegs.length === 0 || flowSegs.length < epSegs.length) return false;
 
   // Match exact path or base-prefixed path (e.g. /api/v1 + /orders/:param).
   // Require either exact match or known API/version base prefix when endpoint is single-segment to avoid false positives like /users/1/orders matching /orders.
@@ -100,7 +141,7 @@ export function selectRepresentativeRoutes(routes: string[], limit: number = 10)
 export function correlateCrossEngineDrift(
   diff: GitDiffSnapshot,
   layers: LayerResult[],
-  options?: { spectorBaseUrl?: string },
+  options?: { spectorBaseUrl?: string; openapiServiceOrigins?: string[] },
 ): CorrelationOutput {
   const findings: DriftFinding[] = [];
   const limitations: string[] = [];
@@ -152,6 +193,7 @@ export function correlateCrossEngineDrift(
       flow: OutboundFlowRef;
       file: string;
       method?: string;
+      origin?: string;
       segs: string[];
     }
     const allIndexedFlows: IndexedFlow[] = [];
@@ -159,12 +201,13 @@ export function correlateCrossEngineDrift(
     const paramTailFlows: IndexedFlow[] = [];
 
     for (const flow of flows) {
-      const segs = normalizePathSegments(flow.url);
+      const { origin, segs } = parseUrlOriginAndSegments(flow.url);
       if (segs.length === 0) continue;
       const item: IndexedFlow = {
         flow,
         file: normPath(flow.file),
         method: flow.method ? flow.method.toUpperCase() : undefined,
+        origin,
         segs,
       };
       allIndexedFlows.push(item);
@@ -186,24 +229,51 @@ export function correlateCrossEngineDrift(
       const candidates = epTail === ':param'
         ? allIndexedFlows
         : [...(flowsByTail.get(epTail) ?? []), ...paramTailFlows];
+      const { declaredOrigins, basePathCandidates } = resolveEndpointServiceIdentity(ep, options?.openapiServiceOrigins);
+      const endpointSegmentVariants: string[][] = [epSegs];
+      if (epSegs[0] !== '/') {
+        for (const baseSegs of basePathCandidates) {
+          endpointSegmentVariants.push([...baseSegs, ...epSegs]);
+        }
+      }
 
       for (const item of candidates) {
-        if (!segmentsMatchEndpoint(item.segs, item.method, epSegs, epMethod)) continue;
+        const pathMatches = endpointSegmentVariants.some((variant) =>
+          segmentsMatchEndpoint(item.segs, item.method, variant, epMethod),
+        );
+        if (!pathMatches) continue;
+
+        let ambiguousOrigin = false;
+        if (item.origin) {
+          if (declaredOrigins.size > 0) {
+            if (!declaredOrigins.has(item.origin)) continue;
+          } else {
+            ambiguousOrigin = true;
+          }
+        }
+
         const key = `${item.file}::${ep.method}::${ep.path}`;
         if (seenFeDrift.has(key)) continue;
         seenFeDrift.add(key);
 
         if (!changedSet.has(item.file)) {
+          const relatedSpecs = ep.spec_file ? [ep.spec_file] : diff.buckets.openapi_files;
           findings.push({
             id: `correlator:fe-be:${key}`,
             engine: 'correlator',
-            severity: 'blocking',
+            severity: ambiguousOrigin ? 'warning' : 'blocking',
             code: 'FE_BE_CONTRACT_DRIFT',
-            title: `Frontend caller '${item.file}' uses breaking API endpoint ${ep.method} ${ep.path}`,
+            title: ambiguousOrigin
+              ? `Ambiguous candidate: frontend caller '${item.file}' calls ${item.flow.url} matching ${ep.method} ${ep.path}`
+              : `Frontend caller '${item.file}' uses breaking API endpoint ${ep.method} ${ep.path}`,
             file: item.file,
-            related_files: diff.buckets.openapi_files,
-            detail: `OpenAPI breaking change (${ep.change_code}: ${ep.detail}) affects outbound call '${item.flow.url}' in '${item.file}', which was not updated in this diff.`,
-            remediation: `Update '${item.file}' (and its request/response types) to match the new ${ep.method} ${ep.path} contract.`,
+            related_files: relatedSpecs,
+            detail: ambiguousOrigin
+              ? `OpenAPI breaking change (${ep.change_code}: ${ep.detail}) matches path of '${item.flow.url}' in '${item.file}', but origin '${item.origin}' cannot be confirmed because the OpenAPI spec declares no servers/service_origins.`
+              : `OpenAPI breaking change (${ep.change_code}: ${ep.detail}) affects outbound call '${item.flow.url}' in '${item.file}', which was not updated in this diff.`,
+            remediation: ambiguousOrigin
+              ? `Confirm whether '${item.file}' targets this API or an external service; declare \`servers\` in the OpenAPI spec or \`engines.openapi.service_origins\` in .verity/config.json.`
+              : `Update '${item.file}' (and its request/response types) to match the new ${ep.method} ${ep.path} contract.`,
           });
         }
       }
@@ -245,7 +315,7 @@ export function correlateCrossEngineDrift(
     }
   } else if (changedUi.length > 0) {
     uiPlan.push({
-      route: '<dev-route-for-changed-ui>',
+      route: UNMAPPED_UI_ROUTE_PLACEHOLDER,
       source_files: changedUi,
       suggested_checks: ['spector_diagnose', 'spector_capture_screenshot'],
       reason: 'UI files changed in diff (Strata route mapping unavailable; open the affected local route in Chrome and run Spector).',
