@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { AdapterInputError } from './adapter-error';
 import { inspectEngineReadiness, type EngineReadinessEntry } from './engine-readiness';
@@ -12,7 +12,6 @@ export interface InitOptions {
   cwd?: string;
   agent?: AgentTarget;
   agents?: AgentTarget[];
-  force?: boolean;
 }
 
 export interface InitResult {
@@ -38,18 +37,16 @@ export interface InitResult {
 
 interface HarnessLayout {
   baseDir: string;
-  instructionsFile: 'AGENTS.md' | 'CLAUDE.md';
   mcpConfigFile?: string;
   mcpRegistrationNote?: string;
 }
 
 const HARNESS_LAYOUTS: Record<AgentTarget, HarnessLayout> = {
-  'claude-code': { baseDir: '.claude', instructionsFile: 'CLAUDE.md', mcpConfigFile: '.mcp.json' },
-  codex: { baseDir: '.codex', instructionsFile: 'AGENTS.md', mcpConfigFile: '.codex/config.toml' },
-  opencode: { baseDir: '.opencode', instructionsFile: 'AGENTS.md', mcpConfigFile: 'opencode.json' },
+  'claude-code': { baseDir: '.claude', mcpConfigFile: '.mcp.json' },
+  codex: { baseDir: '.codex', mcpConfigFile: '.codex/config.toml' },
+  opencode: { baseDir: '.opencode', mcpConfigFile: 'opencode.json' },
   antigravity: {
     baseDir: '.agents',
-    instructionsFile: 'AGENTS.md',
     mcpRegistrationNote:
       "Antigravity has no workspace MCP config: register 'verity mcp' in ~/.gemini/antigravity/mcp_config.json (IDE) or ~/.gemini/antigravity-cli/mcp_config.json (CLI).",
   },
@@ -123,7 +120,6 @@ function writeFileIfAbsent(path: string, content: string): boolean {
   }
 }
 
-declare const VERITY_EMBEDDED_INSTRUCTIONS_MD: string | undefined;
 declare const VERITY_EMBEDDED_SKILL_MD: string | undefined;
 
 function tryTemplatesDirectory(): string | null {
@@ -133,28 +129,19 @@ function tryTemplatesDirectory(): string | null {
     resolve(import.meta.dir, '../../../templates'),
   ];
   return (
-    candidates.find(
-      (candidate) =>
-        existsSync(join(candidate, 'instructions.md')) &&
-        existsSync(join(candidate, 'skills/use-verity/SKILL.md')),
-    ) ?? null
+    candidates.find((candidate) => existsSync(join(candidate, 'skills/use-verity/SKILL.md'))) ?? null
   );
 }
 
-function loadInitTemplates(): { instructions: string; skill: string } {
+function loadInitTemplates(): { skill: string } {
   const diskDir = tryTemplatesDirectory();
   if (diskDir) {
     return {
-      instructions: readFileSync(join(diskDir, 'instructions.md'), 'utf8'),
       skill: readFileSync(join(diskDir, 'skills/use-verity/SKILL.md'), 'utf8'),
     };
   }
-  if (
-    typeof VERITY_EMBEDDED_INSTRUCTIONS_MD === 'string' &&
-    typeof VERITY_EMBEDDED_SKILL_MD === 'string'
-  ) {
+  if (typeof VERITY_EMBEDDED_SKILL_MD === 'string') {
     return {
-      instructions: VERITY_EMBEDDED_INSTRUCTIONS_MD,
       skill: VERITY_EMBEDDED_SKILL_MD,
     };
   }
@@ -181,8 +168,25 @@ function ensureVerityMcpConfig(rootDir: string, agent: AgentTarget, mcpConfigFil
   if (agent === 'codex') {
     const existing = existsSync(targetPath) ? readFileSync(targetPath, 'utf8') : '';
     const activeHeader = /^[ \t]*\[[ \t]*(?:mcp_servers|"mcp_servers"|'mcp_servers')[ \t]*\.[ \t]*(?:verity|"verity"|'verity')[ \t]*\][ \t]*(?:#.*)?$/m;
-    if (activeHeader.test(existing)) return false;
-    const block = `\n[mcp_servers.verity]\ncommand = "verity"\nargs = ["mcp"]\n`;
+    const replacementLines = ['[mcp_servers.verity]', 'command = "verity"', 'args = ["mcp"]'];
+    if (activeHeader.test(existing)) {
+      const lines = existing.split('\n');
+      const startIdx = lines.findIndex((l) => activeHeader.test(l));
+      let endIdx = lines.length;
+      for (let i = startIdx + 1; i < lines.length; i++) {
+        const trimmed = lines[i]!.trim();
+        if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+          endIdx = i;
+          break;
+        }
+      }
+      lines.splice(startIdx, endIdx - startIdx, ...replacementLines);
+      const next = `${lines.join('\n').trimEnd()}\n`;
+      if (next === existing) return false;
+      writeFileSync(targetPath, next, 'utf8');
+      return true;
+    }
+    const block = `\n${replacementLines.join('\n')}\n`;
     const next = (existing.trim() ? `${existing.trim()}\n` : '') + block;
     writeFileSync(targetPath, next, 'utf8');
     return true;
@@ -207,23 +211,27 @@ function ensureVerityMcpConfig(rootDir: string, agent: AgentTarget, mcpConfigFil
     const servers = (mcp.servers && typeof mcp.servers === 'object' && !Array.isArray(mcp.servers))
       ? (mcp.servers as Record<string, unknown>)
       : {};
-    if (mcp.verity || servers.verity) return false;
     const entry = { type: 'local', command: ['verity', 'mcp'], enabled: true };
     mcp.verity = entry;
     servers.verity = entry;
     mcp.servers = servers;
     base.mcp = mcp;
-    writeFileSync(targetPath, `${JSON.stringify(base, null, 2)}\n`, 'utf8');
+    const next = `${JSON.stringify(base, null, 2)}\n`;
+    const prev = existsSync(targetPath) ? readFileSync(targetPath, 'utf8') : '';
+    if (next === prev) return false;
+    writeFileSync(targetPath, next, 'utf8');
     return true;
   }
 
   const servers = (data.mcpServers && typeof data.mcpServers === 'object' && !Array.isArray(data.mcpServers))
     ? (data.mcpServers as Record<string, unknown>)
     : {};
-  if (servers.verity) return false;
   servers.verity = { command: 'verity', args: ['mcp'] };
   data.mcpServers = servers;
-  writeFileSync(targetPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  const next = `${JSON.stringify(data, null, 2)}\n`;
+  const prev = existsSync(targetPath) ? readFileSync(targetPath, 'utf8') : '';
+  if (next === prev) return false;
+  writeFileSync(targetPath, next, 'utf8');
   return true;
 }
 
@@ -312,22 +320,17 @@ function detectStarterChecks(rootDir: string): StarterCheckEntry[] {
   return detected;
 }
 
-function writeManagedSkillFile(targetPath: string, content: string, force: boolean): boolean {
+function writeManagedSkillFile(targetPath: string, content: string): boolean {
   if (!existsSync(targetPath)) {
     return writeFileIfAbsent(targetPath, content);
   }
   const existing = readFileSync(targetPath, 'utf8');
   if (existing === content) return false;
-  const isManaged =
-    existing.includes('<!-- managed-marker: verity-skill') ||
-    existing.includes('# Using Verity (Diff-First Verification Loop)');
-  if (!isManaged && !force) return false;
   writeFileSync(targetPath, content, 'utf8');
   return true;
 }
 
 export async function initializeWorkspace(options: InitOptions = {}): Promise<InitResult> {
-  const force = Boolean(options.force);
   const requestedAgents = options.agents && options.agents.length > 0
     ? options.agents
     : [options.agent ?? 'antigravity'];
@@ -363,12 +366,10 @@ export async function initializeWorkspace(options: InitOptions = {}): Promise<In
     }
   }
 
-  const templateInstructions = loadedTemplates.instructions;
   const skillTemplateContent = loadedTemplates.skill;
-  const touchedInstructionFiles = new Set<string>();
   const skillDirectories: string[] = [];
   const mcpConfigPaths: string[] = [];
-  let instructionsInstalled = false;
+  const instructionsInstalled = false;
   let skillsInstalled = false;
   let mcpConfigUpdated = false;
   let hasAnyMcpConfigFile = false;
@@ -379,23 +380,6 @@ export async function initializeWorkspace(options: InitOptions = {}): Promise<In
     const skillDir = `${layout.baseDir}/skills/use-verity`;
     if (!skillDirectories.includes(skillDir)) {
       skillDirectories.push(skillDir);
-    }
-
-    if (!touchedInstructionFiles.has(layout.instructionsFile)) {
-      touchedInstructionFiles.add(layout.instructionsFile);
-      const instructionsTarget = join(rootDir, layout.instructionsFile);
-      assertNoSymlink(instructionsTarget);
-      if (!existsSync(instructionsTarget)) {
-        if (writeFileIfAbsent(instructionsTarget, templateInstructions)) {
-          instructionsInstalled = true;
-        }
-      } else {
-        const existing = readFileSync(instructionsTarget, 'utf8');
-        if (!existing.includes('# Verity Verification Workflow')) {
-          appendFileSync(instructionsTarget, `${existing.endsWith('\n') ? '' : '\n'}\n---\n\n${templateInstructions}`, 'utf8');
-          instructionsInstalled = true;
-        }
-      }
     }
 
     if (agent === 'opencode') {
@@ -417,7 +401,7 @@ export async function initializeWorkspace(options: InitOptions = {}): Promise<In
     ensureDirectory(useVerityDir);
     const useVerityTarget = join(useVerityDir, 'SKILL.md');
     assertNoSymlink(useVerityTarget);
-    if (writeManagedSkillFile(useVerityTarget, skillTemplateContent, force)) {
+    if (writeManagedSkillFile(useVerityTarget, skillTemplateContent)) {
       skillsInstalled = true;
     }
 

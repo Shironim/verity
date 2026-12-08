@@ -100,6 +100,7 @@ describe('Init, CLI, and MCP server v2 parity', () => {
       const spectorProps = (recordTool?.inputSchema as any)?.properties?.spector?.properties;
       expect((recordTool?.inputSchema as any)?.properties?.spector?.required).toEqual(['route', 'status']);
       expect(spectorProps?.route).toBeDefined();
+      expect(spectorProps?.planned_route?.type).toBe('string');
       expect(spectorProps?.failed_requests?.items?.type).toBe('object');
       expect(spectorProps?.layout_issues?.items?.type).toBe('object');
       expect(spectorProps?.a11y_issues?.items?.type).toBe('object');
@@ -132,7 +133,7 @@ describe('Init, CLI, and MCP server v2 parity', () => {
       expect(mcpRun.changed_files_count).toBeGreaterThanOrEqual(1);
       expect(Array.isArray(mcpRun.changed_files_sample)).toBe(true);
 
-      const recordRes = await client.callTool({
+      const barePlaceholderRes = await client.callTool({
         name: 'verity_record_evidence',
         arguments: {
           rootDir: dir,
@@ -140,9 +141,25 @@ describe('Init, CLI, and MCP server v2 parity', () => {
           spector: {
             route: '<dev-route-for-changed-ui>',
             status: 'PASS',
+            notes: 'Checked visually',
+          },
+        },
+      });
+      expect(barePlaceholderRes.isError).toBe(true);
+
+      const recordRes = await client.callTool({
+        name: 'verity_record_evidence',
+        arguments: {
+          rootDir: dir,
+          runId: mcpRun.run_id,
+          spector: {
+            route: 'http://localhost:3000/page',
+            planned_route: '<dev-route-for-changed-ui>',
+            status: 'PASS',
             failed_requests: [],
             layout_issues: [],
             a11y_issues: [],
+            screenshot_paths: ['artifacts/page.png'],
             notes: 'Checked visually',
           },
         },
@@ -157,6 +174,7 @@ describe('Init, CLI, and MCP server v2 parity', () => {
       const md = (dossierRes.content[0] as { text: string }).text;
       expect(md).toContain('# Verity Verification Dossier');
       expect(md).toContain('**PASS**');
+      expect(md).toContain('http://localhost:3000/page');
 
       const badArgs = await client.callTool({
         name: 'verity_verify',
@@ -178,9 +196,9 @@ describe('Init, CLI, and MCP server v2 parity', () => {
     expect(missingBeforeFlag.flags.base).toBe(true);
     expect(missingBeforeFlag.flags.json).toBe(true);
 
-    const forceWithPositional = parseArgs(['init', '--force', '/tmp/demo']);
-    expect(forceWithPositional.flags.force).toBe(true);
-    expect(forceWithPositional.positional).toEqual(['init', '/tmp/demo']);
+    const jsonWithPositional = parseArgs(['init', '--json', '/tmp/demo']);
+    expect(jsonWithPositional.flags.json).toBe(true);
+    expect(jsonWithPositional.positional).toEqual(['init', '/tmp/demo']);
   });
 
   test('initializeWorkspace auto-detects starter checks from package.json without overwriting existing config', async () => {

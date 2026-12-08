@@ -41,7 +41,6 @@ try {
     'dist/index.js',
     'dist/verity.js',
     'dist/types/index.d.ts',
-    'templates/instructions.md',
     'templates/skills/use-verity/SKILL.md',
   ]) {
     assert(packedPaths.has(required), `Package is missing ${required}.`);
@@ -70,11 +69,12 @@ try {
   const versionOutput = run(binary, ['--version'], projectDir).trim();
   assert(versionOutput === `verity v${packageJson.version}`, `Unexpected version: ${versionOutput}`);
 
-  run(binary, ['init', '--agent', 'antigravity', '--json'], projectDir);
+  const initOut = run(binary, ['init', '--agent', 'antigravity', '--json'], projectDir);
   assert(existsSync(join(projectDir, '.verity/invariants.yml')), 'Starter invariants.yml was not created.');
   assert(existsSync(join(projectDir, '.verity/config.json')), 'Starter config.json was not created.');
   assert(existsSync(join(projectDir, '.agents/skills/use-verity/SKILL.md')), 'use-verity skill was not installed.');
-  assert(existsSync(join(projectDir, 'AGENTS.md')), 'AGENTS.md was not installed.');
+  assert(initOut.includes('mcp_config.json'), 'MCP config was not configured by verity init.');
+  assert(!existsSync(join(projectDir, 'AGENTS.md')), 'AGENTS.md should not be created.');
 
   const verifyOut = JSON.parse(run(binary, ['verify', '--base', 'HEAD', '--json'], projectDir)) as {
     run_id: string;

@@ -188,7 +188,7 @@ export function installEngineFromStandalone(
   if (runCommandFn) {
     return runCommandFn(cmd, args, env);
   }
-  const res = spawnSync(cmd, args, { encoding: 'utf8', env });
+  const res = spawnSync(cmd, args, { encoding: 'utf8', env, timeout: 120_000 });
   return { status: res.status ?? 1, stdout: res.stdout, stderr: res.stderr };
 }
 
@@ -271,7 +271,7 @@ export async function executeVerityUpdate(
   const runCmd =
     deps.runCommandFn ??
     ((bin: string, args: string[]) => {
-      const res = spawnSync(bin, args, { encoding: 'utf8' });
+      const res = spawnSync(bin, args, { encoding: 'utf8', timeout: 120_000 });
       return { status: res.status ?? 1, stdout: res.stdout, stderr: res.stderr };
     });
 

@@ -330,6 +330,10 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
           description: 'Normalized Spector UI verification evidence for an affected route.',
           properties: {
             route: { type: 'string', description: 'Affected UI route URL or path verified in Chrome.' },
+            planned_route: {
+              type: 'string',
+              description: 'Exact dynamic ui_plan target with full [param] segments. When supplied, route must be the concrete HTTP(S) URL verified in Chrome.',
+            },
             status: {
               type: 'string',
               enum: ['PASS', 'FAIL'],

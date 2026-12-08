@@ -18,8 +18,6 @@ export const BOOLEAN_FLAGS = new Set([
   'git',
   'staged',
   'summary',
-  'force',
-  'f',
 ]);
 
 export interface ParsedCliArgs {

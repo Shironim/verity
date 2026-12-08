@@ -21,7 +21,6 @@ if (targetsToBuild.length === 0) {
 }
 
 const root = resolve(import.meta.dir, '..');
-const instructionsMd = readFileSync(resolve(root, 'templates/instructions.md'), 'utf8');
 const skillMd = readFileSync(resolve(root, 'templates/skills/use-verity/SKILL.md'), 'utf8');
 
 mkdirSync(resolve(root, 'dist'), { recursive: true });
@@ -36,7 +35,6 @@ for (const { target, outfile } of targetsToBuild) {
       outfile: resolve(root, outfile),
     },
     define: {
-      VERITY_EMBEDDED_INSTRUCTIONS_MD: JSON.stringify(instructionsMd),
       VERITY_EMBEDDED_SKILL_MD: JSON.stringify(skillMd),
     },
   });

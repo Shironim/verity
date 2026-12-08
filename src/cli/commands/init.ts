@@ -23,15 +23,14 @@ export interface InitCliOptions {
   cwd?: string;
   agent?: AgentTarget;
   agents?: AgentTarget[];
-  force?: boolean;
   json?: boolean;
 }
 
 const HARNESS_CHOICES: Array<{ number: string; id: AgentTarget; label: string; tipName: string; paths: string }> = [
-  { number: '1', id: 'antigravity', label: 'Google Antigravity', tipName: 'Google Antigravity', paths: '.agents/skills/, .agents/hooks/, AGENTS.md (global MCP notice)' },
-  { number: '2', id: 'claude-code', label: 'Claude Code', tipName: 'Claude Code', paths: '.claude/skills/, .claude/hooks/, .mcp.json, CLAUDE.md' },
-  { number: '3', id: 'codex', label: 'OpenAI Codex', tipName: 'OpenAI Codex', paths: '.codex/skills/, .codex/hooks/, .codex/config.toml, AGENTS.md' },
-  { number: '4', id: 'opencode', label: 'OpenCode', tipName: 'OpenCode', paths: '.opencode/skills/, .opencode/plugins/, opencode.json, AGENTS.md' },
+  { number: '1', id: 'antigravity', label: 'Google Antigravity', tipName: 'Google Antigravity', paths: '.agents/skills/, .agents/hooks/ (global MCP notice)' },
+  { number: '2', id: 'claude-code', label: 'Claude Code', tipName: 'Claude Code', paths: '.claude/skills/, .claude/hooks/, .mcp.json' },
+  { number: '3', id: 'codex', label: 'OpenAI Codex', tipName: 'OpenAI Codex', paths: '.codex/skills/, .codex/hooks/, .codex/config.toml' },
+  { number: '4', id: 'opencode', label: 'OpenCode', tipName: 'OpenCode', paths: '.opencode/skills/, .opencode/plugins/, opencode.json' },
 ];
 
 export function detectExistingHarnesses(cwd: string, userHome: string = homedir()): AgentTarget[] {
@@ -158,11 +157,6 @@ export function formatInitSummary(cwd: string, result: InitResult): string {
 
   const selectedAgents = result.agents?.length ? result.agents : [result.agent];
   const hasAntigravity = selectedAgents.includes('antigravity');
-  const instructionsFile = selectedAgents.includes('claude-code') && selectedAgents.length === 1
-    ? 'CLAUDE.md'
-    : selectedAgents.includes('claude-code')
-      ? 'AGENTS.md & CLAUDE.md'
-      : 'AGENTS.md';
   const skillDirsLabel = (result.skillDirectories?.length ? result.skillDirectories : [result.skillDirectory]).join(', ');
   const mcpConfigsLabel = result.mcpConfigPaths?.length ? result.mcpConfigPaths.join(', ') : result.mcpConfigPath;
 
@@ -175,8 +169,7 @@ export function formatInitSummary(cwd: string, result: InitResult): string {
     `${cyan}◇${reset}  Workspace artifacts:`,
     `${cyan}│${reset}  ${statusTag(result.verityDirCreated, '.verity/ created', '.verity/ preserved')}`,
     `${cyan}│${reset}  ${statusTag(result.invariantsStarterCreated, '.verity/invariants.yml starter created', '.verity/invariants.yml preserved')}`,
-    `${cyan}│${reset}  ${statusTag(result.instructionsInstalled, `${instructionsFile} updated`, `${instructionsFile} preserved`)}`,
-    `${cyan}│${reset}  ${statusTag(result.skillsInstalled, 'Skill installed (use-verity)', 'Skill preserved')}`,
+    `${cyan}│${reset}  ${statusTag(result.skillsInstalled, 'Skill installed (use-verity)', 'Skill up to date')}`,
     ...(mcpConfigsLabel
       ? [`${cyan}│${reset}  ${statusTag(Boolean(result.mcpConfigUpdated), `${mcpConfigsLabel} configured`, `${mcpConfigsLabel} preserved`)}`]
       : []),
@@ -462,7 +455,7 @@ export async function handleInitCliCommand(options: InitCliOptions = {}): Promis
     agents = await promptHarnessChoices(cwd);
   }
 
-  const result = await initializeWorkspace({ cwd, agents, force: options.force });
+  const result = await initializeWorkspace({ cwd, agents });
   if (interactive) {
     const changed = await promptAndProvisionEngines(cwd, result.engineReadiness, {
       agents: result.agents,

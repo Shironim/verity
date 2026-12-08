@@ -136,8 +136,8 @@ export const VERITY_PROMPTS: readonly VerityPromptDefinition[] = [
               type: 'text',
               text: [
                 `Verify UI route \`${route}\` and record evidence on run \`${runId}\`:`,
-                `1. Open \`${route}\` in Chrome via Spector (\`spector_tabs\` -> \`spector_diagnose\` -> \`spector_capture_screenshot\`).`,
-                `2. Call \`verity_record_evidence\` with \`runId: "${runId}"\` and \`spector: { route: "${route}", status: "PASS" | "FAIL", source_files: [...], console_errors: [...], failed_requests: [...], layout_issues: [...], a11y_issues: [...], screenshot_paths: [...] }\`.`,
+                `1. Open the target in Chrome via Spector (\`spector_tabs\` -> \`spector_diagnose\` -> \`spector_capture_screenshot\`). For a target such as \`/products/[sku]\`, choose a concrete URL such as \`http://localhost:3000/products/mug\`.`,
+                `2. Call \`verity_record_evidence\` with \`runId: "${runId}"\`, \`spector.route\` and \`spector.status\` (\`PASS\` or \`FAIL\`). For a dynamic route, set \`spector.route\` to the observed Chrome URL and \`spector.planned_route\` to the exact \`ui_plan\` target \`${route}\`. Include the diagnosis and screenshot paths.`,
                 '3. If workspace files changed since `verity_verify` (`DIFF_FINGERPRINT_MISMATCH`), re-run `verity_verify` before recording evidence.',
               ].join('\n'),
             },

@@ -10,7 +10,7 @@ Commands:
   verify      Diff-first verification across septum, strata, openapi, checks, and junit.
   record      Attach live Spector UI evidence or a structured waiver to a run.
   dossier     Render a 60-second human review dossier (Markdown or JSON).
-  init        Install agent skill, instructions, and MCP configuration.
+  init        Install agent skill and MCP configuration.
   mcp         Start the Verity MCP server over stdio.
   hook        Run O(1) lifecycle guardrails (pre-edit, verify-gate).
   stats       Show Verity telemetry, hooks, runs, and connected MCP ecosystem stats.
@@ -61,7 +61,7 @@ Usage:
     case 'init':
       console.log(`
 Usage:
-  verity init [--agent antigravity,claude-code,codex,opencode] [-p, --path <dir>] [--force] [--json]
+  verity init [--agent antigravity,claude-code,codex,opencode] [-p, --path <dir>] [--json]
 `);
       return true;
 

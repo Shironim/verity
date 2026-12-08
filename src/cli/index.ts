@@ -47,9 +47,9 @@ async function main(): Promise<void> {
 
   switch (command) {
     case 'init': {
-      const badFlag = hasDisallowedFlags(flags, new Set(['agent', 'path', 'p', 'force', 'f', 'json', 'help', 'h']));
+      const badFlag = hasDisallowedFlags(flags, new Set(['agent', 'path', 'p', 'json', 'help', 'h']));
       if (badFlag || duplicateFlags.size > 0 || positional.length > 2) {
-        failInput('Unknown init options. Usage: verity init [--agent antigravity,claude-code,codex,opencode] [-p, --path <dir>] [--force] [--json]');
+        failInput('Unknown init options. Usage: verity init [--agent antigravity,claude-code,codex,opencode] [-p, --path <dir>] [--json]');
       }
       const emptyOpt = hasEmptyStringFlags(flags, ['agent', 'path', 'p']);
       if (emptyOpt) {
@@ -61,7 +61,6 @@ async function main(): Promise<void> {
       await handleInitCliCommand({
         cwd,
         agents,
-        force: Boolean(flags.force || flags.f),
         json: Boolean(flags.json),
       });
       return;
