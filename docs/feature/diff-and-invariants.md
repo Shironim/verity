@@ -10,7 +10,7 @@ Implemented in [git-diff.ts](../../src/core/git-diff.ts):
 2. **Unborn `HEAD` Support (0-Commit Repos):** When `baseRef === 'HEAD'` on a freshly initialized repository with no commits yet, `collectGitDiff` falls back to Git's canonical `EMPTY_TREE_SHA` (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`) and sets `unborn_head: true`. All staged and untracked files are classified as `status: 'A'`.
 3. **Metadata-Only Diff (No Unified Patch Buffering):** Runs `git diff --name-status -z`, `--numstat -z`, `--raw -z`, and (when `candidate === 'working-tree'`) `git ls-files --others --exclude-standard -z` scoped to `workspaceRoot` (`MAX_GIT_STDOUT_BYTES = 32 MiB`). Avoiding `--unified` prevents large monorepo diffs or lockfiles from hitting stdout buffer caps. Paths inside `.verity/`, `.septum/`, and `.strata/` are excluded.
 4. **Deterministic Fingerprinting:** Non-deleted working-tree files (up to 5 MiB per file, hashed in batches of 16 via `readBoundedWorkspaceFile`) are combined with `base_sha`, `candidate`, and `sha256(raw_diff)` into a 64-hex `diff_fingerprint`.
-5. **Single-Blob Commit Reads (`readGitFileAtCommit`):** Reads individual blobs via `git show <sha>:<repoRelPath>` without checking out a full Git worktree, used by `openapiAdapter` for `$ref`-scoped extraction.
+5. **Single-Blob Reads & Staged Drift Detection (`readGitFileAtCommit`, `readGitFileAtIndex`, `listUnstagedWorkingTreeDrift`):** Reads individual blobs from a commit (`git show <sha>:<path>`) or the Git index (`git show :<path>`) without checking out a full worktree for `openapiAdapter`, and detects unstaged edits on tracked files so working-tree-backed engines fail closed on `candidate === 'staged'`.
 
 ## File Classification Buckets
 

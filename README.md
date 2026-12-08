@@ -75,7 +75,7 @@ Verity works out of the box with zero configuration and checks installed engine 
 | `verity verify [--base HEAD] [--candidate working-tree\|staged\|<sha>] [--engines <list>] [--root <dir>] [--summary] [--json]` | $O(1)$ diff-first verification across active engines, cross-engine drift correlation, and atomic `.verity/runs/<uuid>.json` write (auto-pruned ring buffer; `--summary` emits lean JSON). | `0` `ALLOW`, `1` `FAIL`, `2` `UNKNOWN` / `UNVERIFIED` |
 | `verity record --run-id <uuid> [--spector-file ... \| --spector-json ...] [--finding-id ... --reason ... --reviewer ...] [--root <dir>] [--json]` | Attach live `spector` UI evidence or a `diff_fingerprint`-bound waiver. | `0` `ALLOW`, `1` `FAIL`, `2` `UNKNOWN` / `UNVERIFIED` |
 | `verity dossier [--run-id <uuid>] [--root <dir>] [--json]` | Render the latest ($O(1)$ via `latest.json`) or specified verification dossier in Markdown or JSON. | `0` `ALLOW && !stale`, `1` `FAIL`, `2` `UNKNOWN` / `UNVERIFIED` / `stale` |
-| `verity init [--agent antigravity,claude-code,codex,opencode] [-p, --path <dir>] [--force] [--json]` | Install `use-verity` skill, harness instructions, MCP config, hooks (`pre-edit` / `verify-gate` / git `pre-commit`), `.verity/invariants.yml`, starter `.verity/config.json`, `.gitignore` rules, and report engine readiness. | `0` ok, `1` error |
+| `verity init [--agent antigravity,claude-code,codex,opencode] [-p, --path <dir>] [--json]` | Install the `use-verity` skill and MCP config (overwriting managed entries by default), hooks (`pre-edit` / `verify-gate` / git `pre-commit`), `.verity/invariants.yml`, starter `.verity/config.json`, `.gitignore` rules, and report engine readiness. | `0` ok, `1` error |
 | `verity hook <pre-edit\|verify-gate> [--claude\|--codex\|--opencode\|--git] [--staged] [--file <path>] [--root <dir>]` | Run non-blocking pre-edit invariant hints or fail-closed verify-gate commit/stop enforcement (supports staged `atomic-commit` batching). | `0` allow, `1/2` block |
 | `verity stats [--root <dir>] [--days <N>] [--json]` | Show Verity telemetry, hook evaluations, run outcomes, and connected MCP engine stats. | `0` ok, `1` error |
 | `verity update [version] [--check] [--engines] [--all] [--latest] [--root <dir>] [--json]` | Self-update `verity` and/or check/update compatible ecosystem engines. | `0` ok, `1` error |
@@ -90,10 +90,31 @@ Verity works out of the box with zero configuration and checks installed engine 
 | `verity_record_evidence` | Attach `spector` UI evidence or waivers bound to `diff_fingerprint` (`{ rootDir?, runId, spector?, waiver? }`). |
 | `verity_dossier` | Render the verification dossier in `markdown` or `json` (`{ rootDir?, runId?, format? }`). |
 
+### Record live UI evidence (`spector`)
+
+Open a concrete HTTP(S) URL in Spector, run the checks listed in `ui_plan`, and attach the result to `verity_record_evidence` (or `verity record --run-id <uuid> --spector-file <file>`):
+
+```json
+{
+  "runId": "<run UUID>",
+  "spector": {
+    "planned_route": "http://localhost:3000/products/[sku]",
+    "route": "http://localhost:3000/products/mug",
+    "status": "PASS",
+    "screenshot_paths": ["artifacts/product-mug.png"]
+  }
+}
+```
+
+- **Static route:** Omit `planned_route` and set `route` to the exact `ui_plan` target.
+- **Dynamic `[param]` route:** Set `route` to the concrete HTTP(S) URL verified in Chrome and `planned_route` to the exact `ui_plan` template. Set `engines.spector.base_url` to enforce origin matching.
+- **Unmapped target (`<dev-route-for-changed-ui>`):** Cannot be verified directly as `route`. Pass the concrete local HTTP(S) URL in `route`, set `planned_route: "<dev-route-for-changed-ui>"`, and include at least one `screenshot_paths` artifact for `PASS` (or record an explicit waiver).
+- **Freshness:** Evidence is rejected with `DIFF_FINGERPRINT_MISMATCH` if workspace files changed after `verity_verify`.
+
 ## Optional Configuration
 
 - **`.verity/invariants.yml`** — Top-level `exempt_paths`, `auto_waivers` (`id`, `finding_id`, `reason`, optional `engine`, `detail_pattern`, `paths`), plus path-glob invariants (`id`, `paths`, `co_change_paths`, `rule`, `severity: blocking|warning`, `required_engines`, `require_checks`, `require_spector`). Max 128 KiB.
-- **`.verity/config.json`** — Optional `checks[]` (up to 16 command checks, auto-detected by `verity init` from root and app subdirectories like `web/`), `runner` (JUnit XML command containing `{junit_report}`), and `engines` overrides (`septum`, `strata`, `openapi` `enabled`/`command`/`timeout_ms`; `spector.enabled`, `spector.required_for_ui`, `spector.base_url`). Max 256 KiB.
+- **`.verity/config.json`** — Optional `checks[]` (up to 16 command checks, auto-detected by `verity init` from root and app subdirectories like `web/`), `runner` (JUnit XML command containing `{junit_report}`), and `engines` overrides (`septum`, `strata`, `openapi` `enabled`/`command`/`timeout_ms`, plus `openapi.service_origins`; `spector.enabled`, `spector.required_for_ui`, `spector.base_url`). Max 256 KiB.
 
 ## Development Scripts
 
