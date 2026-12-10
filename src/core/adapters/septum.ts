@@ -92,13 +92,24 @@ export const septumAdapter: VerifierAdapter = {
                 : diff.candidate === 'working-tree' && !diff.unborn_head
                   ? 'working_tree'
                   : 'all';
-            const boundaryRes = await session.callTool('septum_boundary', {
+            const usedSnapshotDiff = scope === 'all' && !diff.unborn_head;
+            let boundaryRes = await session.callTool('septum_boundary', {
               workspace_path: diff.workspace_root,
               scope,
-              ...(scope === 'all' && !diff.unborn_head ? { snapshot: 'diff' } : {}),
+              ...(usedSnapshotDiff ? { snapshot: 'diff' } : {}),
               max_bytes: SEPTUM_BOUNDARY_MAX_BYTES,
               format: 'json',
             });
+
+            if (boundaryRes.isError && usedSnapshotDiff && /No baseline snapshot found/i.test(boundaryRes.text)) {
+              limitations.push('septum_no_baseline_snapshot_fallback');
+              boundaryRes = await session.callTool('septum_boundary', {
+                workspace_path: diff.workspace_root,
+                scope,
+                max_bytes: SEPTUM_BOUNDARY_MAX_BYTES,
+                format: 'json',
+              });
+            }
 
             if (boundaryRes.isError) {
               return { errorText: boundaryRes.text, boundary: null, impacts: [] as Array<{ file: string; data: unknown }>, partialImpactFailures: 0 };

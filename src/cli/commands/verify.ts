@@ -1,6 +1,6 @@
 import { renderDossierMarkdown } from '../../core/dossier';
 import { runDiffVerification } from '../../core/verification';
-import { formatSummaryRunResult } from '../../mcp/tools';
+import { formatSummaryRunResult } from '../../core/verification/formatters';
 
 export async function runVerifyCommand(options: {
   rootDir?: string;

@@ -155,31 +155,31 @@ async function readVerificationConfigInternal(rootDir: string, optional: boolean
   let engines: VerificationConfig['engines'];
   if (settings.engines !== undefined) {
     if (!settings.engines || typeof settings.engines !== 'object' || Array.isArray(settings.engines)) {
-      throw new Error('engines must be an object.');
+      throw new AdapterInputError('engines must be an object.');
     }
     const rawEngines = settings.engines as Record<string, unknown>;
     const spectorRaw = rawEngines.spector;
     let spectorCfg: { enabled?: boolean; required_for_ui?: boolean; base_url?: string } | undefined;
     if (spectorRaw !== undefined) {
       if (!spectorRaw || typeof spectorRaw !== 'object' || Array.isArray(spectorRaw)) {
-        throw new Error('engines.spector must be an object.');
+        throw new AdapterInputError('engines.spector must be an object.');
       }
       const s = spectorRaw as Record<string, unknown>;
-      if (s.enabled !== undefined && typeof s.enabled !== 'boolean') throw new Error('engines.spector.enabled must be a boolean.');
-      if (s.required_for_ui !== undefined && typeof s.required_for_ui !== 'boolean') throw new Error('engines.spector.required_for_ui must be a boolean.');
+      if (s.enabled !== undefined && typeof s.enabled !== 'boolean') throw new AdapterInputError('engines.spector.enabled must be a boolean.');
+      if (s.required_for_ui !== undefined && typeof s.required_for_ui !== 'boolean') throw new AdapterInputError('engines.spector.required_for_ui must be a boolean.');
       let baseUrl: string | undefined;
       if (s.base_url !== undefined) {
         if (typeof s.base_url !== 'string' || !s.base_url.trim()) {
-          throw new Error('engines.spector.base_url must be a non-empty http(s) URL string.');
+          throw new AdapterInputError('engines.spector.base_url must be a non-empty http(s) URL string.');
         }
         let parsedUrl: URL;
         try {
           parsedUrl = new URL(s.base_url.trim());
         } catch {
-          throw new Error('engines.spector.base_url must be a valid http(s) URL.');
+          throw new AdapterInputError('engines.spector.base_url must be a valid http(s) URL.');
         }
         if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-          throw new Error('engines.spector.base_url must use http: or https: protocol.');
+          throw new AdapterInputError('engines.spector.base_url must use http: or https: protocol.');
         }
         baseUrl = s.base_url.trim().replace(/\/+$/, '');
       }
@@ -197,67 +197,80 @@ async function readVerificationConfigInternal(rootDir: string, optional: boolean
     };
   }
 
-  return { ...(runner ? { runner } : {}), checks, ...(engines ? { engines } : {}) };
+  let checkConcurrency: number | undefined;
+  if (settings.check_concurrency !== undefined) {
+    if (typeof settings.check_concurrency !== 'number' || !Number.isInteger(settings.check_concurrency) || settings.check_concurrency < 1 || settings.check_concurrency > 4) {
+      throw new AdapterInputError('check_concurrency must be an integer between 1 and 4.');
+    }
+    checkConcurrency = settings.check_concurrency;
+  }
+
+  return {
+    ...(runner ? { runner } : {}),
+    checks,
+    ...(checkConcurrency !== undefined ? { check_concurrency: checkConcurrency } : {}),
+    ...(engines ? { engines } : {}),
+  };
 }
 
 async function normalizeCommand(workspaceRoot: string, runner: unknown, configHash: string, requiresJUnit: boolean): Promise<RunnerConfig> {
   if (!runner || typeof runner !== 'object' || Array.isArray(runner)) {
-    throw new Error(`${RUNNER_CONFIG_PATH} must define a runner object.`);
+    throw new AdapterInputError(`${RUNNER_CONFIG_PATH} must define a runner object.`);
   }
 
   const config = runner as Record<string, unknown>;
   if (!Array.isArray(config.command) || config.command.length === 0 || config.command.length > MAX_COMMAND_ARGS ||
       config.command.some((part) => typeof part !== 'string' || !part.trim() || part.length > MAX_ARGUMENT_LENGTH || part.includes('\0'))) {
-    throw new Error(`runner.command must contain 1 to ${MAX_COMMAND_ARGS} bounded command arguments without NUL bytes.`);
+    throw new AdapterInputError(`runner.command must contain 1 to ${MAX_COMMAND_ARGS} bounded command arguments without NUL bytes.`);
   }
   const command = config.command as string[];
   const tokenCount = command.reduce((total, part) => total + part.split(JUNIT_REPORT_TOKEN).length - 1, 0);
   if (requiresJUnit ? tokenCount !== 1 : tokenCount !== 0) {
-    throw new Error(requiresJUnit ? `runner.command must contain ${JUNIT_REPORT_TOKEN} exactly once.` : 'Command checks must not contain a JUnit report token.');
+    throw new AdapterInputError(requiresJUnit ? `runner.command must contain ${JUNIT_REPORT_TOKEN} exactly once.` : 'Command checks must not contain a JUnit report token.');
   }
 
   const timeout = config.timeout_ms === undefined ? DEFAULT_TIMEOUT_MS : config.timeout_ms;
   if (typeof timeout !== 'number' || !Number.isInteger(timeout) || timeout < 1 || timeout > MAX_TIMEOUT_MS) {
-    throw new Error(`runner.timeout_ms must be an integer between 1 and ${MAX_TIMEOUT_MS}.`);
+    throw new AdapterInputError(`runner.timeout_ms must be an integer between 1 and ${MAX_TIMEOUT_MS}.`);
   }
 
   const configuredCwd = config.cwd === undefined ? '.' : config.cwd;
   if (typeof configuredCwd !== 'string' || !configuredCwd.trim() || isAbsolute(configuredCwd)) {
-    throw new Error('runner.cwd must be a non-empty path relative to the project root.');
+    throw new AdapterInputError('runner.cwd must be a non-empty path relative to the project root.');
   }
   const requestedCwd = resolve(workspaceRoot, configuredCwd);
   let cwd: string;
   try {
     cwd = await realpath(requestedCwd);
   } catch {
-    throw new Error('runner.cwd must identify an existing directory inside the project root.');
+    throw new AdapterInputError('runner.cwd must identify an existing directory inside the project root.');
   }
   if (!isWithin(workspaceRoot, cwd) || !(await stat(cwd)).isDirectory()) {
-    throw new Error('runner.cwd must stay inside the project root.');
+    throw new AdapterInputError('runner.cwd must stay inside the project root.');
   }
 
   const configuredEnvironment = config.env === undefined ? {} : config.env;
   if (!configuredEnvironment || typeof configuredEnvironment !== 'object' || Array.isArray(configuredEnvironment) || Object.keys(configuredEnvironment).length > MAX_ENV_ENTRIES) {
-    throw new Error('runner.env must be an object of explicit environment overrides.');
+    throw new AdapterInputError('runner.env must be an object of explicit environment overrides.');
   }
   const env: Record<string, string> = {};
   for (const [name, value] of Object.entries(configuredEnvironment)) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || typeof value !== 'string' || value.length > MAX_ENV_VALUE_LENGTH || /[\0]/.test(value)) {
-      throw new Error(`runner.env must contain valid environment names and string values no longer than ${MAX_ENV_VALUE_LENGTH} characters.`);
+      throw new AdapterInputError(`runner.env must contain valid environment names and string values no longer than ${MAX_ENV_VALUE_LENGTH} characters.`);
     }
     env[name] = value;
   }
 
   const version = config.version;
   if (version !== undefined && (typeof version !== 'string' || !version.trim() || version.length > 128 || /[\0\r\n]/.test(version))) {
-    throw new Error('runner.version must be a bounded, non-empty version string when provided.');
+    throw new AdapterInputError('runner.version must be a bounded, non-empty version string when provided.');
   }
 
   const inputs = config.inputs;
   if (inputs !== undefined && (!Array.isArray(inputs) || inputs.length > 128 || inputs.some((path) =>
     typeof path !== 'string' || !path.trim() || path.length > MAX_ARGUMENT_LENGTH || path.includes('\0') ||
     isAbsolute(path) || !isWithin(workspaceRoot, resolve(workspaceRoot, path))))) {
-    throw new Error('runner.inputs must contain bounded workspace-relative paths.');
+    throw new AdapterInputError('runner.inputs must contain bounded workspace-relative paths.');
   }
 
   return {

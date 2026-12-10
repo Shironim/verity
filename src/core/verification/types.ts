@@ -46,6 +46,7 @@ export interface OpenApiEngineConfig extends EnginePreferenceConfig {
 export interface VerificationConfig {
   runner?: RunnerConfig;
   checks: CommandCheckConfig[];
+  check_concurrency?: number;
   engines?: {
     septum?: EnginePreferenceConfig;
     strata?: EnginePreferenceConfig;

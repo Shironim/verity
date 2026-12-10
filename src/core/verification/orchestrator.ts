@@ -18,7 +18,6 @@ import { inspectEngineReadiness, type EngineReadinessEntry } from '../engine-rea
 import { classifyChangedFiles, collectGitDiff, listUnstagedWorkingTreeDrift, type ChangedFileEntry, type GitDiffSnapshot } from '../git-diff';
 import {
   loadInvariantsDocument,
-  loadRepoInvariants,
   matchInvariantsForPaths,
   type MatchedInvariant,
 } from '../invariants';
@@ -309,42 +308,40 @@ export async function recordRunEvidence(options: RecordEvidenceOptions): Promise
     throw new AdapterInputError('Provide either spector evidence or a waiver payload.');
   }
 
-  const existing = await loadRunById(workspaceRoot, options.runId);
-  if (existing === 'NOT_FOUND' || existing === 'INVALID') {
-    throw new AdapterInputError(`Verification run '${options.runId}' was not found or is invalid.`);
-  }
-
-  const config = await readOptionalVerificationConfig(workspaceRoot);
   const normalizedSpector = options.spector ? normalizeSpectorEvidence(options.spector) : undefined;
-  if (normalizedSpector) {
-    validateSpectorEvidenceTarget(normalizedSpector, existing.ui_plan, config?.engines?.spector?.base_url);
-  }
-
-  // Bind attachment strictly to the current workspace diff fingerprint so stale waivers/UI checks cannot pass silently.
-  const currentDiff = await collectGitDiff(workspaceRoot, existing.base_ref, existing.candidate);
-  if (currentDiff.diff_fingerprint !== existing.diff_fingerprint) {
-    throw new AdapterInputError(
-      `DIFF_FINGERPRINT_MISMATCH: Workspace diff changed since run '${existing.run_id}'. Re-run verity_verify before recording evidence or waivers.`,
-    );
-  }
-
-  const invariantsDoc = await loadInvariantsDocument(workspaceRoot);
-  let newWaiver: WaiverRecord | undefined;
   if (options.waiver) {
     if (!options.waiver.finding_id.trim() || !options.waiver.reason.trim() || !options.waiver.reviewer.trim()) {
       throw new AdapterInputError('Waiver requires non-empty finding_id, reason, and reviewer.');
     }
-    newWaiver = {
-      id: randomUUID(),
-      finding_id: options.waiver.finding_id.trim(),
-      diff_fingerprint: existing.diff_fingerprint,
-      reason: options.waiver.reason.trim().slice(0, 1_000),
-      reviewer: options.waiver.reviewer.trim().slice(0, 128),
-      created_at: new Date().toISOString(),
-    };
   }
 
-  return updateRunRecordAtomic(workspaceRoot, options.runId, (current) => {
+  const config = await readOptionalVerificationConfig(workspaceRoot);
+  const invariantsDoc = await loadInvariantsDocument(workspaceRoot);
+
+  return updateRunRecordAtomic(workspaceRoot, options.runId, async (current) => {
+    if (normalizedSpector) {
+      validateSpectorEvidenceTarget(normalizedSpector, current.ui_plan, config?.engines?.spector?.base_url);
+    }
+
+    // Bind attachment strictly to the current workspace diff fingerprint inside the ledger lock so concurrent evidence writes cannot race.
+    const currentDiff = await collectGitDiff(workspaceRoot, current.base_ref, current.candidate);
+    if (currentDiff.diff_fingerprint !== current.diff_fingerprint) {
+      throw new AdapterInputError(
+        `DIFF_FINGERPRINT_MISMATCH: Workspace diff changed since run '${current.run_id}'. Re-run verity_verify before recording evidence or waivers.`,
+      );
+    }
+
+    const newWaiver: WaiverRecord | undefined = options.waiver
+      ? {
+          id: randomUUID(),
+          finding_id: options.waiver.finding_id.trim(),
+          diff_fingerprint: current.diff_fingerprint,
+          reason: options.waiver.reason.trim().slice(0, 1_000),
+          reviewer: options.waiver.reviewer.trim().slice(0, 128),
+          created_at: new Date().toISOString(),
+        }
+      : undefined;
+
     const spectorEvidence = normalizedSpector
       ? [...current.spector_evidence.filter((e) => e.route !== normalizedSpector.route), normalizedSpector]
       : current.spector_evidence;

@@ -237,7 +237,7 @@ export const strataAdapter: VerifierAdapter = {
             const impactTargets = isPlanMode
               ? prioritizeFilesByBlastRadius(
                   [...new Set([...diff.buckets.ui_files, ...diff.buckets.js_ts_files])]
-                    .filter((f) => nonDeletedChanged.has(f) && STRATA_AST_UI_RE.test(f) || (nonDeletedChanged.has(f) && /\.(?:[cm]?[jt]sx?)$/i.test(f))),
+                    .filter((f) => nonDeletedChanged.has(f) && (STRATA_AST_UI_RE.test(f) || /\.(?:[cm]?[jt]sx?)$/i.test(f))),
                 )
               : [];
             if (impactTargets.length > MAX_PLAN_IMPACT_FILES) {
@@ -369,6 +369,8 @@ export const strataAdapter: VerifierAdapter = {
         const changedSet = new Set(diff.changed_files.map((c) => c.path));
 
         // 1. Clones & duplicates
+        let workspaceClonesCount = 0;
+        const filterClonesToChanged = ctx.mode === 'plan' && changedSet.size > 0;
         for (const item of (Array.isArray(healthData.duplicateCandidates) ? healthData.duplicateCandidates : []) as Array<Record<string, unknown>>) {
           const confidence = typeof item.confidence === 'string' ? item.confidence.toLowerCase() : undefined;
           const verifiedCount = Array.isArray(item.verifiedSimilarSymbols) ? item.verifiedSimilarSymbols.length : 0;
@@ -379,6 +381,10 @@ export const strataAdapter: VerifierAdapter = {
           const fileA = resolveRelPath(diff.workspace_root, item.workspacePath ?? item.relPath ?? item.file) ?? files[0];
           const fileB = resolveRelPath(diff.workspace_root, item.duplicateRelPath ?? item.duplicateFile) ?? files[1];
           if (fileA && fileB) {
+            workspaceClonesCount++;
+            if (filterClonesToChanged && !changedSet.has(fileA) && !changedSet.has(fileB)) {
+              continue;
+            }
             clones.push({
               kind: 'duplicate_candidate',
               file_a: fileA,
@@ -391,6 +397,10 @@ export const strataAdapter: VerifierAdapter = {
           const fileA = resolveRelPath(diff.workspace_root, item.fileA ?? item.sourceFile ?? item.relPathA);
           const fileB = resolveRelPath(diff.workspace_root, item.fileB ?? item.targetFile ?? item.relPathB);
           if (fileA && fileB) {
+            workspaceClonesCount++;
+            if (filterClonesToChanged && !changedSet.has(fileA) && !changedSet.has(fileB)) {
+              continue;
+            }
             clones.push({
               kind: 'template_clone',
               file_a: fileA,
@@ -569,6 +579,9 @@ export const strataAdapter: VerifierAdapter = {
           limitations,
           metadata: {
             clones,
+            ...(filterClonesToChanged && workspaceClonesCount > clones.length
+              ? { workspace_clones_count: workspaceClonesCount }
+              : {}),
             flows,
             consumers,
             affected_routes: [...routeCandidates].sort(),

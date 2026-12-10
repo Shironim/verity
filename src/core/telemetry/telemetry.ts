@@ -43,6 +43,23 @@ export interface SiblingServerSummary {
   emptyResults: number;
   totalBytesOut: number;
   contextSavingsPercent: number | null;
+  domainSignals?: {
+    verifiedTierCalls?: number;
+    verifiedContextSavingsPercent?: number | null;
+    latestUnresolvedCount?: number;
+    latestUnclassifiedCount?: number;
+    breakingChangesCaught?: number;
+    truncatedByBudgetCount?: number;
+    defectsFoundTotal?: number;
+  };
+}
+
+export interface NorthStarMetricEntry {
+  server: 'strata' | 'septum' | 'openapi-mcp' | 'spector' | 'verity';
+  metric: string;
+  value: number | null;
+  unit: '%' | 'ms';
+  guardrail: string;
 }
 
 export interface VerityEcosystemSummary {
@@ -73,9 +90,12 @@ export interface VerityEcosystemSummary {
     allowRuns: number;
     blockRuns: number;
     spectorRecordedRuns: number;
+    waivedRuns: number;
+    blockedThenFixedCount: number;
     engineFailureCounts: Record<string, number>;
   };
   siblings: SiblingServerSummary[];
+  northStar: NorthStarMetricEntry[];
   recentErrors: Array<{
     timestamp: string;
     tool: string;
@@ -191,6 +211,14 @@ function summarizeSiblingLog(
   const durations: number[] = [];
   let totalSourceBytes = 0;
   let sourceOutputBytes = 0;
+  let verifiedSourceBytes = 0;
+  let verifiedOutputBytes = 0;
+  let verifiedTierCalls = 0;
+  let latestUnresolvedCount: number | undefined;
+  let latestUnclassifiedCount: number | undefined;
+  let breakingChangesCaught = 0;
+  let truncatedByBudgetCount = 0;
+  let defectsFoundTotal = 0;
 
   for (const ev of events) {
     base.calls++;
@@ -207,6 +235,21 @@ function summarizeSiblingLog(
       totalSourceBytes += metrics.source_bytes;
       sourceOutputBytes += bytesOut;
     }
+    const domain = ev.domain && typeof ev.domain === 'object' ? (ev.domain as Record<string, unknown>) : undefined;
+    if (domain) {
+      if (domain.verification_tier === 'semantic' || domain.verification_tier === 'graph') {
+        verifiedTierCalls++;
+        if (typeof metrics?.source_bytes === 'number' && metrics.source_bytes > 0) {
+          verifiedSourceBytes += metrics.source_bytes;
+          verifiedOutputBytes += bytesOut;
+        }
+      }
+      if (typeof domain.unresolved_count === 'number') latestUnresolvedCount = domain.unresolved_count;
+      if (typeof domain.unclassified_count === 'number') latestUnclassifiedCount = domain.unclassified_count;
+      if (typeof domain.breaking_count === 'number') breakingChangesCaught += domain.breaking_count;
+      if (domain.truncated_by_budget === true) truncatedByBudgetCount++;
+      if (typeof domain.defects_found === 'number') defectsFoundTotal += domain.defects_found;
+    }
   }
 
   base.errorRatePercent = Math.round((base.errors / base.calls) * 1000) / 10;
@@ -215,6 +258,21 @@ function summarizeSiblingLog(
   base.contextSavingsPercent = totalSourceBytes > 0
     ? Math.round(((totalSourceBytes - sourceOutputBytes) / totalSourceBytes) * 1000) / 10
     : null;
+  const verifiedContextSavingsPercent = verifiedSourceBytes > 0
+    ? Math.round(((verifiedSourceBytes - verifiedOutputBytes) / verifiedSourceBytes) * 1000) / 10
+    : null;
+  const domainSignals: NonNullable<SiblingServerSummary['domainSignals']> = {
+    ...(verifiedTierCalls > 0 ? { verifiedTierCalls } : {}),
+    ...(verifiedContextSavingsPercent !== null ? { verifiedContextSavingsPercent } : {}),
+    ...(latestUnresolvedCount !== undefined ? { latestUnresolvedCount } : {}),
+    ...(latestUnclassifiedCount !== undefined ? { latestUnclassifiedCount } : {}),
+    ...(breakingChangesCaught > 0 ? { breakingChangesCaught } : {}),
+    ...(truncatedByBudgetCount > 0 ? { truncatedByBudgetCount } : {}),
+    ...(defectsFoundTotal > 0 ? { defectsFoundTotal } : {}),
+  };
+  if (Object.keys(domainSignals).length > 0) {
+    base.domainSignals = domainSignals;
+  }
   return base;
 }
 
@@ -486,8 +544,11 @@ export class VerityTelemetry {
       allowRuns: 0,
       blockRuns: 0,
       spectorRecordedRuns: 0,
+      waivedRuns: 0,
+      blockedThenFixedCount: 0,
       engineFailureCounts: {} as Record<string, number>,
     };
+    const fpStates = new Map<string, { sawBlock: boolean; sawAllow: boolean }>();
     const runsDir = join(resolvedRoot, '.verity', 'runs');
     if (existsSync(runsDir)) {
       try {
@@ -518,6 +579,16 @@ export class VerityTelemetry {
                 : undefined;
             if (gateStatus === 'ALLOW') verificationLedger.allowRuns++;
             else if (gateStatus === 'BLOCK') verificationLedger.blockRuns++;
+            if (Array.isArray(run.waivers) && run.waivers.length > 0) {
+              verificationLedger.waivedRuns++;
+            }
+            const fp = typeof run.diff_fingerprint === 'string' ? run.diff_fingerprint : undefined;
+            if (fp && (gateStatus === 'ALLOW' || gateStatus === 'BLOCK')) {
+              const st = fpStates.get(fp) ?? { sawBlock: false, sawAllow: false };
+              if (gateStatus === 'BLOCK') st.sawBlock = true;
+              if (gateStatus === 'ALLOW') st.sawAllow = true;
+              fpStates.set(fp, st);
+            }
             const layers = Array.isArray(run.layers) ? run.layers : [];
             let spectorRecorded = Array.isArray(run.spector_evidence) && run.spector_evidence.length > 0;
             for (const rawLayer of layers) {
@@ -550,6 +621,10 @@ export class VerityTelemetry {
       computeWorkspaceIdentity(homedir()).workspace_id,
       computeWorkspaceIdentity('/').workspace_id,
     ];
+    for (const st of fpStates.values()) {
+      if (st.sawBlock && st.sawAllow) verificationLedger.blockedThenFixedCount++;
+    }
+
     const spectorLocal = existsSync(join(resolvedRoot, '.spector'));
     const spectorPath =
       process.env.SPECTOR_LOG_PATH?.trim() ||
@@ -574,6 +649,64 @@ export class VerityTelemetry {
       summarizeSiblingLog('openapi-mcp', openApiPath, { filterWorkspaceId: identity.workspace_id, cutoffMs, limit }),
     ];
 
+    const siblingByName = new Map(siblings.map((s) => [s.server, s]));
+    const pct = (num: number, den: number): number | null =>
+      den > 0 ? Math.round((num / den) * 1000) / 10 : null;
+    const strataStat = siblingByName.get('strata');
+    const septumStat = siblingByName.get('septum');
+    const openApiStat = siblingByName.get('openapi-mcp');
+    const spectorStat = siblingByName.get('spector');
+
+    const septumResolved = septumStat
+      ? Math.max(0, septumStat.calls - septumStat.emptyResults - septumStat.errors)
+      : 0;
+    const staleHooks = verityHooks.codeBreakdown['STALE'] ?? 0;
+    const northStar: NorthStarMetricEntry[] = [
+      {
+        server: 'strata',
+        metric: 'Context Savings (Verified)',
+        value: strataStat?.domainSignals?.verifiedContextSavingsPercent ?? strataStat?.contextSavingsPercent ?? null,
+        unit: '%',
+        guardrail: strataStat && strataStat.calls > 0
+          ? `bloat=${pct(strataStat.bloatAlerts, strataStat.calls)}% (${strataStat.bloatAlerts}/${strataStat.calls})${strataStat.domainSignals?.verifiedTierCalls ? `, verified_calls=${strataStat.domainSignals.verifiedTierCalls}` : ''}`
+          : 'no calls',
+      },
+      {
+        server: 'septum',
+        metric: 'Resolution Rate',
+        value: septumStat ? pct(septumResolved, septumStat.calls) : null,
+        unit: '%',
+        guardrail: septumStat && septumStat.calls > 0
+          ? `empty=${pct(septumStat.emptyResults, septumStat.calls)}%${septumStat.domainSignals?.latestUnresolvedCount !== undefined ? `, unresolved=${septumStat.domainSignals.latestUnresolvedCount}` : ''}${septumStat.domainSignals?.latestUnclassifiedCount !== undefined ? `, unclassified=${septumStat.domainSignals.latestUnclassifiedCount}` : ''}`
+          : 'no calls',
+      },
+      {
+        server: 'openapi-mcp',
+        metric: 'Contract Query Success',
+        value: openApiStat ? pct(Math.max(0, openApiStat.calls - openApiStat.errors), openApiStat.calls) : null,
+        unit: '%',
+        guardrail: openApiStat && openApiStat.calls > 0
+          ? `savings=${openApiStat.contextSavingsPercent !== null ? `${openApiStat.contextSavingsPercent}%` : 'n/a'}${openApiStat.domainSignals?.breakingChangesCaught ? `, breaking=${openApiStat.domainSignals.breakingChangesCaught}` : ''}${openApiStat.domainSignals?.truncatedByBudgetCount ? `, truncated=${openApiStat.domainSignals.truncatedByBudgetCount}` : ''}`
+          : 'no calls',
+      },
+      {
+        server: 'spector',
+        metric: 'Median Diagnosis Latency',
+        value: spectorStat && spectorStat.calls > 0 ? spectorStat.p50DurationMs : null,
+        unit: 'ms',
+        guardrail: spectorStat && spectorStat.calls > 0
+          ? `errors=${spectorStat.errorRatePercent}%, evidence_runs=${verificationLedger.spectorRecordedRuns}${spectorStat.domainSignals?.defectsFoundTotal !== undefined ? `, defects=${spectorStat.domainSignals.defectsFoundTotal}` : ''}`
+          : `evidence_runs=${verificationLedger.spectorRecordedRuns}`,
+      },
+      {
+        server: 'verity',
+        metric: 'Verified-Allow Rate',
+        value: pct(verificationLedger.allowRuns, verificationLedger.totalRuns),
+        unit: '%',
+        guardrail: `blocked=${verificationLedger.blockRuns}/${verificationLedger.totalRuns}, fixed=${verificationLedger.blockedThenFixedCount}, waived=${verificationLedger.waivedRuns}, stale=${staleHooks}, bloat=${bloatAlertsCount}`,
+      },
+    ];
+
     return {
       workspaceRoot: resolvedRoot,
       logPath,
@@ -590,6 +723,7 @@ export class VerityTelemetry {
       verityHooks,
       verificationLedger,
       siblings,
+      northStar,
       recentErrors: recentErrors.slice(-10).reverse(),
     };
   }
@@ -615,6 +749,19 @@ export function formatVerityStatsText(summary: VerityEcosystemSummary): string {
     lines.push(
       `| \`${s.server}\` | ${status} | ${s.calls} | ${s.errors} (${s.errorRatePercent}%) | ${s.p50DurationMs} / ${s.p95DurationMs} | ${s.bloatAlerts} | ${s.emptyResults} | ${savings} |`
     );
+  }
+
+  if (summary.northStar.length > 0) {
+    lines.push(
+      '',
+      '### North Star Metrics:',
+      '| Server | North Star Metric | Value | Guardrail |',
+      '|---|---|---|---|'
+    );
+    for (const ns of summary.northStar) {
+      const val = ns.value !== null ? `${ns.value}${ns.unit}` : 'n/a';
+      lines.push(`| \`${ns.server}\` | ${ns.metric} | ${val} | ${ns.guardrail} |`);
+    }
   }
 
   const hookCodes = Object.entries(summary.verityHooks.codeBreakdown);

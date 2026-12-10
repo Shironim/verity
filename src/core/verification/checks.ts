@@ -3,7 +3,22 @@ import type { DriftFinding, LayerResult } from '../adapters/types';
 import type { CommandCheckConfig, CommandCheckEvidence, VerificationConfig } from './types';
 import { executeRunner, mergeProcessEnv, redactKnownSecrets, safeCommand } from './process';
 
-const CHECK_CONCURRENCY = 4;
+const DEFAULT_CHECK_CONCURRENCY = 1;
+const MAX_CHECK_CONCURRENCY = 4;
+
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI_ESCAPE_RE, '');
+}
+
+export function extractCheckFailureDetail(stdout?: string, stderr?: string, maxChars = 800): string {
+  const combined = stripAnsi([stderr?.trim(), stdout?.trim()].filter(Boolean).join('\n')).trim();
+  if (!combined) return 'Check exited non-zero.';
+  if (combined.length <= maxChars) return combined;
+  return `…\n${combined.slice(combined.length - (maxChars - 2))}`;
+}
 
 async function runSingleCheck(
   root: string,
@@ -71,10 +86,12 @@ export async function runCommandChecks(
   root: string,
   checks: CommandCheckConfig[],
   signal?: AbortSignal,
+  concurrency = DEFAULT_CHECK_CONCURRENCY,
 ): Promise<CommandCheckEvidence[]> {
+  const effectiveConcurrency = Math.max(1, Math.min(MAX_CHECK_CONCURRENCY, Math.floor(concurrency || DEFAULT_CHECK_CONCURRENCY)));
   const results: CommandCheckEvidence[] = [];
-  for (let i = 0; i < checks.length; i += CHECK_CONCURRENCY) {
-    const batch = checks.slice(i, i + CHECK_CONCURRENCY);
+  for (let i = 0; i < checks.length; i += effectiveConcurrency) {
+    const batch = checks.slice(i, i + effectiveConcurrency);
     const batchResults = await Promise.all(batch.map((check) => runSingleCheck(root, check, signal)));
     results.push(...batchResults);
   }
@@ -96,7 +113,12 @@ export async function runChecksLayer(
     };
   }
   const started = Date.now();
-  const checkResults = await runCommandChecks(workspaceRoot, config.checks, signal);
+  const checkResults = await runCommandChecks(
+    workspaceRoot,
+    config.checks,
+    signal,
+    config.check_concurrency ?? DEFAULT_CHECK_CONCURRENCY,
+  );
   const findings: DriftFinding[] = [];
   let anyFail = false;
   let anyUnknown = false;
@@ -110,7 +132,7 @@ export async function runChecksLayer(
         severity: chk.required ? 'blocking' : 'warning',
         code: 'REQUIRED_CHECK_FAILED',
         title: `Command check '${chk.id}' (${chk.kind}) failed with exit code ${chk.exit_code ?? '?'}`,
-        detail: (chk.stderr || chk.stdout || 'Check exited non-zero.').slice(0, 800),
+        detail: extractCheckFailureDetail(chk.stdout, chk.stderr, 800),
       });
     } else if (chk.status !== 'PASS') {
       if (chk.required) anyUnknown = true;

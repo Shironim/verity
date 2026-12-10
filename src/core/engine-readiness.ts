@@ -42,6 +42,8 @@ export interface EngineReadinessEntry {
 export interface EngineCatalogSpec {
   engine: EcosystemEngineId;
   package_name: string;
+  github_repo: string;
+  binary_prefix: string;
   role: string;
   min_version: string;
   tested_range: string;
@@ -54,6 +56,8 @@ export const ENGINE_CATALOG: readonly EngineCatalogSpec[] = [
   {
     engine: 'septum',
     package_name: '@dimassetoid/septum-mcp',
+    github_repo: 'Shironim/septum-mcp',
+    binary_prefix: 'septum',
     role: 'Backend & polyglot architecture boundaries + symbol impact',
     min_version: '0.6.0',
     tested_range: '>=0.6.0 <0.8.0',
@@ -69,6 +73,8 @@ export const ENGINE_CATALOG: readonly EngineCatalogSpec[] = [
   {
     engine: 'strata',
     package_name: '@dimassetoid/strata-mcp',
+    github_repo: 'Shironim/strata-mcp',
+    binary_prefix: 'strata',
     role: 'Frontend/TS clones, outbound HTTP flows, component & route impact',
     min_version: '0.13.0',
     tested_range: '>=0.13.0 <0.15.0',
@@ -84,6 +90,8 @@ export const ENGINE_CATALOG: readonly EngineCatalogSpec[] = [
   {
     engine: 'openapi',
     package_name: '@dimassetoid/openapi-mcp',
+    github_repo: 'Shironim/openapi-mcp',
+    binary_prefix: 'openapi-mcp',
     role: 'OpenAPI/Swagger validation & semantic breaking-change diff',
     min_version: '0.2.0',
     tested_range: '>=0.2.0 <0.3.0',
@@ -98,6 +106,8 @@ export const ENGINE_CATALOG: readonly EngineCatalogSpec[] = [
   {
     engine: 'spector',
     package_name: '@dimassetoid/spector',
+    github_repo: 'Shironim/spector',
+    binary_prefix: 'spector',
     role: 'Live Chrome UI/CSS forensics, WCAG 2.2 contrast & screenshot verification',
     min_version: '1.2.0',
     tested_range: '>=1.2.0 <1.3.0',

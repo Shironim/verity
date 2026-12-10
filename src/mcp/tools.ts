@@ -5,11 +5,17 @@ import {
   planVerification,
   recordRunEvidence,
   runDiffVerification,
-  type VerityRunRecord,
 } from '../core/verification';
+import {
+  formatCompactRunResult,
+  formatPlanReport,
+  formatSummaryRunResult,
+  type VerifyVerbosity,
+} from '../core/verification/formatters';
 import { createDefaultAdapterRuntime } from '../core/adapters/mcp-stdio-client';
 import type { SpectorEvidenceInput } from '../core/adapters/spector';
-import type { DriftFinding, UiVerificationTarget } from '../core/adapters/types';
+
+export { formatCompactRunResult, formatPlanReport, formatSummaryRunResult, type VerifyVerbosity };
 
 const mcpRuntime = createDefaultAdapterRuntime({ poolSessions: true });
 
@@ -70,167 +76,6 @@ function optionalStringArray(obj: Record<string, unknown>, key: string): string[
   return (val as string[]).map((s) => s.trim());
 }
 
-const MAX_COMPACT_RELATED_FILES = 5;
-const MAX_COMPACT_UI_SOURCE_FILES = 5;
-
-export type VerifyVerbosity = 'summary' | 'compact' | 'full';
-
-function trimFindingForCompact(finding: DriftFinding): DriftFinding & { related_files_count?: number } {
-  if (!finding.related_files || finding.related_files.length <= MAX_COMPACT_RELATED_FILES) {
-    return finding;
-  }
-  return {
-    ...finding,
-    related_files: finding.related_files.slice(0, MAX_COMPACT_RELATED_FILES),
-    related_files_count: finding.related_files.length,
-  };
-}
-
-function trimUiPlanForCompact(
-  uiPlan: UiVerificationTarget[],
-): Array<UiVerificationTarget & { source_files_count?: number }> {
-  return uiPlan.map((target) => {
-    if (target.source_files.length <= MAX_COMPACT_UI_SOURCE_FILES) {
-      return target;
-    }
-    return {
-      ...target,
-      source_files: target.source_files.slice(0, MAX_COMPACT_UI_SOURCE_FILES),
-      source_files_count: target.source_files.length,
-    };
-  });
-}
-
-export function formatSummaryRunResult(record: VerityRunRecord) {
-  return {
-    schema: record.schema,
-    run_id: record.run_id,
-    candidate: record.candidate,
-    diff_fingerprint: record.diff_fingerprint,
-    changed_files_count: record.changed_files.length,
-    gate: {
-      gate: record.gate.gate,
-      verification: record.gate.verification,
-      enforcement: record.gate.enforcement,
-      unwaived_blocking_count: record.gate.unwaived_blocking.length,
-      warnings_count: record.gate.warnings.length,
-      waived_count: record.gate.waived_findings.length,
-      failed_engines: record.gate.failed_engines,
-      unknown_engines: record.gate.unknown_engines,
-      skipped_engines: record.gate.skipped_engines,
-      limitations: record.gate.limitations,
-    },
-    layers: record.layers.map((l) => ({
-      engine: l.engine,
-      status: l.status,
-      duration_ms: l.duration_ms,
-      findings_count: l.findings.length,
-    })),
-    blocking_findings: record.gate.unwaived_blocking.slice(0, 10).map(trimFindingForCompact),
-    warnings_summary: record.gate.warnings.slice(0, 10).map((w) => ({
-      id: w.id,
-      engine: w.engine,
-      code: w.code,
-      title: w.title,
-      ...(w.file ? { file: w.file } : {}),
-    })),
-    ui_plan: trimUiPlanForCompact(record.ui_plan),
-    evidence_path: record.evidence_path,
-  };
-}
-
-export function formatCompactRunResult(record: VerityRunRecord, verbosity: VerifyVerbosity = 'compact') {
-  if (verbosity === 'summary') {
-    return formatSummaryRunResult(record);
-  }
-  if (verbosity === 'full') {
-    return {
-      schema: record.schema,
-      run_id: record.run_id,
-      verity_version: record.verity_version,
-      created_at: record.created_at,
-      updated_at: record.updated_at,
-      workspace_root: record.workspace_root,
-      base_ref: record.base_ref,
-      candidate: record.candidate,
-      diff_fingerprint: record.diff_fingerprint,
-      changed_files_count: record.changed_files.length,
-      changed_files_sample: record.changed_files.slice(0, 20).map((f) => `${f.status}:${f.path}`),
-      matched_invariants: record.matched_invariants,
-      layers: record.layers.map((l) => ({
-        engine: l.engine,
-        status: l.status,
-        duration_ms: l.duration_ms,
-        findings_count: l.findings.length,
-        ...(l.findings.length > 0 ? { findings: l.findings.slice(0, 20) } : {}),
-        limitations: l.limitations,
-      })),
-      correlated_findings: record.correlated_findings,
-      ui_plan: record.ui_plan,
-      spector_evidence: record.spector_evidence,
-      waivers: record.waivers,
-      ...(record.engine_readiness
-        ? {
-            engine_readiness: record.engine_readiness.map((e) => ({
-              engine: e.engine,
-              status: e.status,
-              relevant: e.relevant,
-              relevance_reason: e.relevance_reason,
-              ...(e.status !== 'ready' && e.recommended_action ? { recommended_action: e.recommended_action } : {}),
-              ...(e.status !== 'ready' ? { install: e.install } : {}),
-            })),
-          }
-        : {}),
-      gate: record.gate,
-      evidence_path: record.evidence_path,
-    };
-  }
-  return {
-    schema: record.schema,
-    run_id: record.run_id,
-    verity_version: record.verity_version,
-    created_at: record.created_at,
-    updated_at: record.updated_at,
-    workspace_root: record.workspace_root,
-    base_ref: record.base_ref,
-    candidate: record.candidate,
-    diff_fingerprint: record.diff_fingerprint,
-    changed_files_count: record.changed_files.length,
-    changed_files_sample: record.changed_files.slice(0, 20).map((f) => `${f.status}:${f.path}`),
-    matched_invariants: record.matched_invariants,
-    layers: record.layers.map((l) => ({
-      engine: l.engine,
-      status: l.status,
-      duration_ms: l.duration_ms,
-      findings_count: l.findings.length,
-      ...(l.findings.length > 0 ? { findings: l.findings.slice(0, 20).map(trimFindingForCompact) } : {}),
-      limitations: l.limitations,
-    })),
-    correlated_findings: record.correlated_findings.map(trimFindingForCompact),
-    ui_plan: trimUiPlanForCompact(record.ui_plan),
-    spector_evidence: record.spector_evidence,
-    waivers: record.waivers,
-    ...(record.engine_readiness
-      ? {
-          engine_readiness: record.engine_readiness.map((e) => ({
-            engine: e.engine,
-            status: e.status,
-            relevant: e.relevant,
-            relevance_reason: e.relevance_reason,
-            ...(e.status !== 'ready' && e.recommended_action ? { recommended_action: e.recommended_action } : {}),
-            ...(e.status !== 'ready' ? { install: e.install } : {}),
-          })),
-        }
-      : {}),
-    gate: {
-      ...record.gate,
-      unwaived_blocking: record.gate.unwaived_blocking.map(trimFindingForCompact),
-      warnings: record.gate.warnings.map(trimFindingForCompact),
-    },
-    evidence_path: record.evidence_path,
-  };
-}
-
 function toolError(error: unknown) {
   return {
     isError: true,
@@ -250,19 +95,29 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
         rootDir: { type: 'string', description: 'Workspace root directory (defaults to cwd).' },
         files: { type: 'array', items: { type: 'string' }, description: 'Target workspace-relative files to inspect.' },
         query: { type: 'string', description: 'Optional task summary for context.' },
+        verbosity: {
+          type: 'string',
+          enum: ['summary', 'compact', 'full'],
+          description: "Output verbosity: 'compact' (default, caps consumers to 20), 'summary' (caps consumers to 10), or 'full'.",
+        },
       },
     },
     handler: async (args) => {
       try {
         const obj = asObject(args);
-        assertAllowedKeys(obj, new Set(['rootDir', 'files', 'query']), 'verity_plan');
+        assertAllowedKeys(obj, new Set(['rootDir', 'files', 'query', 'verbosity']), 'verity_plan');
+        const verbosityRaw = optionalString(obj, 'verbosity') ?? 'compact';
+        if (verbosityRaw !== 'summary' && verbosityRaw !== 'compact' && verbosityRaw !== 'full') {
+          throw new AdapterInputError("Argument 'verbosity' must be 'summary', 'compact', or 'full'.");
+        }
         const report = await planVerification({
           rootDir: optionalString(obj, 'rootDir'),
           files: optionalStringArray(obj, 'files'),
           query: optionalString(obj, 'query'),
           runtime: mcpRuntime,
         });
-        return { content: [{ type: 'text', text: JSON.stringify(report, null, 2) }] };
+        const formatted = formatPlanReport(report, verbosityRaw);
+        return { content: [{ type: 'text', text: JSON.stringify(formatted, null, 2) }] };
       } catch (error) {
         return toolError(error);
       }

@@ -314,7 +314,13 @@ export async function promptAndProvisionEngines(
       const answer = await ask(`   Install ${entry.engine} (${tag} — ${entry.role}) from standalone repo? ${hint}: `);
       if (parseYesNoAnswer(answer, defaultYes)) {
         log(`   Installing ${entry.engine} from standalone release...`);
-        const res = installEngineFromStandalone(spec, null, deps.updateDeps?.runCommandFn);
+        const res = await installEngineFromStandalone(spec, null, {
+          fetchFn: deps.updateDeps?.fetchFn,
+          fsOps: deps.updateDeps?.fsOps,
+          platform: deps.updateDeps?.platform,
+          arch: deps.updateDeps?.arch,
+          installDir: deps.updateDeps?.installDir,
+        });
         if (res.status === 0) {
           log(`   ✔ Installed ${entry.engine}`);
           changed = true;
@@ -359,7 +365,14 @@ export async function promptAndProvisionEngines(
           const channel = detectBinaryChannel(readyEntry.binary_path);
           const fallback =
             channel === 'standalone'
-              ? installEngineFromStandalone(spec, eng.target_version, deps.updateDeps?.runCommandFn)
+              ? await installEngineFromStandalone(spec, eng.target_version, {
+                  fetchFn: deps.updateDeps?.fetchFn,
+                  fsOps: deps.updateDeps?.fsOps,
+                  platform: deps.updateDeps?.platform,
+                  arch: deps.updateDeps?.arch,
+                  targetPath: readyEntry.binary_path,
+                  installDir: deps.updateDeps?.installDir,
+                })
               : runCmd(
                   channel === 'bun-global' ? 'bun' : 'npm',
                   channel === 'bun-global'

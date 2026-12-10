@@ -293,11 +293,23 @@ export function correlateCrossEngineDrift(
   }
   const changedUi = diff.buckets.ui_files.slice(0, 10);
 
-  if (affectedRoutes.length > 0) {
-    if (affectedRoutes.length > 10) {
+  const isValidUrlRoute = (value: string): boolean => {
+    const trimmed = value.trim();
+    if (!trimmed) return false;
+    if (/\.(?:tsx|ts|jsx|js|mjs|cjs|vue|svelte|astro|mdx?)$/i.test(trimmed)) return false;
+    return trimmed.startsWith('/') || /^https?:\/\//i.test(trimmed);
+  };
+
+  const validAffectedRoutes = affectedRoutes.filter(isValidUrlRoute);
+  const unmappedSourcesFromRoutes = affectedRoutes
+    .filter((r) => !isValidUrlRoute(r))
+    .flatMap((r) => (Array.isArray(routeSources[r]) && routeSources[r]!.length > 0 ? routeSources[r]! : [r]));
+
+  if (validAffectedRoutes.length > 0) {
+    if (validAffectedRoutes.length > 10) {
       limitations.push('ui_plan_routes_truncated');
     }
-    const sampledRoutes = selectRepresentativeRoutes(affectedRoutes, 10);
+    const sampledRoutes = selectRepresentativeRoutes(validAffectedRoutes, 10);
     const baseUrl = options?.spectorBaseUrl?.trim().replace(/\/+$/, '');
     for (const route of sampledRoutes) {
       const mappedSources = Array.isArray(routeSources[route]) && routeSources[route]!.length > 0
@@ -308,15 +320,16 @@ export function correlateCrossEngineDrift(
         route: resolvedRoute,
         source_files: mappedSources,
         suggested_checks: ['spector_diagnose', 'spector_capture_screenshot'],
-        reason: affectedRoutes.length > sampledRoutes.length
-          ? `Representative route (${sampledRoutes.length} of ${affectedRoutes.length} affected routes) rendering modified UI files.`
+        reason: validAffectedRoutes.length > sampledRoutes.length
+          ? `Representative route (${sampledRoutes.length} of ${validAffectedRoutes.length} affected routes) rendering modified UI files.`
           : 'Route renders or imports UI files modified in this diff.',
       });
     }
-  } else if (changedUi.length > 0) {
+  } else if (changedUi.length > 0 || unmappedSourcesFromRoutes.length > 0) {
+    const fallbackSources = [...new Set([...changedUi, ...unmappedSourcesFromRoutes])].slice(0, 10);
     uiPlan.push({
       route: UNMAPPED_UI_ROUTE_PLACEHOLDER,
-      source_files: changedUi,
+      source_files: fallbackSources,
       suggested_checks: ['spector_diagnose', 'spector_capture_screenshot'],
       reason: 'UI files changed in diff (Strata route mapping unavailable; open the affected local route in Chrome and run Spector).',
     });

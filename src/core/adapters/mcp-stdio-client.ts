@@ -1,6 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { spawnBoundedProcess } from '../verification/process';
+import { createAbortError, raceWithAbort, throwIfAborted } from './abort-utils';
 import type { AdapterRuntime, CommandInvocationResult, McpSession, McpToolCallResult } from './types';
 import { resolveWorkspaceBinary } from './types';
 
@@ -27,38 +28,6 @@ interface PooledSessionEntry {
 
 const pooledSessions = new Map<string, PooledSessionEntry>();
 const inflightStdioInits = new Map<string, Promise<PooledSessionEntry>>();
-
-function createAbortError(signal?: AbortSignal): Error {
-  if (signal?.reason instanceof Error) return signal.reason;
-  const err = new Error(typeof signal?.reason === 'string' && signal.reason ? signal.reason : 'Aborted');
-  err.name = 'AbortError';
-  return err;
-}
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (!signal?.aborted) return;
-  signal.throwIfAborted?.();
-  throw createAbortError(signal);
-}
-
-async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  throwIfAborted(signal);
-  if (!signal) return await promise;
-
-  let onAbort: (() => void) | undefined;
-  const abortPromise = new Promise<never>((_, reject) => {
-    onAbort = () => {
-      reject(createAbortError(signal));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-
-  try {
-    return await Promise.race([promise, abortPromise]);
-  } finally {
-    if (onAbort) signal.removeEventListener('abort', onAbort);
-  }
-}
 
 function isTransportBrokenError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);

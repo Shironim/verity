@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { link, lstat, open, readdir, realpath, rename, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { AdapterInputError } from '../adapter-error';
 import type { DriftFinding, LayerResult, UiVerificationTarget } from '../adapters/types';
 import type { NormalizedSpectorEvidence } from '../adapters/spector';
 import type { EngineReadinessEntry } from '../engine-readiness';
@@ -181,15 +182,15 @@ export async function publishRunRecord(
 export async function updateRunRecordAtomic(
   rootDir: string,
   runId: string,
-  updater: (current: VerityRunRecord) => VerityRunRecord,
+  updater: (current: VerityRunRecord) => VerityRunRecord | Promise<VerityRunRecord>,
 ): Promise<VerityRunRecord> {
-  if (!UUID_RE.test(runId)) throw new Error(`Invalid run ID '${runId}'.`);
+  if (!UUID_RE.test(runId)) throw new AdapterInputError(`Invalid run ID '${runId}'.`);
   return withEngineLock(rootDir, 'ledger', async () => {
     const existing = await loadRunById(rootDir, runId);
     if (existing === 'NOT_FOUND' || existing === 'INVALID') {
-      throw new Error(`Verification run '${runId}' was not found or is invalid.`);
+      throw new AdapterInputError(`Verification run '${runId}' was not found or is invalid.`);
     }
-    const updated = updater(existing);
+    const updated = await updater(existing);
     const { workspaceRoot, runDirectory } = await ensureRunsDirectory(rootDir);
     const targetPath = resolve(workspaceRoot, existing.evidence_path);
     if (!isWithin(runDirectory, targetPath) || targetPath === runDirectory) {

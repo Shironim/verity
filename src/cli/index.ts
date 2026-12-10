@@ -3,7 +3,6 @@ import packageMetadata from '../../package.json';
 import { AdapterInputError, toAdapterErrorReport } from '../core/adapter-error';
 import { closeInProcessBridges } from '../core/adapters/in-process-bridge';
 import { closePooledMcpSessions } from '../core/adapters/mcp-stdio-client';
-import type { AgentTarget } from '../core/init';
 import {
   hasDisallowedFlags,
   hasEmptyStringFlags,

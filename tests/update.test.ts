@@ -11,6 +11,8 @@ import { createHash } from 'node:crypto';
 import {
   detectVerityInstallChannel,
   executeVerityUpdate,
+  installEngineFromStandalone,
+  resolveReleaseAssetName,
   selectCompatibleTargetVersion,
 } from '../src/cli/commands/update';
 import {
@@ -114,6 +116,19 @@ describe('verity engine compatibility & update orchestration', () => {
   it('verity init installs missing engines from standalone repo and falls back when old engine lacks update command', async () => {
     const strataSpec = ENGINE_CATALOG.find((c) => c.engine === 'strata')!;
     const spectorSpec = ENGINE_CATALOG.find((c) => c.engine === 'spector')!;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'verity-provision-'));
+    const installDir = path.join(tmpDir, 'bin');
+    const existingStrataPath = path.join(installDir, process.platform === 'win32' ? 'strata.exe' : 'strata');
+    fs.mkdirSync(installDir, { recursive: true });
+    fs.writeFileSync(existingStrataPath, 'old-strata-binary');
+
+    const spectorAsset = resolveReleaseAssetName(spectorSpec.binary_prefix);
+    const strataAsset = resolveReleaseAssetName(strataSpec.binary_prefix);
+    const spectorBytes = Buffer.from('spector-standalone-binary-latest');
+    const strataBytes = Buffer.from('strata-standalone-binary-0.13.1');
+    const spectorSha = createHash('sha256').update(spectorBytes).digest('hex');
+    const strataSha = createHash('sha256').update(strataBytes).digest('hex');
+
     const readiness: EngineReadinessEntry[] = [
       {
         engine: 'spector',
@@ -131,15 +146,17 @@ describe('verity engine compatibility & update orchestration', () => {
         status: 'ready',
         relevant: true,
         relevance_reason: 'JS/TS detected',
-        binary_path: '/home/user/.local/bin/strata',
+        binary_path: existingStrataPath,
         install: strataSpec.install,
       },
     ];
 
     const calls: Array<{ bin: string; args: string[] }> = [];
+    const fetchedUrls: string[] = [];
     const mockFetch = (async (url: string | URL | Request) => {
       const u = String(url);
-      if (u.includes('strata-mcp')) {
+      fetchedUrls.push(u);
+      if (u.includes('registry.npmjs.org') && u.includes('strata-mcp')) {
         return new Response(
           JSON.stringify({
             'dist-tags': { latest: '0.13.1' },
@@ -148,20 +165,35 @@ describe('verity engine compatibility & update orchestration', () => {
           { status: 200 },
         );
       }
-      return new Response(JSON.stringify({ 'dist-tags': { latest: '1.2.0' }, versions: { '1.2.0': {} } }), {
-        status: 200,
-      });
+      if (u.includes('registry.npmjs.org')) {
+        return new Response(JSON.stringify({ 'dist-tags': { latest: '1.2.0' }, versions: { '1.2.0': {} } }), {
+          status: 200,
+        });
+      }
+      if (u === 'https://github.com/Shironim/spector/releases/latest/download/checksums.txt') {
+        return new Response(`${spectorSha}  ${spectorAsset}\n`, { status: 200 });
+      }
+      if (u === `https://github.com/Shironim/spector/releases/latest/download/${spectorAsset}`) {
+        return new Response(spectorBytes, { status: 200 });
+      }
+      if (u === 'https://github.com/Shironim/strata-mcp/releases/download/v0.13.1/checksums.txt') {
+        return new Response(`${strataSha}  ${strataAsset}\n`, { status: 200 });
+      }
+      if (u === `https://github.com/Shironim/strata-mcp/releases/download/v0.13.1/${strataAsset}`) {
+        return new Response(strataBytes, { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
     }) as typeof fetch;
 
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'verity-provision-'));
     try {
       const changed = await promptAndProvisionEngines(tmpDir, readiness, {
         askFn: async () => 'y',
         logFn: () => {},
         recheckReadinessFn: () => [],
         updateDeps: {
+          installDir,
           runtime: {
-            resolveBinary: (cands) => (cands.includes('strata') ? '/home/user/.local/bin/strata' : undefined),
+            resolveBinary: (cands) => (cands.includes('strata') ? existingStrataPath : undefined),
             runCommand: async () => ({ exit_code: 0, stdout: '', stderr: '' }),
             withMcpSession: async () => {
               throw new Error('unused');
@@ -181,10 +213,15 @@ describe('verity engine compatibility & update orchestration', () => {
       });
 
       expect(changed).toBe(true);
-      // Installed missing spector via standalone script
-      expect(calls.some((c) => (c.bin === 'bash' || c.bin === 'powershell') && c.args.join(' ').includes('spector'))).toBe(true);
-      // Fallback to standalone script for outdated strata after `strata update` failed
-      expect(calls.some((c) => (c.bin === 'bash' || c.bin === 'powershell') && c.args.join(' ').includes('strata-mcp'))).toBe(true);
+      // Must NOT spawn bash or powershell to pipe remote install scripts
+      expect(calls.some((c) => c.bin === 'bash' || c.bin === 'powershell')).toBe(false);
+      // Installed missing spector via direct checksum-verified binary download
+      const spectorBinPath = path.join(installDir, process.platform === 'win32' ? 'spector.exe' : 'spector');
+      expect(fs.readFileSync(spectorBinPath, 'utf8')).toBe('spector-standalone-binary-latest');
+      // Updated outdated strata via direct checksum-verified binary download
+      expect(fs.readFileSync(existingStrataPath, 'utf8')).toBe('strata-standalone-binary-0.13.1');
+      expect(fetchedUrls.some((u) => u.includes('Shironim/spector/releases/latest/download/checksums.txt'))).toBe(true);
+      expect(fetchedUrls.some((u) => u.includes('Shironim/strata-mcp/releases/download/v0.13.1/checksums.txt'))).toBe(true);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -321,6 +358,102 @@ describe('verity engine compatibility & update orchestration', () => {
       expect(report.verity?.updated).toBe(true);
       expect(report.verity?.target_version).toBe('9.9.9');
       expect(fs.readFileSync(execPath, 'utf8')).toBe('new-standalone-binary-v9.9.9');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('installEngineFromStandalone downloads binary + checksums.txt, verifies SHA-256, and writes executable atomically', async () => {
+    const septumSpec = ENGINE_CATALOG.find((c) => c.engine === 'septum')!;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'verity-engine-standalone-'));
+    try {
+      const targetPath = path.join(tmpDir, 'septum');
+      fs.writeFileSync(targetPath, 'old-septum');
+      const newBytes = Buffer.from('verified-septum-v0.7.0');
+      const sha = createHash('sha256').update(newBytes).digest('hex');
+      const asset = resolveReleaseAssetName('septum', 'linux', 'x64');
+
+      const mockFetch = (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (u === 'https://github.com/Shironim/septum-mcp/releases/download/v0.7.0/checksums.txt') {
+          return new Response(`${sha}  ${asset}\n`, { status: 200 });
+        }
+        if (u === `https://github.com/Shironim/septum-mcp/releases/download/v0.7.0/${asset}`) {
+          return new Response(newBytes, { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch;
+
+      const res = await installEngineFromStandalone(septumSpec, '0.7.0', {
+        fetchFn: mockFetch,
+        platform: 'linux',
+        arch: 'x64',
+        targetPath,
+      });
+
+      expect(res.status).toBe(0);
+      expect(res.stdout).toContain(sha);
+      expect(fs.readFileSync(targetPath, 'utf8')).toBe('verified-septum-v0.7.0');
+      if (process.platform !== 'win32') {
+        expect(fs.statSync(targetPath).mode & 0o111).toBeGreaterThan(0);
+      }
+      // No leftover temporary files
+      expect(fs.readdirSync(tmpDir)).toEqual(['septum']);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('installEngineFromStandalone fails closed on SHA-256 mismatch or missing checksum entry without modifying target', async () => {
+    const openapiSpec = ENGINE_CATALOG.find((c) => c.engine === 'openapi')!;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'verity-engine-checksum-fail-'));
+    try {
+      const targetPath = path.join(tmpDir, 'openapi-mcp');
+      fs.writeFileSync(targetPath, 'original-openapi-binary');
+      const asset = resolveReleaseAssetName('openapi-mcp', 'linux', 'x64');
+
+      // 1. Checksum mismatch
+      const mismatchFetch = (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (u.endsWith('/checksums.txt')) {
+          return new Response(`${'a'.repeat(64)}  ${asset}\n`, { status: 200 });
+        }
+        if (u.endsWith(`/${asset}`)) {
+          return new Response(Buffer.from('tampered-binary'), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch;
+
+      const mismatchRes = await installEngineFromStandalone(openapiSpec, '0.2.5', {
+        fetchFn: mismatchFetch,
+        platform: 'linux',
+        arch: 'x64',
+        targetPath,
+      });
+      expect(mismatchRes.status).toBe(1);
+      expect(mismatchRes.stderr).toContain('SHA-256 checksum mismatch');
+      expect(fs.readFileSync(targetPath, 'utf8')).toBe('original-openapi-binary');
+      expect(fs.readdirSync(tmpDir)).toEqual(['openapi-mcp']);
+
+      // 2. Missing checksum entry
+      const missingEntryFetch = (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (u.endsWith('/checksums.txt')) {
+          return new Response(`${'b'.repeat(64)}  openapi-mcp-darwin-arm64\n`, { status: 200 });
+        }
+        return new Response(Buffer.from('should-not-be-written'), { status: 200 });
+      }) as typeof fetch;
+
+      const missingRes = await installEngineFromStandalone(openapiSpec, '0.2.5', {
+        fetchFn: missingEntryFetch,
+        platform: 'linux',
+        arch: 'x64',
+        targetPath,
+      });
+      expect(missingRes.status).toBe(1);
+      expect(missingRes.stderr).toContain('Checksum entry for openapi-mcp-linux-x64 not found');
+      expect(fs.readFileSync(targetPath, 'utf8')).toBe('original-openapi-binary');
+      expect(fs.readdirSync(tmpDir)).toEqual(['openapi-mcp']);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { createAbortError, raceWithAbort, throwIfAborted } from './abort-utils';
 import type { McpSession, McpToolCallResult } from './types';
 
 type DynamicModule = Record<string, any>;
@@ -31,38 +32,7 @@ const moduleCache = new Map<string, Promise<DynamicModule | null>>();
 
 let sharedSeptumManager: { close: () => Promise<void> } | null = null;
 let sharedStrataSupervisor: { close: () => Promise<void> } | null = null;
-
-function createAbortError(signal?: AbortSignal): Error {
-  if (signal?.reason instanceof Error) return signal.reason;
-  const err = new Error(typeof signal?.reason === 'string' && signal.reason ? signal.reason : 'Aborted');
-  err.name = 'AbortError';
-  return err;
-}
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (!signal?.aborted) return;
-  signal.throwIfAborted?.();
-  throw createAbortError(signal);
-}
-
-async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  throwIfAborted(signal);
-  if (!signal) return await promise;
-
-  let onAbort: (() => void) | undefined;
-  const abortPromise = new Promise<never>((_, reject) => {
-    onAbort = () => {
-      reject(createAbortError(signal));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-
-  try {
-    return await Promise.race([promise, abortPromise]);
-  } finally {
-    if (onAbort) signal.removeEventListener('abort', onAbort);
-  }
-}
+const trackedTestManagers = new Set<{ close: () => Promise<void> }>();
 
 function isDisabledByEnv(): boolean {
   return process.env.VERITY_DISABLE_INPROCESS === '1';
@@ -179,12 +149,17 @@ export async function closeInProcessBridges(): Promise<void> {
     sharedStrataSupervisor = null;
     await sup.close().catch(() => {});
   }
+  if (trackedTestManagers.size > 0) {
+    const managers = [...trackedTestManagers];
+    trackedTestManagers.clear();
+    await Promise.all(managers.map((m) => m.close().catch(() => {})));
+  }
 }
 
 async function getOrCreateInProcessEntry(
   key: string,
   engine: 'septum' | 'strata',
-  createServerFn: () => { close: () => Promise<void>; connect: (t: any) => Promise<void> },
+  createServerFn: () => { close: () => Promise<void>; connect: (t: InMemoryTransport) => Promise<void> },
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<InProcessSessionEntry> {
@@ -276,7 +251,7 @@ type InProcessOutcome<T> =
 async function runWithPooledInProcessSession<T>(
   engine: 'septum' | 'strata',
   cwd: string,
-  createServerFn: () => { close: () => Promise<void>; connect: (t: any) => Promise<void> },
+  createServerFn: () => { close: () => Promise<void>; connect: (t: InMemoryTransport) => Promise<void> },
   options: { timeoutMs?: number; signal?: AbortSignal },
   fn: (session: McpSession) => Promise<T>,
 ): Promise<T> {
@@ -428,6 +403,7 @@ export async function runSeptumInProcessSession<T>(
   const manager = options.loadModuleFn
     ? (new mod.WorkspaceManager() as { close: () => Promise<void> })
     : (sharedSeptumManager ??= new mod.WorkspaceManager() as { close: () => Promise<void> });
+  if (options.loadModuleFn) trackedTestManagers.add(manager);
   const value = await runWithPooledInProcessSession(
     'septum',
     cwd,
@@ -463,6 +439,7 @@ export async function runStrataInProcessSession<T>(
   const supervisor = options.loadModuleFn
     ? (new mod.AnalysisSupervisor() as { close: () => Promise<void> })
     : (sharedStrataSupervisor ??= new mod.AnalysisSupervisor() as { close: () => Promise<void> });
+  if (options.loadModuleFn) trackedTestManagers.add(supervisor);
   const value = await runWithPooledInProcessSession(
     'strata',
     cwd,
