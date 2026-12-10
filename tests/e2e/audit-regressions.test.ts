@@ -3,11 +3,11 @@ import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AdapterInputError } from '../src/core/adapter-error';
-import { withEngineLock } from '../src/core/lock';
-import { readOptionalVerificationConfig } from '../src/core/verification/config';
-import { loadRunById } from '../src/core/verification/evidence-store';
-import { recordRunEvidence, runDiffVerification } from '../src/core/verification/orchestrator';
+import { AdapterInputError } from '../../src/core/adapter-error';
+import { withEngineLock } from '../../src/core/lock';
+import { readOptionalVerificationConfig } from '../../src/core/verification/config';
+import { loadRunById } from '../../src/core/verification/evidence-store';
+import { recordRunEvidence, runDiffVerification } from '../../src/core/verification/orchestrator';
 
 const tempDirs: string[] = [];
 
@@ -106,8 +106,8 @@ describe('recordRunEvidence atomic lock & stale diff_fingerprint rejection', () 
   });
 
   it('formatPlanReport caps clones/flows in compact mode and summarizeEcosystem tracks North Star + BLOCK->ALLOW transitions', async () => {
-    const { formatPlanReport } = await import('../src/core/verification/formatters');
-    const { VerityTelemetry } = await import('../src/core/telemetry/telemetry');
+    const { formatPlanReport } = await import('../../src/core/verification/formatters');
+    const { VerityTelemetry } = await import('../../src/core/telemetry/telemetry');
 
     const many = Array.from({ length: 25 }, (_, i) => ({ kind: 'duplicate_candidate', file_a: `a${i}.ts`, file_b: `b${i}.ts` }));
     const formatted = formatPlanReport({ layers: [{ metadata: { clones: many, flows: many } }] }, 'compact');

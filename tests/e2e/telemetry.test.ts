@@ -4,9 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { runHookCommand } from '../src/cli/commands/hook';
-import { computeWorkspaceIdentity, formatVerityStatsText, VerityTelemetry } from '../src/core/telemetry/telemetry';
-import { createMcpServer } from '../src/mcp/server';
+import { runHookCommand } from '../../src/cli/commands/hook';
+import { computeWorkspaceIdentity, formatVerityStatsText, VerityTelemetry } from '../../src/core/telemetry/telemetry';
+import { createMcpServer } from '../../src/mcp/server';
 
 describe('VerityTelemetry & Ecosystem Stats', () => {
   let root: string;
@@ -175,7 +175,7 @@ describe('VerityTelemetry & Ecosystem Stats', () => {
     expect(openapi.contextSavingsPercent).toBe(90);
     expect(formatVerityStatsText(summary)).toContain('Verity Ecosystem Observability');
 
-    const cliOut = execFileSync('bun', ['run', resolve(import.meta.dir, '../src/cli/index.ts'), 'stats', '--root', root, '--json'], {
+    const cliOut = execFileSync('bun', ['run', resolve(import.meta.dir, '../../src/cli/index.ts'), 'stats', '--root', root, '--json'], {
       encoding: 'utf8',
       env: { ...process.env, SPECTOR_LOG_PATH: spectorLog, OPENAPI_MCP_LOG_PATH: openapiLog },
     });

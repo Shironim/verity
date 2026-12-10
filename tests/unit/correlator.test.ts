@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import type { LayerResult } from '../src/core/adapters';
-import { correlateCrossEngineDrift, selectRepresentativeRoutes } from '../src/core/correlator';
-import type { GitDiffSnapshot } from '../src/core/git-diff';
+import type { LayerResult } from '../../src/core/adapters';
+import { correlateCrossEngineDrift, selectRepresentativeRoutes } from '../../src/core/correlator';
+import type { GitDiffSnapshot } from '../../src/core/git-diff';
 
 function makeDiff(changedPaths: string[], uiFiles: string[] = []): GitDiffSnapshot {
   return {

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { EngineLockTimeoutError, withEngineLock } from '../src/core/lock';
+import { EngineLockTimeoutError, withEngineLock } from '../../src/core/lock';
 
 const tempDirs: string[] = [];
 

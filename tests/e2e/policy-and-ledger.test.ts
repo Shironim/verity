@@ -3,16 +3,16 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AdapterRuntime } from '../src/core/adapters';
-import { renderDossierMarkdown } from '../src/core/dossier';
-import { formatEngineReadinessMarkdown } from '../src/core/engine-readiness';
-import { loadInvariantsDocument, loadRepoInvariants, matchInvariantsForPaths } from '../src/core/invariants';
-import { loadLatestRun, publishRunRecord, RUN_SCHEMA, type VerityRunRecord } from '../src/core/verification/evidence-store';
-import { readOptionalVerificationConfig } from '../src/core/verification/config';
-import { runCommandChecks } from '../src/core/verification/checks';
-import { runJUnitLayer } from '../src/core/verification/junit';
-import { evaluateStackedGate } from '../src/core/verification/policy';
-import { recordRunEvidence, runDiffVerification } from '../src/core/verification/orchestrator';
+import type { AdapterRuntime } from '../../src/core/adapters';
+import { renderDossierMarkdown } from '../../src/core/dossier';
+import { formatEngineReadinessMarkdown } from '../../src/core/engine-readiness';
+import { loadInvariantsDocument, loadRepoInvariants, matchInvariantsForPaths } from '../../src/core/invariants';
+import { loadLatestRun, publishRunRecord, RUN_SCHEMA, type VerityRunRecord } from '../../src/core/verification/evidence-store';
+import { readOptionalVerificationConfig } from '../../src/core/verification/config';
+import { runCommandChecks } from '../../src/core/verification/checks';
+import { runJUnitLayer } from '../../src/core/verification/junit';
+import { evaluateStackedGate } from '../../src/core/verification/policy';
+import { recordRunEvidence, runDiffVerification } from '../../src/core/verification/orchestrator';
 
 const tempDirs: string[] = [];
 
@@ -596,7 +596,7 @@ test('CLI blocks verification when the JUnit runner skips every case', () => {
         '{junit_report}'],
     },
   }));
-  const cli = join(import.meta.dir, '../src/cli/index.ts');
+  const cli = join(import.meta.dir, '../../src/cli/index.ts');
   const result = Bun.spawnSync([process.execPath, cli, 'verify', '--engines=junit', '--json'], { cwd: dir });
   if (!result.stdout.length) throw new Error(result.stderr.toString());
   const record = JSON.parse(result.stdout.toString());

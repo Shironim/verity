@@ -5,17 +5,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { openapiAdapter, prioritizeFilesByBlastRadius, septumAdapter, strataAdapter, type AdapterRuntime } from '../src/core/adapters';
-import { closePooledMcpSessions, createDefaultAdapterRuntime, getPooledMcpSessionCount } from '../src/core/adapters/mcp-stdio-client';
+import { openapiAdapter, prioritizeFilesByBlastRadius, septumAdapter, strataAdapter, type AdapterRuntime } from '../../src/core/adapters';
+import { closePooledMcpSessions, createDefaultAdapterRuntime, getPooledMcpSessionCount } from '../../src/core/adapters/mcp-stdio-client';
 import {
   closeInProcessBridges,
   getInProcessSessionCount,
   runSeptumInProcessSession,
   runStrataInProcessSession,
-} from '../src/core/adapters/in-process-bridge';
-import { extractRelativeRefPaths } from '../src/core/adapters/openapi';
-import { evaluateSpectorLayer, normalizeSpectorEvidence, validateSpectorEvidenceTarget } from '../src/core/adapters/spector';
-import type { GitDiffSnapshot } from '../src/core/git-diff';
+} from '../../src/core/adapters/in-process-bridge';
+import { extractRelativeRefPaths } from '../../src/core/adapters/openapi';
+import { evaluateSpectorLayer, normalizeSpectorEvidence, validateSpectorEvidenceTarget } from '../../src/core/adapters/spector';
+import type { GitDiffSnapshot } from '../../src/core/git-diff';
 
 const tempDirs: string[] = [];
 

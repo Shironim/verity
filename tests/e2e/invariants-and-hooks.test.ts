@@ -3,15 +3,15 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { collectGitDiff } from '../src/core/git-diff';
-import { evaluatePreEditHook, evaluateVerifyGateHook } from '../src/core/hooks/verify-gate';
-import { initializeWorkspace } from '../src/core/init';
-import { loadInvariantsDocument } from '../src/core/invariants';
-import { publishRunRecord, RUN_SCHEMA, type VerityRunRecord } from '../src/core/verification/evidence-store';
-import { evaluateStackedGate } from '../src/core/verification/policy';
-import { runHookCommand } from '../src/cli/commands/hook';
+import { collectGitDiff } from '../../src/core/git-diff';
+import { evaluatePreEditHook, evaluateVerifyGateHook } from '../../src/core/hooks/verify-gate';
+import { initializeWorkspace } from '../../src/core/init';
+import { loadInvariantsDocument } from '../../src/core/invariants';
+import { publishRunRecord, RUN_SCHEMA, type VerityRunRecord } from '../../src/core/verification/evidence-store';
+import { evaluateStackedGate } from '../../src/core/verification/policy';
+import { runHookCommand } from '../../src/cli/commands/hook';
 
-const cliEntry = resolve(import.meta.dir, '../src/cli/index.ts');
+const cliEntry = resolve(import.meta.dir, '../../src/cli/index.ts');
 const tempDirs: string[] = [];
 
 function createGitProject(): string {

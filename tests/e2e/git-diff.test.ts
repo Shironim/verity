@@ -3,8 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AdapterInputError } from '../src/core/adapter-error';
-import { collectGitDiff, EMPTY_TREE_SHA } from '../src/core/git-diff';
+import { AdapterInputError } from '../../src/core/adapter-error';
+import { collectGitDiff, EMPTY_TREE_SHA } from '../../src/core/git-diff';
 
 const tempDirs: string[] = [];
 

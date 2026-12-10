@@ -5,14 +5,14 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { initializeWorkspace } from '../src/core/init';
-import { parseArgs } from '../src/cli/arguments';
-import { createMcpServer } from '../src/mcp/server';
-import { formatCompactRunResult, formatSummaryRunResult } from '../src/mcp/tools';
-import { RUN_SCHEMA, type VerityRunRecord } from '../src/core/verification/evidence-store';
+import { initializeWorkspace } from '../../src/core/init';
+import { parseArgs } from '../../src/cli/arguments';
+import { createMcpServer } from '../../src/mcp/server';
+import { formatCompactRunResult, formatSummaryRunResult } from '../../src/mcp/tools';
+import { RUN_SCHEMA, type VerityRunRecord } from '../../src/core/verification/evidence-store';
 
 const tempDirs: string[] = [];
-const cliEntry = resolve(import.meta.dir, '../src/cli/index.ts');
+const cliEntry = resolve(import.meta.dir, '../../src/cli/index.ts');
 
 function createGitProject(): string {
   const dir = mkdtempSync(join(tmpdir(), 'verity-e2e-v2-'));

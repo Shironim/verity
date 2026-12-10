@@ -9,13 +9,13 @@ import {
   getInProcessSessionCount,
   runSeptumInProcessSession,
   runStrataInProcessSession,
-} from '../src/core/adapters/in-process-bridge';
+} from '../../src/core/adapters/in-process-bridge';
 import {
   closePooledMcpSessions,
   createDefaultAdapterRuntime,
   getPooledMcpSessionCount,
-} from '../src/core/adapters/mcp-stdio-client';
-import { withEngineLock } from '../src/core/lock';
+} from '../../src/core/adapters/mcp-stdio-client';
+import { withEngineLock } from '../../src/core/lock';
 
 const tempDirs: string[] = [];
 

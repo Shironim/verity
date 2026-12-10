@@ -6,7 +6,7 @@ import {
   compareSemver,
   inspectEngineReadiness,
   satisfiesSemverRange,
-} from '../src/core/engine-readiness';
+} from '../../src/core/engine-readiness';
 import { createHash } from 'node:crypto';
 import {
   detectVerityInstallChannel,
@@ -14,14 +14,14 @@ import {
   installEngineFromStandalone,
   resolveReleaseAssetName,
   selectCompatibleTargetVersion,
-} from '../src/cli/commands/update';
+} from '../../src/cli/commands/update';
 import {
   formatInitSummary,
   parseHarnessChoices,
   promptAndProvisionEngines,
-} from '../src/cli/commands/init';
-import { ENGINE_CATALOG, type EngineReadinessEntry } from '../src/core/engine-readiness';
-import { initializeWorkspace } from '../src/core/init';
+} from '../../src/cli/commands/init';
+import { ENGINE_CATALOG, type EngineReadinessEntry } from '../../src/core/engine-readiness';
+import { initializeWorkspace } from '../../src/core/init';
 
 describe('verity engine compatibility & update orchestration', () => {
   it('evaluates semver comparisons and ranges accurately', () => {

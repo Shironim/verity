@@ -48,6 +48,8 @@
     "build": "bun build ./src/cli/index.ts --target bun --outfile ./dist/verity.js --external @modelcontextprotocol/sdk && bun build ./src/index.ts --target bun --outfile ./dist/index.js --external @modelcontextprotocol/sdk && bun run scripts/clean-package-types.ts && tsc -p tsconfig.build.json && bun run scripts/fix-declaration-imports.ts",
     "compile:all": "bun run scripts/compile.ts",
     "test": "bun test",
+    "test:unit": "bun test tests/unit",
+    "test:e2e": "bun test tests/e2e",
     "test:fast": "bun run scripts/test-fast.ts",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "bun run build && bun test",

@@ -3,10 +3,10 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { evaluateVerifyGateHook } from '../src/core/hooks/verify-gate';
-import { runDiffVerification } from '../src/core/verification/orchestrator';
+import { evaluateVerifyGateHook } from '../../src/core/hooks/verify-gate';
+import { runDiffVerification } from '../../src/core/verification/orchestrator';
 
-const OPENAPI_CLI = resolve(import.meta.dir, '../../openapi-mcp/src/index.ts');
+const OPENAPI_CLI = resolve(import.meta.dir, '../fixtures/fake-openapi-cli.ts');
 const tempDirs: string[] = [];
 
 function createTempRepo(): string {
@@ -121,7 +121,7 @@ describe('Staged snapshot integrity & fail-closed drift guard', () => {
     expect(hookRes.code).toBe('GATE_BLOCKED');
 
     // Also verify CLI `verity hook verify-gate --git` exits non-zero (1).
-    const cliPath = resolve(import.meta.dir, '../src/cli/index.ts');
+    const cliPath = resolve(import.meta.dir, '../../src/cli/index.ts');
     const hookProc = Bun.spawnSync([process.execPath, cliPath, 'hook', 'verify-gate', '--git', '--root', dir], { cwd: dir });
     expect(hookProc.exitCode).toBe(1);
   });

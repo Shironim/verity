@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runJUnitLayer } from '../src/core/verification/junit';
+import { runJUnitLayer } from '../../src/core/verification/junit';
 
 test.each([
   ['<testcase name="skip"><skipped/></testcase>', 'UNKNOWN', 0, 0, 1],
