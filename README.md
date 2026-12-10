@@ -85,7 +85,7 @@ Verity works out of the box with zero configuration and checks installed engine 
 
 | Tool | Purpose |
 | --- | --- |
-| `verity_plan` | Pre-edit triage for target files or current diff (`{ rootDir?, files?, query? }`). |
+| `verity_plan` | Pre-edit triage for target files or current diff (`{ rootDir?, files?, query?, verbosity?: 'summary' \| 'compact' \| 'full' }`). |
 | `verity_verify` | Diff-first multi-engine verification and atomic run persistence (`{ rootDir?, base?, candidate?, engines?, verbosity?: 'summary' \| 'compact' \| 'full' }`). |
 | `verity_record_evidence` | Attach `spector` UI evidence or waivers bound to `diff_fingerprint` (`{ rootDir?, runId, spector?, waiver? }`). |
 | `verity_dossier` | Render the verification dossier in `markdown` or `json` (`{ rootDir?, runId?, format? }`). |

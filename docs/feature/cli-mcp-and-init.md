@@ -22,7 +22,7 @@ Verity exposes identical core capabilities through its CLI ([src/cli/index.ts](.
 
 Implemented in [tools.ts](../../src/mcp/tools.ts) and [prompts.ts](../../src/mcp/prompts.ts) with strict `additionalProperties: false` argument validation:
 
-- `verity_plan({ rootDir?, files?, query? })`
+- `verity_plan({ rootDir?, files?, query?, verbosity?: 'summary' | 'compact' | 'full' })` — `compact` (default) caps `consumers` at 20 items per entry; `summary` caps `consumers` at 10; `full` returns uncapped consumers.
 - `verity_verify({ rootDir?, base?, candidate?, engines?, verbosity?: 'summary' | 'compact' | 'full' })` — `compact` (default) caps `related_files` and `ui_plan[].source_files` at 5 items per entry (recording `related_files_count` / `source_files_count` when truncated); `summary` returns a lean payload (`run_id`, `diff_fingerprint`, `gate` counts, `layers` summary, `blocking_findings`, `warnings_summary`, `ui_plan`, and `evidence_path`).
 - `verity_record_evidence({ rootDir?, runId, spector?, waiver? })`
 - `verity_dossier({ rootDir?, runId?, format?: 'markdown' | 'json' })`
