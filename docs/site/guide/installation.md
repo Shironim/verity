@@ -36,7 +36,7 @@ Verify the installation:
 
 ```bash
 verity --version
-# verity v0.4.2
+# verity v0.4.3
 ```
 
 ## Build from Source
