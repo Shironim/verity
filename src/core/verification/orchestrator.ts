@@ -347,16 +347,20 @@ export async function recordRunEvidence(options: RecordEvidenceOptions): Promise
       : current.spector_evidence;
     const waivers = newWaiver ? [...current.waivers, newWaiver] : current.waivers;
 
-    const updatedSpectorLayer = evaluateSpectorLayer(
-      current.ui_plan,
-      spectorEvidence,
-      Boolean(config?.engines?.spector?.required_for_ui),
-      config?.engines?.spector?.base_url,
-    );
-    const layers = [
-      ...current.layers.filter((l) => l.engine !== 'spector'),
-      updatedSpectorLayer,
-    ];
+    const hasSpectorLayer = current.layers.some((l) => l.engine === 'spector');
+    const spectorDisabled = config?.engines?.spector?.enabled === false;
+    const layers =
+      normalizedSpector || hasSpectorLayer || !spectorDisabled
+        ? [
+            ...current.layers.filter((l) => l.engine !== 'spector'),
+            evaluateSpectorLayer(
+              current.ui_plan,
+              spectorEvidence,
+              Boolean(config?.engines?.spector?.required_for_ui),
+              config?.engines?.spector?.base_url,
+            ),
+          ]
+        : current.layers;
 
     const gate = evaluateStackedGate({
       diff_fingerprint: current.diff_fingerprint,

@@ -52,7 +52,7 @@ const JS_TS_EXT_RE = /\.(?:[cm]?[jt]sx?|vue|svelte|astro)$/i;
 const NON_JS_BACKEND_EXT_RE = /\.(?:go|py|php|rs|java|cs|rb|kt|scala|sql)$/i;
 const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__|spec|e2e)\/|\.(?:test|spec)\.[^./]+$/i;
 const OPENAPI_FILE_RE = /(?:^|\/)(?:openapi|swagger)(?:[-_.][^/]+)?\.(?:ya?ml|json)$/i;
-const CONFIG_FILE_RE = /(?:^|\/)(?:package\.json|tsconfig(?:\.[^/]+)?\.json|pnpm-workspace\.yaml|go\.mod|pyproject\.toml|composer\.json|Cargo\.toml|\.verity\/[^/]+)$/i;
+const CONFIG_FILE_RE = /(?:^|\/)(?:package\.json|tsconfig(?:\.[^/]+)?\.json|pnpm-workspace\.yaml|go\.mod|pyproject\.toml|composer\.json|Cargo\.toml)$/i;
 
 function validateRefName(ref: string, label: string): string {
   const trimmed = ref.trim();

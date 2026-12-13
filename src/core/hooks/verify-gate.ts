@@ -122,18 +122,20 @@ export async function evaluateVerifyGateHook(options: {
 
   let fingerprintFresh = latest.diff_fingerprint === diff.diff_fingerprint;
   if (!fingerprintFresh && stagedOnly && latest.candidate === 'working-tree') {
-    if (
-      latest.content_fingerprint &&
-      diff.content_fingerprint &&
-      latest.content_fingerprint === diff.content_fingerprint
-    ) {
-      const unstaged = await getUnstagedDiffPaths(workspaceRoot, changedPaths);
-      if (unstaged.length === 0) {
-        fingerprintFresh = true;
+    if (latest.content_fingerprint && diff.content_fingerprint) {
+      if (latest.content_fingerprint === diff.content_fingerprint) {
+        const unstaged = await getUnstagedDiffPaths(workspaceRoot, changedPaths);
+        if (unstaged.length === 0) {
+          fingerprintFresh = true;
+        }
       }
     } else {
       const workingDiff = await collectGitDiff(workspaceRoot, 'HEAD', 'working-tree');
-      if (workingDiff.diff_fingerprint === latest.diff_fingerprint) {
+      const stagedPathSet = new Set(changedPaths);
+      const workingPathsMatch =
+        workingDiff.changed_files.length === changedPaths.length &&
+        workingDiff.changed_files.every((c) => stagedPathSet.has(c.path));
+      if (workingPathsMatch && workingDiff.diff_fingerprint === latest.diff_fingerprint) {
         const unstaged = await getUnstagedDiffPaths(workspaceRoot, changedPaths);
         if (unstaged.length === 0) {
           fingerprintFresh = true;

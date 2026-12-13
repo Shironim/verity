@@ -106,7 +106,7 @@ export async function runJUnitLayer(
   const started = Date.now();
   const junitRel = `.verity/runs/${randomUUID()}.junit.xml`;
   const reportPath = resolve(workspaceRoot, junitRel);
-  const command = materializeRunnerCommand(runner.command, junitRel);
+  const command = materializeRunnerCommand(runner.command, reportPath);
   const env = mergeProcessEnv(runner.env);
 
   try {
