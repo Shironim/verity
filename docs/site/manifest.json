@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0",
+  "id": "verity",
+  "name": "Verity MCP",
+  "packageName": "@dimassetoid/verity",
+  "binaryName": "verity",
+  "tagline": "Diff-first verification orchestrator and SHA-256 evidence ledger for AI agents across septum, strata, openapi-mcp, spector, checks, and JUnit.",
+  "tools": [
+    {
+      "name": "verity_plan",
+      "description": "Pre-edit triage over target files, invariants, clones, and downstream impact.",
+      "docPath": "/docs/tools/plan-and-verify"
+    },
+    {
+      "name": "verity_verify",
+      "description": "O(1) diff-first verification fan-out across septum, strata, openapi-mcp, checks, and JUnit.",
+      "docPath": "/docs/tools/plan-and-verify"
+    },
+    {
+      "name": "verity_record_evidence",
+      "description": "Bind Spector live-browser evidence or explicit waivers to the current SHA-256 diff_fingerprint.",
+      "docPath": "/docs/tools/evidence-and-dossier"
+    },
+    {
+      "name": "verity_dossier",
+      "description": "Render STALE-checked 60-second review dossiers and fail-closed commit gate verdicts.",
+      "docPath": "/docs/tools/evidence-and-dossier"
+    }
+  ]
+}
