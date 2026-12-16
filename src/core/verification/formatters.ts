@@ -32,6 +32,22 @@ function trimUiPlanForCompact(
   });
 }
 
+function collectFailingFiles(blockingFindings: DriftFinding[]): string[] {
+  const files = new Set<string>();
+  for (const finding of blockingFindings) {
+    const primary = finding.file?.trim();
+    if (primary) {
+      files.add(primary);
+    } else if (finding.related_files?.length) {
+      for (const rel of finding.related_files) {
+        const trimmed = rel.trim();
+        if (trimmed) files.add(trimmed);
+      }
+    }
+  }
+  return [...files].sort();
+}
+
 export function formatSummaryRunResult(record: VerityRunRecord) {
   return {
     schema: record.schema,
@@ -39,6 +55,7 @@ export function formatSummaryRunResult(record: VerityRunRecord) {
     candidate: record.candidate,
     diff_fingerprint: record.diff_fingerprint,
     changed_files_count: record.changed_files.length,
+    failing_files: collectFailingFiles(record.gate.unwaived_blocking),
     gate: {
       gate: record.gate.gate,
       verification: record.gate.verification,

@@ -229,7 +229,7 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
     layerPromises.push(
       unstagedDrift.length > 0
         ? Promise.resolve(buildStagedDriftLayer('checks', unstagedDrift))
-        : runChecksLayer(workspaceRoot, config, options.signal),
+        : runChecksLayer(workspaceRoot, config, options.signal, diff.changed_files.map((c) => c.path)),
     );
   }
   if (config?.runner && (!engineFilter || engineFilter.has('junit'))) {

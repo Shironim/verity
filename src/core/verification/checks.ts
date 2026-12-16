@@ -98,10 +98,31 @@ export async function runCommandChecks(
   return results;
 }
 
+function normalizeMatchPath(input: string): string {
+  const posix = input.trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+  return posix === '.' ? '' : posix;
+}
+
+export function shouldRunCheckForChangedFiles(check: CommandCheckConfig, changedFiles?: string[]): boolean {
+  if (!changedFiles || changedFiles.length === 0) return true;
+  if (!check.inputs || check.inputs.length === 0) return true;
+
+  const normalizedInputs = check.inputs.map(normalizeMatchPath);
+  if (normalizedInputs.some((inp) => inp === '')) return true;
+
+  const normalizedFiles = changedFiles.map(normalizeMatchPath).filter(Boolean);
+  if (normalizedFiles.length === 0) return true;
+
+  return normalizedFiles.some((file) =>
+    normalizedInputs.some((inp) => file === inp || file.startsWith(`${inp}/`)),
+  );
+}
+
 export async function runChecksLayer(
   workspaceRoot: string,
   config: VerificationConfig,
   signal?: AbortSignal,
+  changedFiles?: string[],
 ): Promise<LayerResult> {
   if (config.checks.length === 0) {
     return {
@@ -112,10 +133,36 @@ export async function runChecksLayer(
       limitations: ['no_command_checks_configured'],
     };
   }
+
+  const checksToRun: CommandCheckConfig[] = [];
+  const skippedChecks: CommandCheckConfig[] = [];
+  for (const check of config.checks) {
+    if (shouldRunCheckForChangedFiles(check, changedFiles)) {
+      checksToRun.push(check);
+    } else {
+      skippedChecks.push(check);
+    }
+  }
+
+  if (checksToRun.length === 0) {
+    return {
+      engine: 'checks',
+      status: 'SKIPPED',
+      duration_ms: 0,
+      findings: [],
+      limitations: ['all_checks_skipped_unchanged_inputs'],
+      metadata: {
+        checks: skippedChecks.map((c) => ({ id: c.id, status: 'SKIPPED', required: c.required })),
+        skipped_checks: skippedChecks.map((c) => c.id),
+        skipped_checks_count: skippedChecks.length,
+      },
+    };
+  }
+
   const started = Date.now();
   const checkResults = await runCommandChecks(
     workspaceRoot,
-    config.checks,
+    checksToRun,
     signal,
     config.check_concurrency ?? DEFAULT_CHECK_CONCURRENCY,
   );
@@ -147,12 +194,28 @@ export async function runChecksLayer(
     }
   }
 
+  const limitations = ['command_checks_use_process_exit_status'];
+  if (skippedChecks.length > 0) {
+    limitations.push('some_checks_skipped_unchanged_inputs');
+  }
+
   return {
     engine: 'checks',
     status: anyFail ? 'FAIL' : anyUnknown ? 'UNKNOWN' : 'PASS',
     duration_ms: Date.now() - started,
     findings,
-    limitations: ['command_checks_use_process_exit_status'],
-    metadata: { checks: checkResults.map((c) => ({ id: c.id, status: c.status, required: c.required })) },
+    limitations,
+    metadata: {
+      checks: [
+        ...checkResults.map((c) => ({ id: c.id, status: c.status, required: c.required })),
+        ...skippedChecks.map((c) => ({ id: c.id, status: 'SKIPPED', required: c.required })),
+      ],
+      ...(skippedChecks.length > 0
+        ? {
+            skipped_checks: skippedChecks.map((c) => c.id),
+            skipped_checks_count: skippedChecks.length,
+          }
+        : {}),
+    },
   };
 }
