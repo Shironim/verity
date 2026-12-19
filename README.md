@@ -1,18 +1,19 @@
 # Verity
 
-**Diff-first verification orchestrator and fingerprint-bound evidence ledger for AI-assisted development.**
+**Standalone-first diff verification gate, anti-theater auditor, and fingerprint-bound evidence ledger for AI-assisted development.**
 
-Verity connects specialist verification engines (`septum`, `strata`, `openapi-mcp`, `spector`, plus optional command `checks` and `junit` test runners) into one **$O(1)$ workspace-level verification run** and one fail-closed gate (`ALLOW` / `BLOCK`)—with zero mandatory `.md` contract files.
+Verity works **out of the box on any Git repository**—zero external MCP servers required—to audit diffs for verification theater, catch cross-layer config/lockfile/schema drift, run tiered & diff-scoped checks (`fast` vs `full`), and emit a fail-closed gate (`ALLOW` / `BLOCK`) plus PR-ready verification receipts bound to a SHA-256 `diff_fingerprint`. When specialist MCP enhancers (`septum`, `strata`, `openapi-mcp`, `spector`) are present, Verity automatically upgrades coverage (`enhanced` mode).
 
 ## Why Verity
 
-Specialist MCP servers inspect their own layer well, but regressions slip through the gaps between them—and AI agents often edit files *after* tests pass and still claim success. Verity closes five concrete gaps:
+AI coding agents frequently edit files *after* tests pass, weaken assertions to make gates green, or miss cross-layer pairs (`.env.example`, lockfiles, migrations, API callers). Verity closes these gaps locally and in CI:
 
-1. **Cross-engine drift correlation:** Joins `openapi-mcp` breaking changes with `strata` outbound HTTP flows to block `FE_BE_CONTRACT_DRIFT` when a frontend caller was left untouched, and flags `PARTIAL_CLONE_UPDATE` when one file in a duplicate/template clone pair changes without its twin.
-2. **Cryptographic anti-stale-pass (`diff_fingerprint`):** Binds every run, live `spector` UI check, and waiver to a SHA-256 `diff_fingerprint` of the exact workspace diff (including brand-new repos with unborn `HEAD`). A 1-byte edit invalidates attachments (`DIFF_FINGERPRINT_MISMATCH`) and marks dossiers `STALE` (exit `2`).
-3. **Fail-closed stacked gate:** Engine errors, timeouts, `SQLITE_BUSY`, missing `required_engines`, and zero-engine runs (`UNVERIFIED`) all resolve to `BLOCK` (exit `2`)—never a false `ALLOW`.
-4. **$O(1)$ monorepo-ready orchestration:** `verity_verify` executes workspace-level queries (`septum_boundary`, paginated `strata map_workspace`, `$ref`-scoped `openapi-mcp` check/diff) instead of per-file N+1 fan-out, and emits a representative `ui_plan` for live Chrome checks.
-5. **Thin business invariants (`.verity/invariants.yml`):** Optional path-glob rules for cross-layer architectural invariants that static analyzers cannot infer on their own.
+1. **Anti-Theater Verification Integrity (`integrity`):** Audits git diff hunks (with exact line numbers and cross-file assertion move detection) for skipped tests (`.skip`, `xit`, `@pytest.mark.skip`, `t.Skip`), stripped or downgraded assertions (`TEST_ASSERTION_DOWNGRADED`), trivial assertions (`TRIVIAL_ASSERTION_ADDED`), empty test stubs (`EMPTY_TEST_CASE_ADDED`), empty `catch {}` / `except: pass` blocks (`EMPTY_CATCH_BLOCK_ADDED`), relaxed compiler/linter strictness (`CONFIG_STRICTNESS_RELAXED`), hardcoded secret/private key literals with value redaction (`SECRET_LITERAL_ADDED`), raw SQL string interpolation / `SELECT *` (`UNSAFE_SQL_PATTERN_ADDED`), unsafe shell execution (`UNSAFE_SHELL_EXEC_ADDED`), disabled TLS verification (`INSECURE_TLS_DISABLE_ADDED`), wildcard CORS (`WILDCARD_CORS_ADDED`), debug leftovers (`DEBUG_LEFTOVER_ADDED`), unsafe TS double-casts (`UNSAFE_TYPE_ESCAPE_ADDED`), unsafe dynamic execution / raw HTML sinks (`UNSAFE_EXEC_OR_HTML_ADDED`), unfinished markers (`UNFINISHED_MARKER_ADDED`), newly added type/lint bypasses (`@ts-ignore`, `eslint-disable`, `# type: ignore`, `// nolint`, explicit `any`), and substantial production edits without test deltas.
+2. **Standalone Cross-Layer Contract & Config Drift:** Flags `ENV_CONFIG_DRIFT` (new env vars missing from `.env.example`/`.env.template`), `LOCKFILE_MANIFEST_DRIFT` (`package.json`, `go.mod`, `Cargo.toml`, `pyproject.toml` dependency edits without lockfile updates), and `SCHEMA_MIGRATION_SYNC` (migration/Prisma/Drizzle edits without model/query/test updates).
+3. **Cryptographic Anti-Stale-Pass (`diff_fingerprint`):** Binds every verification run, live UI check, and waiver to a SHA-256 `diff_fingerprint` of the exact workspace diff (including brand-new repos with unborn `HEAD`). A 1-byte edit invalidates attachments (`DIFF_FINGERPRINT_MISMATCH`) and marks dossiers `STALE` (exit `2`).
+4. **Tiered & Diff-Scoped Execution (`fast` vs `full`):** `--tier fast` runs fast checks (`typecheck`, `lint`, diff-scoped `unit` tests) during agent iteration while `--tier full` runs the complete build/integration suite before commit or PR.
+5. **Fail-Closed Stacked Gate & PR Receipts (`--format pr-markdown`):** Engine errors, timeouts, `SQLITE_BUSY`, missing `required_engines`, and zero-engine runs (`UNVERIFIED`) all resolve to `BLOCK` (exit `2`). `verity dossier --format pr-markdown` emits a portable `Verity Verification Receipt` for code review.
+6. **Progressive MCP Enhancement & Thin Invariants (`.verity/invariants.yml`):** Automatically correlates `septum`, `strata`, `openapi-mcp` (`FE_BE_CONTRACT_DRIFT`, `PARTIAL_CLONE_UPDATE`), and live `spector` Chrome checks when available, alongside optional path-glob invariants.
 
 For module contracts and bounds, see [docs/feature/README.md](docs/feature/README.md).
 
@@ -54,9 +55,9 @@ verity verify --base HEAD
 verity dossier
 ```
 
-## Ecosystem Engines (Auto-Detected Cross-Platform)
+## Optional Ecosystem Enhancers (Auto-Detected Cross-Platform)
 
-Verity works out of the box with zero configuration and checks installed engine binaries live on every run (`node_modules/.bin`, active `PATH`, and standard standalone installer directories across Linux, macOS, and Windows). When a relevant engine is missing or uninitialized, `verity init`, `verity plan`, and `verity verify` print OS-appropriate copy-paste install commands.
+Verity runs **standalone** with zero external MCP servers using `integrity` (anti-theater + cross-layer drift) and auto-detected command `checks`/`junit` runners. When any of the specialist engines below are installed (`node_modules/.bin`, active `PATH`, or standard standalone directories), Verity automatically enables them as progressive enhancers:
 
 | Engine | Package | Role in Verity |
 | --- | --- | --- |
@@ -72,23 +73,35 @@ Verity works out of the box with zero configuration and checks installed engine 
 | Command | Purpose | Exit Codes |
 | --- | --- | --- |
 | `verity plan [--files a,b] [--query "..."] [--root <dir>] [--json]` | Pre-edit triage: matched `.verity/invariants.yml`, clones, blast-radius consumers, and engine readiness. | `0` ok, `1` error |
-| `verity verify [--base HEAD] [--candidate working-tree\|staged\|<sha>] [--engines <list>] [--root <dir>] [--summary] [--json]` | $O(1)$ diff-first verification across active engines, cross-engine drift correlation, and atomic `.verity/runs/<uuid>.json` write (auto-pruned ring buffer; `--summary` emits lean JSON). | `0` `ALLOW`, `1` `FAIL`, `2` `UNKNOWN` / `UNVERIFIED` |
+| `verity verify [--base HEAD] [--candidate working-tree\|staged\|<sha>] [--engines <list>] [--tier fast\|full] [--root <dir>] [--summary] [--json]` | Diff-first verification across `integrity`, configured `checks`/`junit`, and active enhancers (`septum`, `strata`, `openapi`, `spector`), plus atomic `.verity/runs/<uuid>.json` persistence (`--tier fast` scopes matching test files and skips `build`/`integration`). | `0` `ALLOW`, `1` `FAIL`, `2` `UNKNOWN` / `UNVERIFIED` |
 | `verity record --run-id <uuid> [--spector-file ... \| --spector-json ...] [--finding-id ... --reason ... --reviewer ...] [--root <dir>] [--json]` | Attach live `spector` UI evidence or a `diff_fingerprint`-bound waiver. | `0` `ALLOW`, `1` `FAIL`, `2` `UNKNOWN` / `UNVERIFIED` |
-| `verity dossier [--run-id <uuid>] [--root <dir>] [--json]` | Render the latest ($O(1)$ via `latest.json`) or specified verification dossier in Markdown or JSON. | `0` `ALLOW && !stale`, `1` `FAIL`, `2` `UNKNOWN` / `UNVERIFIED` / `stale` |
-| `verity init [--agent antigravity,claude-code,codex,opencode] [-p, --path <dir>] [--json]` | Install the `use-verity` skill and MCP config (overwriting managed entries by default), hooks (`pre-edit` / `verify-gate` / git `pre-commit`), `.verity/invariants.yml`, starter `.verity/config.json`, `.gitignore` rules, and report engine readiness. | `0` ok, `1` error |
+| `verity dossier [--run-id <uuid>] [--format markdown\|pr-markdown\|json] [--root <dir>] [--json]` | Render the latest ($O(1)$ via `latest.json`) or specified verification dossier in Markdown, PR Receipt (`pr-markdown`), or JSON. | `0` `ALLOW && !stale`, `1` `FAIL`, `2` `UNKNOWN` / `UNVERIFIED` / `stale` |
+| `verity init [--agent antigravity,claude-code,codex,opencode] [--profile backend-prod\|frontend-prod\|fullstack-prod] [-p, --path <dir>] [--json]` | Install the `use-verity` skill and MCP config (overwriting managed entries by default), hooks (`pre-edit` / `verify-gate` / git `pre-commit`), `.verity/invariants.yml`, starter `.verity/config.json` (with `--profile` enabling `integrity.strict: true`, profile invariants, and checks for installed security/lint tools), `.gitignore` rules, and report engine readiness. | `0` ok, `1` error |
 | `verity hook <pre-edit\|verify-gate> [--claude\|--codex\|--opencode\|--git] [--staged] [--file <path>] [--root <dir>]` | Run non-blocking pre-edit invariant hints or fail-closed verify-gate commit/stop enforcement (supports staged `atomic-commit` batching). | `0` allow, `1/2` block |
-| `verity stats [--root <dir>] [--days <N>] [--json]` | Show Verity telemetry, hook evaluations, run outcomes, and connected MCP engine stats. | `0` ok, `1` error |
+| `verity stats [--root <dir>] [--days <N>] [--json]` | Show Verity telemetry, hook evaluations, run outcomes, rule/waiver trends, flaky checks, and connected MCP engine stats. | `0` ok, `1` error |
+| `verity doctor [--root <dir>] [--strict] [--json]` | Validate `.verity/config.json`, `.verity/invariants.yml` (dead globs, expired `auto_waivers`), engine readiness, git hooks, `.verity/runs/`, and stale locks. | `0` OK/WARN, `1` ERROR (or WARN with `--strict`) |
+| `verity verify-receipt [--run-id <uuid> \| --run-file <path>] [--base <ref>] [--candidate <ref>] [--fail-on-waived] [--max-age-minutes <N>] [--expect-base-sha <sha>] [--expect-agent <id>] [--root <dir>] [--json]` | Verify a stored run receipt (lookup prefers `.verity/runs/by-fingerprint/`) against the current Git diff fingerprint, gate status, waiver `expires_at` TTLs, `--fail-on-waived`, `--max-age-minutes`, `--expect-base-sha`, and `--expect-agent`. | `0` `PASS`, `1` `FAIL`, `2` `NOT_FOUND` |
 | `verity update [version] [--check] [--engines] [--all] [--latest] [--root <dir>] [--json]` | Self-update `verity` and/or check/update compatible ecosystem engines. | `0` ok, `1` error |
 | `verity mcp` | Start the Verity MCP server over `stdio` (uses in-process bridge for `septum`/`strata` when importable, or warm LRU MCP stdio session pool; override via `VERITY_DISABLE_INPROCESS=1`). | — |
+
+### Multi-Agent & Runtime Environment Variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `VERITY_AGENT_ID` | unset | Optional agent identifier recorded in `run.provenance.agent_id` and aggregated in `verity stats` (`Runs by Agent`). |
+| `VERITY_SESSION_ID` | unset | Optional orchestrator/session ID recorded in `run.provenance.session_id`. |
+| `VERITY_AGENT_ROLE` | unset | Optional role (`orchestrator`, `worker`, `reviewer`, `ci`) recorded in `run.provenance.role`. |
+| `VERITY_MAX_CONCURRENT_CHECKS` | `max(2, floor(cpus/2))` | Host-wide semaphore limit for heavy checks (`test`, `build`, `integration`, `security`). Set `0` to disable. |
+| `VERITY_CHECK_CACHE` | enabled | Content-addressed cache for deterministic `PASS` checks (never caches `security`). Set `0`/`false`/`off` to disable. |
 
 ## MCP Tools
 
 | Tool | Purpose |
 | --- | --- |
 | `verity_plan` | Pre-edit triage for target files or current diff (`{ rootDir?, files?, query?, verbosity?: 'summary' \| 'compact' \| 'full' }`). |
-| `verity_verify` | Diff-first multi-engine verification and atomic run persistence (`{ rootDir?, base?, candidate?, engines?, verbosity?: 'summary' \| 'compact' \| 'full' }`). |
+| `verity_verify` | Diff-first verification and atomic run persistence (`{ rootDir?, base?, candidate?, engines?, tier?: 'fast' \| 'full', verbosity?: 'summary' \| 'compact' \| 'full' }`). |
 | `verity_record_evidence` | Attach `spector` UI evidence or waivers bound to `diff_fingerprint` (`{ rootDir?, runId, spector?, waiver? }`). |
-| `verity_dossier` | Render the verification dossier in `markdown` or `json` (`{ rootDir?, runId?, format? }`). |
+| `verity_dossier` | Render the verification dossier in `markdown`, `pr-markdown`, or `json` (`{ rootDir?, runId?, format? }`). |
 
 ### Record live UI evidence (`spector`)
 
@@ -113,17 +126,19 @@ Open a concrete HTTP(S) URL in Spector, run the checks listed in `ui_plan`, and 
 
 ## Optional Configuration
 
-- **`.verity/invariants.yml`** — Top-level `exempt_paths`, `auto_waivers` (`id`, `finding_id`, `reason`, optional `engine`, `detail_pattern`, `paths`), plus path-glob invariants (`id`, `paths`, `co_change_paths`, `rule`, `severity: blocking|warning`, `required_engines`, `require_checks`, `require_spector`). Max 128 KiB.
-- **`.verity/config.json`** — Optional `checks[]` (up to 16 command checks, auto-detected by `verity init` from root and app subdirectories like `web/`), `runner` (JUnit XML command containing `{junit_report}`), and `engines` overrides (`septum`, `strata`, `openapi` `enabled`/`command`/`timeout_ms`, plus `openapi.service_origins`; `spector.enabled`, `spector.required_for_ui`, `spector.base_url`). Max 256 KiB.
+- **`.verity/invariants.yml`** — Top-level `exempt_paths`, `auto_waivers` (`id`, `finding_id`, `reason`, optional `engine`, `detail_pattern`, `paths`, `expires_at`, `max_scope_files`), plus path-glob invariants (`id`, `paths`, `co_change_paths`, `rule`, `severity: blocking|warning`, `required_engines`, `require_checks`, `require_spector`). Max 128 KiB.
+- **`.verity/config.json`** — Optional `checks[]` (up to 16 command checks, auto-detected by `verity init` from root and app subdirectories like `web/`), `runner` (JUnit XML command containing `{junit_report}`), `integrity` (`enabled`, `strict`, `require_test_delta`, `flag_console_log`, `ignore_paths`, and per-rule `rules` overrides: `"off" \| "warning" \| "blocking"`), and `engines` overrides (`septum`, `strata`, `openapi` `enabled`/`command`/`timeout_ms`, plus `openapi.service_origins`; `spector.enabled`, `spector.required_for_ui`, `spector.base_url`). Max 256 KiB.
 
-## Development Scripts
+## Development Scripts (Local vs CI)
 
-| Script | Command |
-| --- | --- |
-| Typecheck | `bun run typecheck` |
-| Full test suite | `bun test` (or `bun run test:fast`) |
-| Production build & declarations | `bun run build` |
-| Packaged tarball smoke test | `bun run package:smoke` |
+| Script | Scope | Command |
+| --- | --- | --- |
+| Typecheck | CI & Local | `bun run typecheck` |
+| CI-safe test suite (unit + mocked E2E, no external MCP binaries) | CI & Local | `bun run test:ci` (or `bun test` / `bun run test:fast`) |
+| Unit / E2E subsets | CI & Local | `bun run test:unit` / `bun run test:e2e` |
+| Local live ecosystem verification (uses installed `septum`, `strata`, etc.) | Local only | `bun run test:local` |
+| Production build & declarations | CI & Local | `bun run build` |
+| Packaged tarball smoke test | CI & Local | `bun run package:smoke` |
 
 ## License
 
