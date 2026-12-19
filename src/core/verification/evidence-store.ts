@@ -1,23 +1,47 @@
 import { randomUUID } from 'node:crypto';
-import { link, lstat, open, readdir, realpath, rename, unlink } from 'node:fs/promises';
+import { mkdir, link, lstat, open, readdir, realpath, rename, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { AdapterInputError } from '../adapter-error';
-import type { DriftFinding, LayerResult, UiVerificationTarget } from '../adapters/types';
+import { AdapterInputError } from '../foundation/adapter-error';
+import type { DriftFinding, EngineId, LayerResult, UiVerificationTarget } from '../adapters/types';
 import type { NormalizedSpectorEvidence } from '../adapters/spector';
-import type { EngineReadinessEntry } from '../engine-readiness';
-import type { ChangedFileEntry } from '../git-diff';
-import type { MatchedInvariant } from '../invariants';
-import { withEngineLock } from '../lock';
-import { ensureWorkspaceSubdir, isWithin, readBoundedWorkspaceFile } from '../workspace-files';
+import type { EngineReadinessEntry } from '../readiness/engine-readiness';
+import type { ChangedFileEntry } from '../foundation/git-diff';
+import type { MatchedInvariant } from '../foundation/invariants';
+import { withEngineLock } from '../foundation/lock';
+import { ensureWorkspaceSubdir, isWithin, readBoundedWorkspaceFile } from '../foundation/workspace-files';
 import type { StackedGateResult, WaiverRecord } from './policy';
 
 export const RUN_SCHEMA = 'verity.run.v2' as const;
 export const DEFAULT_MAX_RETAINED_RUNS = 20;
+export const DEFAULT_MIN_RETAIN_AGE_MINUTES = 60;
 const LATEST_POINTER_SCHEMA = 'verity.latest.v1' as const;
 const LATEST_POINTER_FILENAME = 'latest.json';
+const FP_INDEX_SCHEMA = 'verity.fp-index.v1' as const;
+const FP_INDEX_DIRNAME = 'by-fingerprint';
 const MAX_LATEST_POINTER_BYTES = 4_096;
-const MAX_RUN_BYTES = 10_000_000;
+export const MAX_RUN_BYTES = 10_000_000;
 const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const SHA256_RE = /^[a-f0-9]{64}$/;
+
+export type AgentRole = 'orchestrator' | 'worker' | 'reviewer' | 'human';
+
+export interface RunProvenance {
+  agent_id?: string;
+  session_id?: string;
+  role?: AgentRole;
+  branch?: string;
+  worktree?: string;
+}
+
+export interface VerificationCoverageSummary {
+  provenance: 'standalone' | 'enhanced';
+  runtime_checks_passed: number;
+  runtime_checks_failed: number;
+  runtime_checks_skipped: number;
+  anti_theater_findings: number;
+  cross_layer_findings: number;
+  enhancers_active: EngineId[];
+}
 
 export interface VerityRunRecord {
   schema: typeof RUN_SCHEMA;
@@ -30,6 +54,7 @@ export interface VerityRunRecord {
   base_sha: string;
   candidate: string;
   candidate_sha: string | null;
+  tier?: 'fast' | 'full';
   diff_fingerprint: string;
   content_fingerprint?: string;
   changed_files: ChangedFileEntry[];
@@ -40,6 +65,8 @@ export interface VerityRunRecord {
   spector_evidence: NormalizedSpectorEvidence[];
   waivers: WaiverRecord[];
   engine_readiness?: EngineReadinessEntry[];
+  coverage_summary?: VerificationCoverageSummary;
+  provenance?: RunProvenance;
   gate: StackedGateResult;
   evidence_path: string;
 }
@@ -63,7 +90,42 @@ export function validRunRecord(value: unknown): value is VerityRunRecord {
   return true;
 }
 
-async function writeLatestPointerAtomic(runDirectory: string, runId: string, createdAt: string): Promise<void> {
+async function readLatestPointer(
+  workspaceRoot: string,
+  runDirectory: string,
+): Promise<{ run_id: string; created_at?: string } | null> {
+  try {
+    const pointerPath = join(runDirectory, LATEST_POINTER_FILENAME);
+    const pointerInfo = await lstat(pointerPath);
+    if (pointerInfo.isSymbolicLink() || !pointerInfo.isFile() || pointerInfo.size > MAX_LATEST_POINTER_BYTES) {
+      return null;
+    }
+    const parsed = JSON.parse(
+      (await readBoundedWorkspaceFile(pointerPath, workspaceRoot, MAX_LATEST_POINTER_BYTES)).toString('utf8'),
+    ) as { schema?: unknown; run_id?: unknown; created_at?: unknown };
+    if (parsed?.schema === LATEST_POINTER_SCHEMA && typeof parsed.run_id === 'string' && UUID_RE.test(parsed.run_id)) {
+      return {
+        run_id: parsed.run_id,
+        ...(typeof parsed.created_at === 'string' && parsed.created_at ? { created_at: parsed.created_at } : {}),
+      };
+    }
+  } catch {
+    // Missing or unreadable pointer.
+  }
+  return null;
+}
+
+async function writeLatestPointerAtomic(
+  workspaceRoot: string,
+  runDirectory: string,
+  runId: string,
+  createdAt: string,
+): Promise<void> {
+  const existing = await readLatestPointer(workspaceRoot, runDirectory);
+  if (existing?.created_at && createdAt < existing.created_at) {
+    // Never regress latest.json pointer to an older run created_at.
+    return;
+  }
   const pointerPath = join(runDirectory, LATEST_POINTER_FILENAME);
   const pending = `${pointerPath}.${randomUUID()}.pending`;
   const payload = JSON.stringify({ schema: LATEST_POINTER_SCHEMA, run_id: runId, created_at: createdAt }) + '\n';
@@ -85,10 +147,88 @@ async function writeLatestPointerAtomic(runDirectory: string, runId: string, cre
   }
 }
 
+interface FingerprintIndexEntry {
+  schema: typeof FP_INDEX_SCHEMA;
+  run_id: string;
+  created_at: string;
+  diff_fingerprint: string;
+  candidate: string;
+  base_sha: string;
+}
+
+async function writeFingerprintIndexAtomic(
+  runDirectory: string,
+  record: VerityRunRecord,
+): Promise<void> {
+  if (!SHA256_RE.test(record.diff_fingerprint)) return;
+  const indexDir = join(runDirectory, FP_INDEX_DIRNAME);
+  await mkdir(indexDir, { recursive: true });
+  const dirInfo = await lstat(indexDir);
+  if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return;
+  const indexPath = join(indexDir, `${record.diff_fingerprint}.json`);
+  const pending = `${indexPath}.${randomUUID()}.pending`;
+  const entry: FingerprintIndexEntry = {
+    schema: FP_INDEX_SCHEMA,
+    run_id: record.run_id,
+    created_at: record.created_at,
+    diff_fingerprint: record.diff_fingerprint,
+    candidate: record.candidate,
+    base_sha: record.base_sha,
+  };
+  const file = await open(pending, 'wx', 0o600);
+  try {
+    await file.writeFile(JSON.stringify(entry) + '\n', 'utf8');
+    await file.sync();
+  } catch (error) {
+    await file.close().catch(() => {});
+    await unlink(pending).catch(() => {});
+    throw error;
+  }
+  await file.close();
+  try {
+    await rename(pending, indexPath);
+  } catch (error) {
+    await unlink(pending).catch(() => {});
+    throw error;
+  }
+}
+
+async function cleanupOrphanedFingerprintIndex(
+  workspaceRoot: string,
+  runDirectory: string,
+  keptRunFiles: Set<string>,
+): Promise<void> {
+  const indexDir = join(runDirectory, FP_INDEX_DIRNAME);
+  let entries: string[];
+  try {
+    const dirInfo = await lstat(indexDir);
+    if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return;
+    entries = (await readdir(indexDir)).filter((n) => n.endsWith('.json') && SHA256_RE.test(n.slice(0, -5)));
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    const path = join(indexDir, name);
+    try {
+      const info = await lstat(path);
+      if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_LATEST_POINTER_BYTES) continue;
+      const parsed = JSON.parse(
+        (await readBoundedWorkspaceFile(path, workspaceRoot, MAX_LATEST_POINTER_BYTES)).toString('utf8'),
+      ) as Partial<FingerprintIndexEntry>;
+      if (parsed.schema !== FP_INDEX_SCHEMA || typeof parsed.run_id !== 'string' || !keptRunFiles.has(`${parsed.run_id}.json`)) {
+        await unlink(path).catch(() => {});
+      }
+    } catch {
+      await unlink(path).catch(() => {});
+    }
+  }
+}
+
 export async function pruneOldRunRecords(
   runDirectory: string,
   protectRunId: string,
   maxRetainedRuns: number = DEFAULT_MAX_RETAINED_RUNS,
+  options: { minRetainAgeMinutes?: number; protectedIds?: Iterable<string>; nowMs?: number } = {},
 ): Promise<number> {
   if (!Number.isInteger(maxRetainedRuns) || maxRetainedRuns < 1) return 0;
   let entries: string[];
@@ -121,8 +261,21 @@ export async function pruneOldRunRecords(
   if (stated.length <= maxRetainedRuns) return 0;
 
   stated.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
-  const protectFile = `${protectRunId}.json`;
-  const kept = new Set<string>([protectFile]);
+  const kept = new Set<string>([`${protectRunId}.json`]);
+  if (options.protectedIds) {
+    for (const id of options.protectedIds) {
+      if (UUID_RE.test(id)) kept.add(`${id}.json`);
+    }
+  }
+  const minRetainMs = (options.minRetainAgeMinutes ?? 0) * 60_000;
+  const nowMs = options.nowMs ?? Date.now();
+  if (minRetainMs > 0) {
+    for (const item of stated) {
+      if (nowMs - item.mtimeMs < minRetainMs) {
+        kept.add(item.name);
+      }
+    }
+  }
   for (const item of stated) {
     if (kept.size >= maxRetainedRuns) break;
     kept.add(item.name);
@@ -138,13 +291,15 @@ export async function pruneOldRunRecords(
       // Non-fatal: concurrent process may have already pruned this file.
     }
   }
+  const workspaceRootForCleanup = resolve(runDirectory, '../..');
+  await cleanupOrphanedFingerprintIndex(workspaceRootForCleanup, runDirectory, kept).catch(() => {});
   return deleted;
 }
 
 export async function publishRunRecord(
   rootDir: string,
   record: VerityRunRecord,
-  options: { maxRetainedRuns?: number } = {},
+  options: { maxRetainedRuns?: number; minRetainAgeMinutes?: number } = {},
 ): Promise<string> {
   const { workspaceRoot, runDirectory } = await ensureRunsDirectory(rootDir);
   const rel = record.evidence_path;
@@ -153,10 +308,14 @@ export async function publishRunRecord(
     throw new Error('Evidence path must stay inside .verity/runs.');
   }
 
+  const serialized = JSON.stringify(record, null, 2) + '\n';
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_RUN_BYTES) {
+    throw new Error(`Run record exceeds maximum size of ${MAX_RUN_BYTES} bytes.`);
+  }
   const pending = `${targetPath}.${randomUUID()}.pending`;
   const file = await open(pending, 'wx', 0o600);
   try {
-    await file.writeFile(JSON.stringify(record, null, 2) + '\n', 'utf8');
+    await file.writeFile(serialized, 'utf8');
     await file.sync();
   } catch (error) {
     await file.close().catch(() => {});
@@ -173,9 +332,23 @@ export async function publishRunRecord(
   }
   await unlink(pending).catch(() => {});
 
-  // Best-effort O(1) latest pointer update and ring-buffer retention pruning.
-  await writeLatestPointerAtomic(runDirectory, record.run_id, record.created_at).catch(() => {});
-  await pruneOldRunRecords(runDirectory, record.run_id, options.maxRetainedRuns ?? DEFAULT_MAX_RETAINED_RUNS).catch(() => {});
+  // Serialized O(1) latest pointer + fingerprint index update and TTL-aware retention pruning.
+  const effectiveMinRetain =
+    options.minRetainAgeMinutes !== undefined
+      ? options.minRetainAgeMinutes
+      : options.maxRetainedRuns !== undefined
+        ? 0
+        : DEFAULT_MIN_RETAIN_AGE_MINUTES;
+  await withEngineLock(workspaceRoot, 'ledger', async () => {
+    const existing = await readLatestPointer(workspaceRoot, runDirectory);
+    const protectedId = existing?.created_at && record.created_at < existing.created_at ? existing.run_id : record.run_id;
+    await writeLatestPointerAtomic(workspaceRoot, runDirectory, record.run_id, record.created_at);
+    await writeFingerprintIndexAtomic(runDirectory, record);
+    // Pruning is best-effort; pointer/index updates above must fail loudly on error.
+    await pruneOldRunRecords(runDirectory, protectedId, options.maxRetainedRuns ?? DEFAULT_MAX_RETAINED_RUNS, {
+      minRetainAgeMinutes: effectiveMinRetain,
+    }).catch(() => {});
+  });
   return targetPath;
 }
 
@@ -196,10 +369,14 @@ export async function updateRunRecordAtomic(
     if (!isWithin(runDirectory, targetPath) || targetPath === runDirectory) {
       throw new Error('Run path resolves outside .verity/runs.');
     }
+    const serialized = JSON.stringify(updated, null, 2) + '\n';
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_RUN_BYTES) {
+      throw new Error(`Updated run record exceeds maximum size of ${MAX_RUN_BYTES} bytes.`);
+    }
     const pending = `${targetPath}.${randomUUID()}.pending`;
     const file = await open(pending, 'wx', 0o600);
     try {
-      await file.writeFile(JSON.stringify(updated, null, 2) + '\n', 'utf8');
+      await file.writeFile(serialized, 'utf8');
       await file.sync();
     } catch (error) {
       await file.close().catch(() => {});
@@ -230,6 +407,36 @@ export async function loadRunById(rootDir: string, runId: string): Promise<Verit
     const parsed: unknown = JSON.parse((await readBoundedWorkspaceFile(filePath, workspaceRoot, MAX_RUN_BYTES)).toString('utf8'));
     if (!validRunRecord(parsed) || parsed.run_id !== runId) return 'INVALID';
     return parsed;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'NOT_FOUND' : 'INVALID';
+  }
+}
+
+export async function loadRunByFingerprint(
+  rootDir: string,
+  diffFingerprint: string,
+  candidate?: string,
+): Promise<VerityRunRecord | 'NOT_FOUND' | 'INVALID'> {
+  if (!SHA256_RE.test(diffFingerprint)) return 'INVALID';
+  const workspaceRoot = await realpath(rootDir);
+  const indexPath = resolve(workspaceRoot, '.verity/runs', FP_INDEX_DIRNAME, `${diffFingerprint}.json`);
+  try {
+    const info = await lstat(indexPath);
+    if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_LATEST_POINTER_BYTES) return 'INVALID';
+    const parsed = JSON.parse(
+      (await readBoundedWorkspaceFile(indexPath, workspaceRoot, MAX_LATEST_POINTER_BYTES)).toString('utf8'),
+    ) as Partial<FingerprintIndexEntry>;
+    if (parsed?.schema !== FP_INDEX_SCHEMA || typeof parsed.run_id !== 'string' || !UUID_RE.test(parsed.run_id)) {
+      return 'INVALID';
+    }
+    if (candidate && parsed.candidate && parsed.candidate !== candidate) {
+      return 'NOT_FOUND';
+    }
+    const loaded = await loadRunById(workspaceRoot, parsed.run_id);
+    if (loaded === 'NOT_FOUND' || loaded === 'INVALID') return loaded;
+    if (loaded.diff_fingerprint !== diffFingerprint) return 'INVALID';
+    if (candidate && loaded.candidate !== candidate) return 'NOT_FOUND';
+    return loaded;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'NOT_FOUND' : 'INVALID';
   }

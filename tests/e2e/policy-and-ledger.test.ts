@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AdapterRuntime } from '../../src/core/adapters';
 import { renderDossierMarkdown } from '../../src/core/dossier';
-import { formatEngineReadinessMarkdown } from '../../src/core/engine-readiness';
-import { loadInvariantsDocument, loadRepoInvariants, matchInvariantsForPaths } from '../../src/core/invariants';
+import { formatEngineReadinessMarkdown } from '../../src/core/readiness/engine-readiness';
+import { loadInvariantsDocument, loadRepoInvariants, matchInvariantsForPaths } from '../../src/core/foundation/invariants';
 import { loadLatestRun, publishRunRecord, RUN_SCHEMA, type VerityRunRecord } from '../../src/core/verification/evidence-store';
 import { readOptionalVerificationConfig } from '../../src/core/verification/config';
 import { runCommandChecks } from '../../src/core/verification/checks';
@@ -477,6 +477,46 @@ describe('Stacked gate, invariants, and atomic evidence ledger', () => {
     expect(gate.gate).toBe('ALLOW');
   });
 
+  test('blanket auto_waiver on engine:unknown:<engine> does NOT satisfy ranActiveEngine (stays UNVERIFIED / BLOCK)', () => {
+    const fp = 'e'.repeat(64);
+    const gate = evaluateStackedGate({
+      diff_fingerprint: fp,
+      changed_files_count: 2,
+      layers: [
+        {
+          engine: 'septum',
+          status: 'UNKNOWN',
+          duration_ms: 5,
+          findings: [
+            {
+              id: 'septum:unknown:resolution',
+              engine: 'septum',
+              severity: 'warning',
+              code: 'ENGINE_EXECUTION_FAILED',
+              title: 'Incomplete resolution',
+              detail: 'infra error',
+            },
+          ],
+          limitations: [],
+        },
+      ],
+      correlated_findings: [],
+      matched_invariants: [],
+      waivers: [],
+      auto_waivers: [
+        {
+          id: 'auto-septum-unknown',
+          finding_id: 'engine:unknown:septum',
+          reason: 'temporary blanket rule',
+          expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+        },
+      ],
+      ui_plan: [],
+    });
+    expect(gate.verification).toBe('UNVERIFIED');
+    expect(gate.gate).toBe('BLOCK');
+  });
+
   test('validates engines.spector.base_url in .verity/config.json and normalizes trailing slash', async () => {
     const dir = createRepo();
     mkdirSync(join(dir, '.verity'), { recursive: true });
@@ -603,4 +643,86 @@ test('CLI blocks verification when the JUnit runner skips every case', () => {
   expect(result.exitCode).toBe(2);
   expect(record.gate).toMatchObject({ gate: 'BLOCK', verification: 'UNKNOWN' });
   expect(record.gate.unknown_engines).toContain('junit');
+});
+
+test('publishRunRecord never regresses latest.json to an older created_at under sequential or concurrent writes', async () => {
+  const dir = createRepo();
+  const makeRec = (id: string, createdAt: string): VerityRunRecord => ({
+    schema: RUN_SCHEMA,
+    run_id: id,
+    verity_version: '1.0.0',
+    created_at: createdAt,
+    updated_at: createdAt,
+    workspace_root: dir,
+    base_ref: 'HEAD',
+    base_sha: 'a'.repeat(40),
+    candidate: 'working-tree',
+    candidate_sha: null,
+    diff_fingerprint: 'b'.repeat(64),
+    changed_files: [],
+    matched_invariants: [],
+    layers: [],
+    correlated_findings: [],
+    ui_plan: [],
+    spector_evidence: [],
+    waivers: [],
+    gate: {
+      gate: 'ALLOW',
+      verification: 'PASS',
+      enforcement: 'advisory',
+      unwaived_blocking: [],
+      warnings: [],
+      waived_findings: [],
+      failed_engines: [],
+      unknown_engines: [],
+      skipped_engines: [],
+      limitations: [],
+    },
+    evidence_path: `.verity/runs/${id}.json`,
+  });
+
+  const olderId = '10000000-0000-4000-8000-000000000001';
+  const newerId = '10000000-0000-4000-8000-000000000002';
+  await Promise.all([
+    publishRunRecord(dir, makeRec(newerId, '2026-12-06T00:00:02.000Z')),
+    publishRunRecord(dir, makeRec(olderId, '2026-12-06T00:00:01.000Z')),
+  ]);
+
+  const latestAfterConcurrent = await loadLatestRun(dir);
+  expect(latestAfterConcurrent).not.toBe('NOT_FOUND');
+  expect(latestAfterConcurrent).not.toBe('INVALID');
+  expect((latestAfterConcurrent as VerityRunRecord).run_id).toBe(newerId);
+
+  // Even when an older run publishes later sequentially, latest.json must stay at newerId.
+  const oldestId = '10000000-0000-4000-8000-000000000000';
+  await publishRunRecord(dir, makeRec(oldestId, '2026-12-06T00:00:00.000Z'), { maxRetainedRuns: 2 });
+  const latestAfterStale = await loadLatestRun(dir);
+  expect((latestAfterStale as VerityRunRecord).run_id).toBe(newerId);
+});
+
+test('runDiffVerification fails fast on unsupported tier before invoking git or adapters', async () => {
+  let adapterCalled = false;
+  const runtime: AdapterRuntime = {
+    resolveBinary: () => {
+      adapterCalled = true;
+      return undefined;
+    },
+    runCommand: async () => {
+      adapterCalled = true;
+      return { exit_code: 0, stdout: '', stderr: '' };
+    },
+    withMcpSession: async (_cmd, _args, _opts, fn) => {
+      adapterCalled = true;
+      return fn({ callTool: async () => ({ text: '{}' }) });
+    },
+  };
+
+  await expect(
+    runDiffVerification({
+      rootDir: '/nonexistent-verity-path-should-not-be-read',
+      tier: 'invalid' as 'fast',
+      runtime,
+    }),
+  ).rejects.toThrow(/Unsupported verification tier/);
+  expect(adapterCalled).toBe(false);
 });

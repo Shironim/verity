@@ -1,5 +1,5 @@
-import { AdapterInputError, toAdapterErrorReport } from '../core/adapter-error';
-import { renderDossierMarkdown } from '../core/dossier';
+import { AdapterInputError, toAdapterErrorReport } from '../core/foundation/adapter-error';
+import { renderDossierMarkdown, renderPrDossierMarkdown } from '../core/dossier';
 import {
   getRunDossier,
   planVerification,
@@ -14,6 +14,10 @@ import {
 } from '../core/verification/formatters';
 import { createDefaultAdapterRuntime } from '../core/adapters/mcp-stdio-client';
 import type { SpectorEvidenceInput } from '../core/adapters/spector';
+import type { EngineId } from '../core/adapters/types';
+
+const VALID_ENGINE_IDS: readonly EngineId[] = ['septum', 'strata', 'openapi', 'spector', 'checks', 'junit', 'integrity'];
+const VALID_ENGINE_SET = new Set<string>(VALID_ENGINE_IDS);
 
 export { formatCompactRunResult, formatPlanReport, formatSummaryRunResult, type VerifyVerbosity };
 
@@ -126,7 +130,7 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
   {
     name: 'verity_verify',
     description:
-      'Diff-first verification orchestrator: inspects git diff (base..candidate), runs relevant engines (septum, strata, openapi, command checks, junit), correlates cross-engine drift (clones, FE-BE contract drift, untouched consumers), emits ui_plan routes for spector, and stores atomic evidence under .verity/runs/.',
+      'Diff-first verification orchestrator: inspects git diff (base..candidate), runs relevant engines (septum, strata, openapi, command checks, junit, integrity), correlates cross-engine drift (clones, FE-BE contract drift, untouched consumers), emits ui_plan routes for spector, and stores atomic evidence under .verity/runs/.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -136,8 +140,13 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
         candidate: { type: 'string', description: "Git candidate ref/SHA, 'working-tree', or 'staged' (defaults to working-tree)." },
         engines: {
           type: 'array',
-          items: { type: 'string' },
-          description: 'Optional subset of engines to run: septum, strata, openapi, spector, checks, junit.',
+          items: { type: 'string', enum: [...VALID_ENGINE_IDS] },
+          description: 'Optional subset of engines to run: septum, strata, openapi, spector, checks, junit, integrity.',
+        },
+        tier: {
+          type: 'string',
+          enum: ['fast', 'full'],
+          description: "Execution tier: 'full' (default, all matching checks) or 'fast' (static adapters + fast checks like typecheck/lint/unit).",
         },
         verbosity: {
           type: 'string',
@@ -149,16 +158,30 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
     handler: async (args) => {
       try {
         const obj = asObject(args);
-        assertAllowedKeys(obj, new Set(['rootDir', 'base', 'candidate', 'engines', 'verbosity']), 'verity_verify');
+        assertAllowedKeys(obj, new Set(['rootDir', 'base', 'candidate', 'engines', 'tier', 'verbosity']), 'verity_verify');
         const verbosityRaw = optionalString(obj, 'verbosity') ?? 'compact';
         if (verbosityRaw !== 'summary' && verbosityRaw !== 'compact' && verbosityRaw !== 'full') {
           throw new AdapterInputError("Argument 'verbosity' must be 'summary', 'compact', or 'full'.");
+        }
+        const tierRaw = optionalString(obj, 'tier');
+        if (tierRaw !== undefined && tierRaw !== 'fast' && tierRaw !== 'full') {
+          throw new AdapterInputError("Argument 'tier' must be 'fast' or 'full'.");
+        }
+        const enginesRaw = optionalStringArray(obj, 'engines');
+        if (enginesRaw) {
+          const invalidEngines = enginesRaw.filter((e) => !VALID_ENGINE_SET.has(e));
+          if (invalidEngines.length > 0) {
+            throw new AdapterInputError(
+              `Unknown engine(s): ${invalidEngines.join(', ')}. Valid engines: ${VALID_ENGINE_IDS.join(', ')}.`,
+            );
+          }
         }
         const result = await runDiffVerification({
           rootDir: optionalString(obj, 'rootDir'),
           base: optionalString(obj, 'base'),
           candidate: optionalString(obj, 'candidate'),
-          engines: optionalStringArray(obj, 'engines'),
+          engines: enginesRaw as EngineId[] | undefined,
+          tier: tierRaw,
           runtime: mcpRuntime,
         });
         return { content: [{ type: 'text', text: JSON.stringify(formatCompactRunResult(result, verbosityRaw), null, 2) }] };
@@ -305,14 +328,14 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
   {
     name: 'verity_dossier',
     description:
-      'Render a human-first 60-second verification dossier (Markdown or JSON) from the latest or specified verification run, including stacked layer verdicts, cross-engine drift, clone warnings, and live UI status.',
+      'Render a human-first 60-second verification dossier (Markdown, PR Markdown, or JSON) from the latest or specified verification run, including stacked layer verdicts, cross-engine drift, clone warnings, and live UI status.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
         rootDir: { type: 'string', description: 'Workspace root directory (defaults to cwd).' },
         runId: { type: 'string', description: 'Optional specific run UUID (defaults to latest run).' },
-        format: { type: 'string', enum: ['markdown', 'json'], description: "Output format: 'markdown' (default) or 'json'." },
+        format: { type: 'string', enum: ['markdown', 'pr-markdown', 'json'], description: "Output format: 'markdown' (default), 'pr-markdown', or 'json'." },
       },
     },
     handler: async (args) => {
@@ -320,8 +343,8 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
         const obj = asObject(args);
         assertAllowedKeys(obj, new Set(['rootDir', 'runId', 'format']), 'verity_dossier');
         const format = optionalString(obj, 'format') ?? 'markdown';
-        if (format !== 'markdown' && format !== 'json') {
-          throw new AdapterInputError("Argument 'format' must be 'markdown' or 'json'.");
+        if (format !== 'markdown' && format !== 'pr-markdown' && format !== 'json') {
+          throw new AdapterInputError("Argument 'format' must be 'markdown', 'pr-markdown', or 'json'.");
         }
         const result = await getRunDossier({
           rootDir: optionalString(obj, 'rootDir'),
@@ -329,7 +352,9 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
         });
         const text = format === 'json'
           ? JSON.stringify(result, null, 2)
-          : renderDossierMarkdown(result.run, { currentDiffFingerprint: result.current_diff_fingerprint });
+          : format === 'pr-markdown'
+            ? renderPrDossierMarkdown(result.run, { currentDiffFingerprint: result.current_diff_fingerprint })
+            : renderDossierMarkdown(result.run, { currentDiffFingerprint: result.current_diff_fingerprint });
         return { content: [{ type: 'text', text }] };
       } catch (error) {
         return toolError(error);

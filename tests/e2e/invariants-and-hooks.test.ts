@@ -3,10 +3,11 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { collectGitDiff } from '../../src/core/git-diff';
+import { collectGitDiff } from '../../src/core/foundation/git-diff';
+import { resolveGitHooksDir } from '../../src/core/hooks/scaffold';
 import { evaluatePreEditHook, evaluateVerifyGateHook } from '../../src/core/hooks/verify-gate';
 import { initializeWorkspace } from '../../src/core/init';
-import { loadInvariantsDocument } from '../../src/core/invariants';
+import { loadInvariantsDocument } from '../../src/core/foundation/invariants';
 import { publishRunRecord, RUN_SCHEMA, type VerityRunRecord } from '../../src/core/verification/evidence-store';
 import { evaluateStackedGate } from '../../src/core/verification/policy';
 import { runHookCommand } from '../../src/cli/commands/hook';
@@ -431,5 +432,145 @@ describe('Extended invariants schema & O(1) lifecycle hooks', () => {
       },
     });
     expect(commitAllExit).toBe(2);
+  });
+
+  test('validates auto_waivers expires_at and max_scope_files and refuses expired waivers in gate', async () => {
+    const dir = createGitProject();
+    mkdirSync(join(dir, '.verity'), { recursive: true });
+    writeFileSync(
+      join(dir, '.verity/invariants.yml'),
+      [
+        'auto_waivers:',
+        '  - id: active-rule',
+        '    finding_id: "integrity:bypass:**"',
+        '    reason: "temporary migration"',
+        '    expires_at: "2099-12-31"',
+        '    max_scope_files: 2',
+        '  - id: expired-rule',
+        '    finding_id: "integrity:empty-catch:**"',
+        '    reason: "old waiver"',
+        '    expires_at: "2020-01-01"',
+        '',
+      ].join('\n'),
+    );
+
+    const { loadInvariantsDocument } = await import('../../src/core/foundation/invariants');
+    const { evaluateStackedGate } = await import('../../src/core/verification/policy');
+    const doc = await loadInvariantsDocument(dir);
+    expect(doc.auto_waivers).toHaveLength(2);
+
+    const gate = evaluateStackedGate({
+      diff_fingerprint: 'a'.repeat(64),
+      layers: [
+        {
+          engine: 'integrity',
+          status: 'FAIL',
+          duration_ms: 1,
+          findings: [
+            {
+              id: 'integrity:bypass:src/a.ts',
+              engine: 'integrity',
+              severity: 'blocking',
+              code: 'TYPE_OR_LINT_BYPASS_ADDED',
+              title: 'bypass',
+              file: 'src/a.ts',
+              detail: 'added any',
+            },
+            {
+              id: 'integrity:empty-catch:src/a.ts',
+              engine: 'integrity',
+              severity: 'blocking',
+              code: 'EMPTY_CATCH_BLOCK_ADDED',
+              title: 'empty catch',
+              file: 'src/a.ts',
+              detail: 'empty catch',
+            },
+          ],
+          limitations: [],
+        },
+        { engine: 'checks', status: 'PASS', duration_ms: 1, findings: [], limitations: [] },
+      ],
+      correlated_findings: [],
+      matched_invariants: [],
+      waivers: [],
+      auto_waivers: doc.auto_waivers,
+      ui_plan: [],
+      changed_file_paths: ['src/a.ts'],
+      changed_files_count: 1,
+    });
+
+    expect(gate.waived_findings.some((w) => w.finding.id === 'integrity:bypass:src/a.ts' && w.waiver.source === 'auto_waiver')).toBe(true);
+    expect(gate.unwaived_blocking.some((f) => f.id === 'integrity:empty-catch:src/a.ts')).toBe(true);
+    expect(gate.warnings.some((w) => w.id.startsWith('waiver:expired:expired-rule:'))).toBe(true);
+    expect(gate.gate).toBe('BLOCK');
+
+    writeFileSync(
+      join(dir, '.verity/invariants.yml'),
+      ['auto_waivers:', '  - id: bad-date', '    finding_id: "*"', '    reason: "test"', '    expires_at: "not-a-date"'].join('\n'),
+    );
+    await expect(loadInvariantsDocument(dir)).rejects.toThrow(/expires_at/i);
+
+    writeFileSync(
+      join(dir, '.verity/invariants.yml'),
+      ['auto_waivers:', '  - id: narrow', '    finding_id: "integrity:bypass:**"', '    reason: "narrow"', '    max_scope_files: 1'].join('\n'),
+    );
+    const narrowDoc = await loadInvariantsDocument(dir);
+    const wideGate = evaluateStackedGate({
+      diff_fingerprint: 'a'.repeat(64),
+      layers: [
+        {
+          engine: 'integrity',
+          status: 'FAIL',
+          duration_ms: 1,
+          findings: [
+            {
+              id: 'integrity:bypass:src/a.ts',
+              engine: 'integrity',
+              severity: 'blocking',
+              code: 'TYPE_OR_LINT_BYPASS_ADDED',
+              title: 'bypass',
+              file: 'src/a.ts',
+              detail: 'added any',
+            },
+          ],
+          limitations: [],
+        },
+        { engine: 'checks', status: 'PASS', duration_ms: 1, findings: [], limitations: [] },
+      ],
+      correlated_findings: [],
+      matched_invariants: [],
+      waivers: [],
+      auto_waivers: narrowDoc.auto_waivers,
+      ui_plan: [],
+      changed_file_paths: ['src/a.ts', 'src/b.ts'],
+      changed_files_count: 2,
+    });
+    expect(wideGate.unwaived_blocking).toHaveLength(1);
+    expect(wideGate.gate).toBe('BLOCK');
+  });
+
+  test('resolves git hooks dir for linked worktrees and returns structured decision on non-git dirs', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'verity-wt-repo-'));
+    const wt = mkdtempSync(join(tmpdir(), 'verity-wt-link-'));
+    const nonGit = mkdtempSync(join(tmpdir(), 'verity-non-git-'));
+    try {
+      const commonGitDir = join(repo, '.git');
+      const wtGitDir = join(commonGitDir, 'worktrees', 'linked');
+      mkdirSync(join(commonGitDir, 'hooks'), { recursive: true });
+      mkdirSync(wtGitDir, { recursive: true });
+      writeFileSync(join(wtGitDir, 'commondir'), '../..\n');
+      writeFileSync(join(wt, '.git'), `gitdir: ${wtGitDir}\n`);
+
+      expect(resolveGitHooksDir(wt)).toBe(join(commonGitDir, 'hooks'));
+
+      const decision = await evaluateVerifyGateHook({ rootDir: nonGit });
+      expect(decision.decision).toBe('allow');
+      expect(decision.code).toBe('CLEAN_DIFF');
+      expect(decision.message).toContain('not a Git repository');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(wt, { recursive: true, force: true });
+      rmSync(nonGit, { recursive: true, force: true });
+    }
   });
 });

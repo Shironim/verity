@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
-import { resolve } from 'node:path';
 import packageMetadata from '../../../package.json';
-import { AdapterInputError } from '../adapter-error';
+import { AdapterInputError } from '../foundation/adapter-error';
 import {
   createDefaultAdapterRuntime,
   openapiAdapter,
@@ -13,15 +12,21 @@ import {
   type LayerResult,
 } from '../adapters';
 import { evaluateSpectorLayer, normalizeSpectorEvidence, validateSpectorEvidenceTarget, type SpectorEvidenceInput } from '../adapters/spector';
-import { correlateCrossEngineDrift } from '../correlator';
-import { inspectEngineReadiness, type EngineReadinessEntry } from '../engine-readiness';
-import { classifyChangedFiles, collectGitDiff, listUnstagedWorkingTreeDrift, type ChangedFileEntry, type GitDiffSnapshot } from '../git-diff';
+import { correlateCrossEngineDrift } from './correlator';
+import { inspectEngineReadiness } from '../readiness/engine-readiness';
+import {
+  collectGitDiff,
+  listUnstagedWorkingTreeDrift,
+  type GitDiffSnapshot,
+} from '../foundation/git-diff';
+import { collectGitPatchLines } from '../foundation/git-patch';
+import { analyzeCrossLayerDrift } from './cross-layer';
+import { auditVerificationIntegrity } from './integrity-audit';
 import {
   loadInvariantsDocument,
   matchInvariantsForPaths,
-  type MatchedInvariant,
-} from '../invariants';
-import { isWithin, normalizeWorkspaceRelPath } from '../workspace-files';
+} from '../foundation/invariants';
+import type { VerificationTier } from '../foundation/types';
 import { runChecksLayer } from './checks';
 import { readOptionalVerificationConfig } from './config';
 import {
@@ -30,32 +35,28 @@ import {
   publishRunRecord,
   RUN_SCHEMA,
   updateRunRecordAtomic,
+  type AgentRole,
+  type RunProvenance,
+  type VerificationCoverageSummary,
   type VerityRunRecord,
 } from './evidence-store';
 import { runJUnitLayer } from './junit';
 import { evaluateStackedGate, type WaiverRecord } from './policy';
 
-export interface PlanOptions {
-  rootDir?: string;
-  files?: string[];
-  query?: string;
-  runtime?: AdapterRuntime;
-}
-
-export interface PlanReport {
-  workspace_root: string;
-  target_files: string[];
-  matched_invariants: MatchedInvariant[];
-  layers: LayerResult[];
-  engine_readiness: EngineReadinessEntry[];
-  limitations: string[];
-}
+export {
+  planVerification,
+  type DiffProfile,
+  type PlanAgentGuidance,
+  type PlanOptions,
+  type PlanReport,
+} from './planner';
 
 export interface VerifyDiffOptions {
   rootDir?: string;
   base?: string;
   candidate?: string;
   engines?: string[];
+  tier?: VerificationTier;
   runtime?: AdapterRuntime;
   signal?: AbortSignal;
 }
@@ -68,78 +69,6 @@ export interface RecordEvidenceOptions {
     finding_id: string;
     reason: string;
     reviewer: string;
-  };
-}
-
-export async function planVerification(options: PlanOptions = {}): Promise<PlanReport> {
-  const workspaceRoot = await realpath(options.rootDir ?? process.cwd());
-  const runtime = options.runtime ?? createDefaultAdapterRuntime();
-  const config = await readOptionalVerificationConfig(workspaceRoot);
-  const invariantsDoc = await loadInvariantsDocument(workspaceRoot);
-  const invariants = invariantsDoc.invariants;
-
-  const requestedFiles = (options.files ?? [])
-    .map((f) => {
-      const abs = resolve(workspaceRoot, f);
-      if (!isWithin(workspaceRoot, abs)) throw new AdapterInputError(`Target file '${f}' is outside the workspace.`);
-      return normalizeWorkspaceRelPath(workspaceRoot, abs);
-    })
-    .filter(Boolean);
-
-  // If no explicit files were passed, inspect working-tree diff files if inside a git repo.
-  let targetFiles = [...new Set(requestedFiles)];
-  let syntheticDiff: GitDiffSnapshot | undefined;
-  if (targetFiles.length === 0) {
-    try {
-      syntheticDiff = await collectGitDiff(workspaceRoot, 'HEAD', 'working-tree');
-      targetFiles = syntheticDiff.changed_files.map((c) => c.path);
-    } catch {
-      targetFiles = [];
-    }
-  } else {
-    const syntheticEntries: ChangedFileEntry[] = targetFiles.map((p) => ({
-      path: p,
-      status: 'M',
-      added_lines: 0,
-      removed_lines: 0,
-    }));
-    syntheticDiff = {
-      workspace_root: workspaceRoot,
-      repo_root: workspaceRoot,
-      base_ref: 'HEAD',
-      base_sha: '0'.repeat(40),
-      candidate: 'working-tree',
-      candidate_sha: null,
-      diff_fingerprint: '0'.repeat(64),
-      changed_files: syntheticEntries,
-      buckets: classifyChangedFiles(syntheticEntries),
-    };
-  }
-
-  const matchedInvariants = matchInvariantsForPaths(invariants, targetFiles, invariantsDoc.exempt_paths);
-  const engineReadiness = inspectEngineReadiness({
-    workspaceRoot,
-    config,
-    diff: syntheticDiff,
-    runtime,
-  });
-  const layers: LayerResult[] = [];
-  if (syntheticDiff && targetFiles.length > 0) {
-    const preflightAdapters = [septumAdapter, strataAdapter].filter((a) => a.shouldRun(syntheticDiff!, config));
-    const ran = await Promise.all(preflightAdapters.map((a) => a.execute({ diff: syntheticDiff!, config, runtime, mode: 'plan' })));
-    layers.push(...ran);
-  }
-
-  return {
-    workspace_root: workspaceRoot,
-    target_files: targetFiles,
-    matched_invariants: matchedInvariants,
-    layers,
-    engine_readiness: engineReadiness,
-    limitations: [
-      'pre_edit_triage_does_not_execute_tests_or_live_ui',
-      ...layers.flatMap((l) => l.limitations),
-    ],
   };
 }
 
@@ -166,7 +95,109 @@ function buildStagedDriftLayer(engine: EngineId, driftPaths: string[]): LayerRes
   };
 }
 
+async function runIntegrityLayer(
+  diff: GitDiffSnapshot,
+  config: Awaited<ReturnType<typeof readOptionalVerificationConfig>>,
+): Promise<LayerResult> {
+  const started = Date.now();
+  if (config?.integrity?.enabled === false) {
+    return {
+      engine: 'integrity',
+      status: 'SKIPPED',
+      duration_ms: 0,
+      findings: [],
+      limitations: ['integrity_disabled_in_config'],
+    };
+  }
+  if (diff.changed_files.length === 0) {
+    return {
+      engine: 'integrity',
+      status: 'PASS',
+      duration_ms: Date.now() - started,
+      findings: [],
+      limitations: [],
+    };
+  }
+  const patchPaths = diff.changed_files.filter((f) => f.status !== 'D').map((f) => f.path);
+  const { patches, truncated, omitted_count } = await collectGitPatchLines(diff, patchPaths);
+  const antiTheater = auditVerificationIntegrity(diff, patches, config?.integrity);
+  const crossLayer = await analyzeCrossLayerDrift(diff, patches, config?.integrity);
+  const findings = [...antiTheater, ...crossLayer];
+  const hasBlocking = findings.some((f) => f.severity === 'blocking');
+  const status = hasBlocking ? 'FAIL' : findings.length > 0 ? 'WARN' : 'PASS';
+  return {
+    engine: 'integrity',
+    status,
+    duration_ms: Date.now() - started,
+    findings,
+    limitations: truncated ? ['integrity_patch_truncated'] : [],
+    metadata: {
+      anti_theater_count: antiTheater.length,
+      cross_layer_count: crossLayer.length,
+      ...(truncated ? { patch_truncated: true, patch_omitted_count: omitted_count } : {}),
+    },
+  };
+}
+
+function buildCoverageSummary(layers: LayerResult[]): VerificationCoverageSummary {
+  const checksLayer = layers.find((l) => l.engine === 'checks');
+  const checkDetails = Array.isArray(checksLayer?.metadata?.checks)
+    ? (checksLayer!.metadata!.checks as Array<{ status?: string }>)
+    : [];
+  let runtimePassed = checkDetails.filter((c) => c.status === 'PASS').length;
+  let runtimeFailed = checkDetails.filter((c) => c.status === 'FAIL').length;
+  const runtimeSkipped = checkDetails.filter((c) => c.status === 'SKIPPED').length;
+
+  const junitLayer = layers.find((l) => l.engine === 'junit');
+  if (junitLayer?.status === 'PASS') runtimePassed += 1;
+  else if (junitLayer?.status === 'FAIL') runtimeFailed += 1;
+
+  const integrityLayer = layers.find((l) => l.engine === 'integrity');
+  const antiTheaterFindings = typeof integrityLayer?.metadata?.anti_theater_count === 'number'
+    ? integrityLayer.metadata.anti_theater_count
+    : 0;
+  const crossLayerFindings = typeof integrityLayer?.metadata?.cross_layer_count === 'number'
+    ? integrityLayer.metadata.cross_layer_count
+    : 0;
+
+  const enhancerIds: EngineId[] = ['septum', 'strata', 'openapi', 'spector'];
+  const enhancersActive = layers
+    .filter((l) => enhancerIds.includes(l.engine) && l.status !== 'SKIPPED' && l.status !== 'UNKNOWN')
+    .map((l) => l.engine);
+
+  return {
+    provenance: enhancersActive.length > 0 ? 'enhanced' : 'standalone',
+    runtime_checks_passed: runtimePassed,
+    runtime_checks_failed: runtimeFailed,
+    runtime_checks_skipped: runtimeSkipped,
+    anti_theater_findings: antiTheaterFindings,
+    cross_layer_findings: crossLayerFindings,
+    enhancers_active: enhancersActive,
+  };
+}
+
+const VALID_AGENT_ROLES = new Set<AgentRole>(['orchestrator', 'worker', 'reviewer', 'human']);
+
+function collectRunProvenance(workspaceRoot: string, repoRoot: string): RunProvenance | undefined {
+  const agentId = process.env.VERITY_AGENT_ID?.trim() || undefined;
+  const sessionId = process.env.VERITY_SESSION_ID?.trim() || undefined;
+  const rawRole = process.env.VERITY_AGENT_ROLE?.trim() as AgentRole | undefined;
+  const role = rawRole && VALID_AGENT_ROLES.has(rawRole) ? rawRole : undefined;
+  const worktree = workspaceRoot !== repoRoot ? workspaceRoot : undefined;
+  if (!agentId && !sessionId && !role && !worktree) return undefined;
+  return {
+    ...(agentId ? { agent_id: agentId.slice(0, 128) } : {}),
+    ...(sessionId ? { session_id: sessionId.slice(0, 128) } : {}),
+    ...(role ? { role } : {}),
+    ...(worktree ? { worktree } : {}),
+  };
+}
+
 export async function runDiffVerification(options: VerifyDiffOptions = {}): Promise<VerityRunRecord> {
+  if (options.tier !== undefined && options.tier !== 'fast' && options.tier !== 'full') {
+    throw new AdapterInputError(`Unsupported verification tier '${String(options.tier)}'. Choose: fast, full.`);
+  }
+  const tier: VerificationTier = options.tier === 'fast' ? 'fast' : 'full';
   const workspaceRoot = await realpath(options.rootDir ?? process.cwd());
   const baseRef = options.base?.trim() || 'HEAD';
   const candidate = options.candidate?.trim() || 'working-tree';
@@ -229,7 +260,7 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
     layerPromises.push(
       unstagedDrift.length > 0
         ? Promise.resolve(buildStagedDriftLayer('checks', unstagedDrift))
-        : runChecksLayer(workspaceRoot, config, options.signal, diff.changed_files.map((c) => c.path)),
+        : runChecksLayer(workspaceRoot, config, options.signal, diff.changed_files.map((c) => c.path), tier),
     );
   }
   if (config?.runner && (!engineFilter || engineFilter.has('junit'))) {
@@ -238,6 +269,9 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
         ? Promise.resolve(buildStagedDriftLayer('junit', unstagedDrift))
         : runJUnitLayer(workspaceRoot, config.runner, options.signal),
     );
+  }
+  if (!engineFilter || engineFilter.has('integrity')) {
+    layerPromises.push(runIntegrityLayer(diff, config));
   }
 
   const layers = await Promise.all(layerPromises);
@@ -271,6 +305,7 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
     extra_limitations: correlation.limitations,
   });
 
+  const provenance = collectRunProvenance(workspaceRoot, diff.repo_root);
   const runId = randomUUID();
   const now = new Date().toISOString();
   const record: VerityRunRecord = {
@@ -284,6 +319,7 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
     base_sha: diff.base_sha,
     candidate: diff.candidate,
     candidate_sha: diff.candidate_sha,
+    tier,
     diff_fingerprint: diff.diff_fingerprint,
     ...(diff.content_fingerprint ? { content_fingerprint: diff.content_fingerprint } : {}),
     changed_files: diff.changed_files,
@@ -294,6 +330,8 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
     spector_evidence: [],
     waivers: [],
     engine_readiness: engineReadiness,
+    coverage_summary: buildCoverageSummary(layers),
+    ...(provenance ? { provenance } : {}),
     gate,
     evidence_path: `.verity/runs/${runId}.json`,
   };
@@ -382,6 +420,7 @@ export async function recordRunEvidence(options: RecordEvidenceOptions): Promise
       layers,
       spector_evidence: spectorEvidence,
       waivers,
+      coverage_summary: buildCoverageSummary(layers),
       gate,
     };
   });

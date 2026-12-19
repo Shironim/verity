@@ -1,160 +1,40 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   createDefaultAdapterRuntime,
   resolveAdapterCommand,
   type AdapterRuntime,
-} from './adapters';
-import type { GitDiffSnapshot } from './git-diff';
-import type { VerificationConfig } from './verification/types';
+} from '../adapters';
+import {
+  ENGINE_CATALOG,
+  compareSemver,
+  parseSemver,
+  primaryInstallCommand,
+  satisfiesSemverRange,
+  standaloneInstallCommand,
+  type EcosystemEngineId,
+  type EngineCatalogSpec,
+  type EngineInstallCommands,
+  type EngineReadinessEntry,
+  type EngineReadinessStatus,
+} from './engine-catalog';
+import type { GitDiffSnapshot } from '../foundation/git-diff';
+import type { VerificationConfig } from '../foundation/types';
 
-export type EcosystemEngineId = 'septum' | 'strata' | 'openapi' | 'spector';
-export type EngineReadinessStatus = 'ready' | 'needs_init' | 'missing' | 'disabled';
-
-export interface EngineInstallCommands {
-  bun?: string;
-  npm?: string;
-  unix_script: string;
-  windows_script: string;
-  init?: string;
-}
-
-export interface EngineReadinessEntry {
-  engine: EcosystemEngineId;
-  package_name: string;
-  role: string;
-  status: EngineReadinessStatus;
-  relevant: boolean;
-  relevance_reason: string;
-  min_version?: string;
-  tested_range?: string;
-  installed_version?: string | null;
-  compatible?: boolean;
-  compatibility_warning?: string;
-  binary_path?: string;
-  index_path?: string;
-  index_present?: boolean;
-  install: EngineInstallCommands;
-  recommended_action?: string;
-}
-
-export interface EngineCatalogSpec {
-  engine: EcosystemEngineId;
-  package_name: string;
-  github_repo: string;
-  binary_prefix: string;
-  role: string;
-  min_version: string;
-  tested_range: string;
-  binary_candidates: string[];
-  index_rel_path?: string;
-  install: EngineInstallCommands;
-}
-
-export const ENGINE_CATALOG: readonly EngineCatalogSpec[] = [
-  {
-    engine: 'septum',
-    package_name: '@dimassetoid/septum-mcp',
-    github_repo: 'Shironim/septum-mcp',
-    binary_prefix: 'septum',
-    role: 'Backend & polyglot architecture boundaries + symbol impact',
-    min_version: '0.6.0',
-    tested_range: '>=0.6.0 <0.8.0',
-    binary_candidates: ['septum', 'septum-mcp'],
-    index_rel_path: '.septum/septum.db',
-    install: {
-      bun: 'bun add -g @dimassetoid/septum-mcp',
-      unix_script: 'curl -fsSL https://raw.githubusercontent.com/Shironim/septum-mcp/master/install.sh | bash',
-      windows_script: 'irm https://raw.githubusercontent.com/Shironim/septum-mcp/master/install.ps1 | iex',
-      init: 'septum init',
-    },
-  },
-  {
-    engine: 'strata',
-    package_name: '@dimassetoid/strata-mcp',
-    github_repo: 'Shironim/strata-mcp',
-    binary_prefix: 'strata',
-    role: 'Frontend/TS clones, outbound HTTP flows, component & route impact',
-    min_version: '0.13.0',
-    tested_range: '>=0.13.0 <0.15.0',
-    binary_candidates: ['strata', 'strata-mcp'],
-    index_rel_path: '.strata/graph.db',
-    install: {
-      bun: 'bun add -g @dimassetoid/strata-mcp',
-      unix_script: 'curl -fsSL https://raw.githubusercontent.com/Shironim/strata-mcp/master/scripts/install.sh | bash',
-      windows_script: 'irm https://raw.githubusercontent.com/Shironim/strata-mcp/master/scripts/install.ps1 | iex',
-      init: 'strata init',
-    },
-  },
-  {
-    engine: 'openapi',
-    package_name: '@dimassetoid/openapi-mcp',
-    github_repo: 'Shironim/openapi-mcp',
-    binary_prefix: 'openapi-mcp',
-    role: 'OpenAPI/Swagger validation & semantic breaking-change diff',
-    min_version: '0.2.0',
-    tested_range: '>=0.2.0 <0.3.0',
-    binary_candidates: ['openapi-mcp'],
-    install: {
-      bun: 'bun add -g @dimassetoid/openapi-mcp',
-      npm: 'npm install -g @dimassetoid/openapi-mcp',
-      unix_script: 'curl -fsSL https://raw.githubusercontent.com/Shironim/openapi-mcp/master/scripts/install.sh | sh',
-      windows_script: 'irm https://raw.githubusercontent.com/Shironim/openapi-mcp/master/scripts/install.ps1 | iex',
-    },
-  },
-  {
-    engine: 'spector',
-    package_name: '@dimassetoid/spector',
-    github_repo: 'Shironim/spector',
-    binary_prefix: 'spector',
-    role: 'Live Chrome UI/CSS forensics, WCAG 2.2 contrast & screenshot verification',
-    min_version: '1.2.0',
-    tested_range: '>=1.2.0 <1.3.0',
-    binary_candidates: ['spector'],
-    install: {
-      npm: 'npm i -g @dimassetoid/spector',
-      bun: 'bun add -g @dimassetoid/spector',
-      unix_script: 'curl -fsSL https://raw.githubusercontent.com/Shironim/spector/master/install.sh | sh',
-      windows_script: 'irm https://raw.githubusercontent.com/Shironim/spector/master/install.ps1 | iex',
-      init: 'spector init',
-    },
-  },
-] as const;
-
-export function parseSemver(raw: string): [number, number, number] | null {
-  const match = raw.trim().match(/v?(\d+)\.(\d+)\.(\d+)/);
-  if (!match) return null;
-  return [Number(match[1]), Number(match[2]), Number(match[3])];
-}
-
-export function compareSemver(a: string, b: string): number {
-  const pa = parseSemver(a);
-  const pb = parseSemver(b);
-  if (!pa || !pb) return 0;
-  for (let i = 0; i < 3; i++) {
-    if (pa[i]! !== pb[i]!) return pa[i]! < pb[i]! ? -1 : 1;
-  }
-  return 0;
-}
-
-export function satisfiesSemverRange(version: string, range: string): boolean {
-  if (!parseSemver(version)) return false;
-  const clauses = range.trim().split(/\s+/).filter(Boolean);
-  for (const clause of clauses) {
-    const match = clause.match(/^(>=|<=|>|<|=)?v?(\d+\.\d+\.\d+)$/);
-    if (!match) return false;
-    const op = match[1] ?? '=';
-    const target = match[2]!;
-    const cmp = compareSemver(version, target);
-    if (op === '>=' && cmp < 0) return false;
-    if (op === '<=' && cmp > 0) return false;
-    if (op === '>' && cmp <= 0) return false;
-    if (op === '<' && cmp >= 0) return false;
-    if (op === '=' && cmp !== 0) return false;
-  }
-  return true;
-}
+export {
+  ENGINE_CATALOG,
+  compareSemver,
+  parseSemver,
+  primaryInstallCommand,
+  satisfiesSemverRange,
+  standaloneInstallCommand,
+  type EcosystemEngineId,
+  type EngineCatalogSpec,
+  type EngineInstallCommands,
+  type EngineReadinessEntry,
+  type EngineReadinessStatus,
+};
 
 export function probeEngineVersion(
   bin: string,
@@ -169,42 +49,110 @@ export function probeEngineVersion(
   return match ? match[1]! : null;
 }
 
-interface WorkspaceStackSignals {
+export type WorkspaceProfile = 'backend_only' | 'frontend_only' | 'fullstack' | 'unknown';
+export type DetectedLanguage = 'ts_js' | 'go' | 'python' | 'rust' | 'php' | 'ruby' | 'java' | 'csharp';
+export type UiFramework = 'vite' | 'next' | 'nuxt' | 'astro' | 'svelte';
+
+export interface WorkspaceStackSignals {
+  profile: WorkspaceProfile;
   hasJsTs: boolean;
   hasUiHint: boolean;
   hasBackendHint: boolean;
   hasOpenApi: boolean;
+  detectedLanguages: DetectedLanguage[];
+  uiFramework?: UiFramework;
 }
 
 const MONOREPO_SUBDIRS = ['apps', 'packages', 'services', 'frontend', 'backend', 'web', 'api', 'docs', 'spec', 'specs'] as const;
-const BACKEND_MARKERS = ['go.mod', 'pyproject.toml', 'requirements.txt', 'Cargo.toml', 'composer.json', 'pom.xml', 'Gemfile', 'build.gradle'] as const;
+const BACKEND_MARKERS = ['go.mod', 'pyproject.toml', 'requirements.txt', 'Cargo.toml', 'composer.json', 'pom.xml', 'Gemfile', 'build.gradle', 'build.gradle.kts'] as const;
 const OPENAPI_MARKERS = ['openapi.yml', 'openapi.yaml', 'openapi.json', 'swagger.yml', 'swagger.yaml', 'swagger.json'] as const;
-const UI_CONFIG_MARKERS = [
-  'vite.config.ts',
-  'vite.config.js',
-  'vite.config.mjs',
-  'nuxt.config.ts',
-  'nuxt.config.js',
-  'next.config.ts',
-  'next.config.js',
-  'next.config.mjs',
-  'svelte.config.js',
-  'astro.config.mjs',
-  'astro.config.ts',
-  'index.html',
-] as const;
+const UI_CONFIG_MARKERS: ReadonlyArray<{ file: string; framework?: UiFramework }> = [
+  { file: 'vite.config.ts', framework: 'vite' },
+  { file: 'vite.config.js', framework: 'vite' },
+  { file: 'vite.config.mjs', framework: 'vite' },
+  { file: 'nuxt.config.ts', framework: 'nuxt' },
+  { file: 'nuxt.config.js', framework: 'nuxt' },
+  { file: 'next.config.ts', framework: 'next' },
+  { file: 'next.config.js', framework: 'next' },
+  { file: 'next.config.mjs', framework: 'next' },
+  { file: 'svelte.config.js', framework: 'svelte' },
+  { file: 'astro.config.mjs', framework: 'astro' },
+  { file: 'astro.config.ts', framework: 'astro' },
+  { file: 'index.html' },
+];
 
-function probeDirForStack(dir: string, signals: WorkspaceStackSignals): void {
-  if (existsSync(join(dir, 'package.json')) || existsSync(join(dir, 'tsconfig.json'))) {
+interface StackProbeState extends WorkspaceStackSignals {
+  hasExplicitBackendMarker: boolean;
+}
+
+function addDetectedLanguage(state: StackProbeState, lang: DetectedLanguage): void {
+  if (!state.detectedLanguages.includes(lang)) {
+    state.detectedLanguages.push(lang);
+  }
+}
+
+function probeDirForStack(dir: string, signals: StackProbeState): void {
+  const hasPkg = existsSync(join(dir, 'package.json')) || existsSync(join(dir, 'tsconfig.json'));
+  const matchedUiMarker = UI_CONFIG_MARKERS.find((m) => existsSync(join(dir, m.file)));
+  if (hasPkg) {
     signals.hasJsTs = true;
     signals.hasBackendHint = true;
+    addDetectedLanguage(signals, 'ts_js');
+    if (!matchedUiMarker) {
+      signals.hasExplicitBackendMarker = true;
+    }
   }
-  if (!signals.hasBackendHint && BACKEND_MARKERS.some((m) => existsSync(join(dir, m)))) {
+  if (existsSync(join(dir, 'go.mod'))) {
     signals.hasBackendHint = true;
+    signals.hasExplicitBackendMarker = true;
+    addDetectedLanguage(signals, 'go');
   }
-  if (!signals.hasUiHint && UI_CONFIG_MARKERS.some((m) => existsSync(join(dir, m)))) {
+  if (existsSync(join(dir, 'pyproject.toml')) || existsSync(join(dir, 'requirements.txt'))) {
+    signals.hasBackendHint = true;
+    signals.hasExplicitBackendMarker = true;
+    addDetectedLanguage(signals, 'python');
+  }
+  if (existsSync(join(dir, 'Cargo.toml'))) {
+    signals.hasBackendHint = true;
+    signals.hasExplicitBackendMarker = true;
+    addDetectedLanguage(signals, 'rust');
+  }
+  if (existsSync(join(dir, 'composer.json'))) {
+    signals.hasBackendHint = true;
+    signals.hasExplicitBackendMarker = true;
+    addDetectedLanguage(signals, 'php');
+  }
+  if (existsSync(join(dir, 'Gemfile'))) {
+    signals.hasBackendHint = true;
+    signals.hasExplicitBackendMarker = true;
+    addDetectedLanguage(signals, 'ruby');
+  }
+  if (existsSync(join(dir, 'pom.xml')) || existsSync(join(dir, 'build.gradle')) || existsSync(join(dir, 'build.gradle.kts'))) {
+    signals.hasBackendHint = true;
+    signals.hasExplicitBackendMarker = true;
+    addDetectedLanguage(signals, 'java');
+  }
+  try {
+    const dirEntries = readdirSync(dir);
+    if (dirEntries.some((name) => /\.(?:csproj|sln)$/i.test(name))) {
+      signals.hasBackendHint = true;
+      signals.hasExplicitBackendMarker = true;
+      addDetectedLanguage(signals, 'csharp');
+    }
+  } catch {
+    // Ignore unreadable directory.
+  }
+  if (!signals.hasExplicitBackendMarker && BACKEND_MARKERS.some((m) => existsSync(join(dir, m)))) {
+    signals.hasBackendHint = true;
+    signals.hasExplicitBackendMarker = true;
+  }
+  if (matchedUiMarker) {
     signals.hasUiHint = true;
     signals.hasJsTs = true;
+    addDetectedLanguage(signals, 'ts_js');
+    if (!signals.uiFramework && matchedUiMarker.framework) {
+      signals.uiFramework = matchedUiMarker.framework;
+    }
   }
   if (!signals.hasOpenApi && OPENAPI_MARKERS.some((m) => existsSync(join(dir, m)))) {
     signals.hasOpenApi = true;
@@ -216,49 +164,50 @@ function probeDirForStack(dir: string, signals: WorkspaceStackSignals): void {
  * Strictly O(1) directory probes — never walks the entire repository.
  */
 export function detectWorkspaceStack(workspaceRoot: string): WorkspaceStackSignals {
-  const signals: WorkspaceStackSignals = {
+  const state: StackProbeState = {
+    profile: 'unknown',
     hasJsTs: false,
     hasUiHint: false,
     hasBackendHint: false,
     hasOpenApi: false,
+    detectedLanguages: [],
+    hasExplicitBackendMarker: false,
   };
 
-  probeDirForStack(workspaceRoot, signals);
+  probeDirForStack(workspaceRoot, state);
 
   for (const sub of MONOREPO_SUBDIRS) {
     const subPath = join(workspaceRoot, sub);
     if (!existsSync(subPath)) continue;
-    probeDirForStack(subPath, signals);
+    probeDirForStack(subPath, state);
     try {
       const entries = readdirSync(subPath, { withFileTypes: true }).slice(0, 24);
       for (const entry of entries) {
         if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
-        probeDirForStack(join(subPath, entry.name), signals);
+        probeDirForStack(join(subPath, entry.name), state);
       }
     } catch {
       // Ignore unreadable directories.
     }
   }
 
-  return signals;
-}
+  const profile: WorkspaceProfile = state.hasUiHint && state.hasExplicitBackendMarker
+    ? 'fullstack'
+    : state.hasUiHint
+      ? 'frontend_only'
+      : state.hasExplicitBackendMarker || state.hasJsTs
+        ? 'backend_only'
+        : 'unknown';
 
-export function standaloneInstallCommand(
-  install: EngineInstallCommands,
-  platform: NodeJS.Platform = process.platform,
-): string {
-  return platform === 'win32' ? install.windows_script : install.unix_script;
-}
-
-export function primaryInstallCommand(
-  install: EngineInstallCommands,
-  platform: NodeJS.Platform = process.platform,
-): string {
-  const standalone = standaloneInstallCommand(install, platform);
-  if (platform === 'win32') {
-    return install.init ? `${standalone}; ${install.init}` : standalone;
-  }
-  return install.init ? `${standalone} && ${install.init}` : standalone;
+  return {
+    profile,
+    hasJsTs: state.hasJsTs,
+    hasUiHint: state.hasUiHint,
+    hasBackendHint: state.hasBackendHint,
+    hasOpenApi: state.hasOpenApi,
+    detectedLanguages: state.detectedLanguages,
+    ...(state.uiFramework ? { uiFramework: state.uiFramework } : {}),
+  };
 }
 
 function getEnginePreference(config: VerificationConfig | undefined, engine: EcosystemEngineId) {
@@ -333,6 +282,22 @@ function computeRelevance(
   };
 }
 
+function hasIndexInAncestorRepoRoot(workspaceRoot: string, indexRelPath: string): boolean {
+  let current = workspaceRoot;
+  for (let i = 0; i < 8; i += 1) {
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+    if (existsSync(join(current, indexRelPath))) {
+      return true;
+    }
+    if (existsSync(join(current, '.git'))) {
+      break;
+    }
+  }
+  return false;
+}
+
 export function inspectEngineReadiness(options: {
   workspaceRoot: string;
   config?: VerificationConfig;
@@ -365,7 +330,8 @@ export function inspectEngineReadiness(options: {
     const configuredCmd = pref && 'command' in pref ? pref.command : undefined;
     const resolved = resolveAdapterCommand(configuredCmd, spec.binary_candidates, workspaceRoot, runtime);
     const indexPresent = spec.index_rel_path
-      ? existsSync(join(workspaceRoot, spec.index_rel_path))
+      ? existsSync(join(workspaceRoot, spec.index_rel_path)) ||
+        (spec.engine === 'septum' && hasIndexInAncestorRepoRoot(workspaceRoot, spec.index_rel_path))
       : undefined;
 
     if (!resolved) {

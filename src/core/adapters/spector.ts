@@ -1,4 +1,4 @@
-import { AdapterInputError } from '../adapter-error';
+import { AdapterInputError } from '../foundation/adapter-error';
 import {
   UNMAPPED_UI_ROUTE_PLACEHOLDER,
   type DriftFinding,
@@ -170,6 +170,15 @@ export function validateSpectorEvidenceTarget(
     }
     if (isBracketRouteTemplate(evidence.route)) {
       throw new AdapterInputError('Provide the concrete Chrome URL in route and the ui_plan template in planned_route.');
+    }
+    if (spectorBaseUrl) {
+      const observed = httpRouteUrl(evidence.route);
+      const base = httpRouteUrl(spectorBaseUrl);
+      if (observed && base && observed.origin !== base.origin) {
+        throw new AdapterInputError(
+          `Spector evidence route origin '${observed.origin}' does not match configured engines.spector.base_url origin '${base.origin}'.`,
+        );
+      }
     }
     return;
   }

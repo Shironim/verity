@@ -5,13 +5,13 @@ import { join, resolve } from 'node:path';
 import { stdin as input, stdout as output } from 'node:process';
 import * as readline from 'node:readline/promises';
 import packageMetadata from '../../../package.json';
-import { AdapterInputError } from '../../core/adapter-error';
+import { AdapterInputError } from '../../core/foundation/adapter-error';
 import {
   ENGINE_CATALOG,
   inspectEngineReadiness,
   type EngineReadinessEntry,
-} from '../../core/engine-readiness';
-import { initializeWorkspace, type AgentTarget, type InitResult } from '../../core/init';
+} from '../../core/readiness/engine-readiness';
+import { initializeWorkspace, type AgentTarget, type InitProfile, type InitResult } from '../../core/init';
 import {
   detectBinaryChannel,
   executeVerityUpdate,
@@ -23,6 +23,8 @@ export interface InitCliOptions {
   cwd?: string;
   agent?: AgentTarget;
   agents?: AgentTarget[];
+  profile?: InitProfile;
+  yes?: boolean;
   json?: boolean;
 }
 
@@ -219,6 +221,22 @@ export function formatInitSummary(cwd: string, result: InitResult): string {
       if (item.compatibility_warning) {
         lines.push(`${cyan}│${reset}             ${yellow}warning:${reset} ${item.compatibility_warning}`);
       }
+    }
+  }
+
+  if (result.profile) {
+    const integrityFlags = result.profile === 'backend-prod' || result.profile === 'fullstack-prod'
+      ? 'integrity.strict: true, flag_console_log: true'
+      : 'integrity.strict: true';
+    lines.push(
+      `${cyan}│${reset}`,
+      `${cyan}◇${reset}  ${bold}Production Profile:${reset} ${green}${result.profile}${reset} (${integrityFlags})`,
+    );
+    if (result.skippedExisting?.length) {
+      lines.push(`${cyan}│${reset}  ${yellow}Skipped existing (preserved):${reset} ${result.skippedExisting.join(', ')}`);
+    }
+    if (result.missingRecommendedTools?.length) {
+      lines.push(`${cyan}│${reset}  ${dim}Optional tools not installed (skipped safely): ${result.missingRecommendedTools.join(', ')}${reset}`);
     }
   }
 
@@ -456,7 +474,7 @@ export async function handleInitCliCommand(options: InitCliOptions = {}): Promis
   const cwd = resolve(options.cwd || process.cwd());
   const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.BUN_TEST);
   const isCI = Boolean(process.env.CI || process.env.CONTINUOUS_INTEGRATION);
-  const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY && !options.json && !isTest && !isCI);
+  const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY && !options.json && !options.yes && !isTest && !isCI);
 
   let agents = options.agents && options.agents.length > 0
     ? options.agents
@@ -468,7 +486,7 @@ export async function handleInitCliCommand(options: InitCliOptions = {}): Promis
     agents = await promptHarnessChoices(cwd);
   }
 
-  const result = await initializeWorkspace({ cwd, agents });
+  const result = await initializeWorkspace({ cwd, agents, profile: options.profile });
   if (interactive) {
     const changed = await promptAndProvisionEngines(cwd, result.engineReadiness, {
       agents: result.agents,

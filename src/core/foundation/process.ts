@@ -12,13 +12,29 @@ export function mergeProcessEnv(overrides?: Record<string, string>): Record<stri
   return env;
 }
 
+const COMMON_NON_SECRET_VALUES = new Set(['true', 'false', 'none', 'null', 'undefined', 'default', 'test', 'dev']);
+const SECRET_PATTERN_RULES: Array<[RegExp, string]> = [
+  [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1[REDACTED]'],
+  [/\b(sk-[A-Za-z0-9_-]{16,})\b/g, '[REDACTED]'],
+  [/\b(gh[pousr]_[A-Za-z0-9]{20,})\b/g, '[REDACTED]'],
+  [/([a-z][a-z0-9+.-]*:\/\/[^:\s/@]+:)[^@\s]+@/gi, '$1[REDACTED]@'],
+];
+
 export function redactKnownSecrets(value: string, environment: Record<string, string>): string {
   if (!value) return value;
   let redacted = value;
   for (const [name, secret] of Object.entries(environment)) {
-    if (secret.length >= 4 && SENSITIVE_ENV_KEY.test(name) && redacted.includes(secret)) {
+    if (
+      secret.length >= 6 &&
+      !COMMON_NON_SECRET_VALUES.has(secret.toLowerCase()) &&
+      SENSITIVE_ENV_KEY.test(name) &&
+      redacted.includes(secret)
+    ) {
       redacted = redacted.split(secret).join('[REDACTED]');
     }
+  }
+  for (const [pattern, replacement] of SECRET_PATTERN_RULES) {
+    redacted = redacted.replace(pattern, replacement);
   }
   return redacted;
 }

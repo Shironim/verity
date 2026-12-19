@@ -124,7 +124,7 @@ export function parseArgs(args: string[]): ParsedCliArgs {
       if (equalsIdx > 2) {
         key = arg.slice(2, equalsIdx);
         val = arg.slice(equalsIdx + 1);
-      } else if (BOOLEAN_FLAGS.has(key)) {
+      } else if (BOOLEAN_FLAGS.has(key) && !(key === 'engines' && (positional[0] === 'verify' || args[0] === 'verify'))) {
         val = true;
       } else {
         const next = args[i + 1];

@@ -52,7 +52,11 @@ export function formatSummaryRunResult(record: VerityRunRecord) {
   return {
     schema: record.schema,
     run_id: record.run_id,
+    base_sha: record.base_sha,
     candidate: record.candidate,
+    ...(record.tier ? { tier: record.tier } : {}),
+    ...(record.provenance ? { provenance: record.provenance } : {}),
+    ...(record.coverage_summary ? { coverage_summary: record.coverage_summary } : {}),
     diff_fingerprint: record.diff_fingerprint,
     changed_files_count: record.changed_files.length,
     failing_files: collectFailingFiles(record.gate.unwaived_blocking),
@@ -179,15 +183,36 @@ export function formatCompactRunResult(record: VerityRunRecord, verbosity: Verif
   };
 }
 
-export function formatPlanReport<T extends { layers: Array<{ metadata?: Record<string, unknown> }> }>(
+export function formatPlanReport<
+  T extends {
+    target_files?: string[];
+    engine_readiness?: Array<{ engine: string; status: string; relevant: boolean; recommended_action?: string }>;
+    layers: Array<{ metadata?: Record<string, unknown> }>;
+  },
+>(
   report: T,
   verbosity: VerifyVerbosity = 'compact',
 ): T {
   if (verbosity === 'full') return report;
   const maxConsumers = verbosity === 'summary' ? 10 : 20;
   const maxList = verbosity === 'summary' ? 5 : 20;
+  const maxTargetFiles = verbosity === 'summary' ? 15 : 30;
+  const extra: Record<string, unknown> = {};
+  if (Array.isArray(report.target_files) && report.target_files.length > maxTargetFiles) {
+    extra.target_files = report.target_files.slice(0, maxTargetFiles);
+    extra.target_files_total = report.target_files.length;
+  }
+  if (Array.isArray(report.engine_readiness)) {
+    extra.engine_readiness = report.engine_readiness.map((e) => ({
+      engine: e.engine,
+      status: e.status,
+      relevant: e.relevant,
+      ...(e.status !== 'ready' && e.recommended_action ? { recommended_action: e.recommended_action } : {}),
+    }));
+  }
   return {
     ...report,
+    ...extra,
     layers: report.layers.map((layer) => {
       if (!layer.metadata) return layer;
       const meta = { ...layer.metadata };

@@ -3,9 +3,9 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { parseDocument } from 'yaml';
-import { EMPTY_TREE_SHA, readGitFileAtCommit, readGitFileAtIndex, type GitDiffSnapshot } from '../git-diff';
-import type { VerificationConfig } from '../verification/types';
-import { isWithin, readBoundedWorkspaceFile } from '../workspace-files';
+import { EMPTY_TREE_SHA, readGitFileAtCommit, readGitFileAtIndex, type GitDiffSnapshot } from '../foundation/git-diff';
+import type { VerificationConfig } from '../foundation/types';
+import { isWithin, readBoundedWorkspaceFile } from '../foundation/workspace-files';
 import {
   extractJsonFromMcpText,
   resolveAdapterCommand,
@@ -394,9 +394,11 @@ export const openapiAdapter: VerifierAdapter = {
           try {
             const parsed = extractJsonFromMcpText(checkRes.stdout) as Record<string, unknown>;
             const issues = Array.isArray(parsed.issues) ? (parsed.issues as Array<Record<string, unknown>>) : [];
+            let sawErrorIssue = false;
             for (const issue of issues) {
               const sev = String(issue.severity ?? 'error').toLowerCase();
               const isErr = sev === 'error';
+              if (isErr) sawErrorIssue = true;
               findings.push({
                 id: `openapi:diag:${specRel}:${String(issue.code ?? 'ISSUE')}:${String(issue.line ?? 0)}`,
                 engine: 'openapi',
@@ -406,6 +408,18 @@ export const openapiAdapter: VerifierAdapter = {
                 file: specRel,
                 ...(typeof issue.line === 'number' ? { line: issue.line } : {}),
                 detail: `${String(issue.code ?? 'DIAGNOSTIC')}: ${String(issue.message ?? '')}`,
+              });
+            }
+            if (checkRes.exit_code !== 0 && !sawErrorIssue) {
+              sawInfraUnknown = true;
+              findings.push({
+                id: `openapi:exit:${specRel}`,
+                engine: 'openapi',
+                severity: 'warning',
+                code: 'ENGINE_EXECUTION_FAILED',
+                title: `openapi-mcp check exited with code ${checkRes.exit_code} for ${specRel}`,
+                file: specRel,
+                detail: 'Non-zero exit code returned without an error-severity issue in JSON output.',
               });
             }
           } catch {
@@ -446,7 +460,11 @@ export const openapiAdapter: VerifierAdapter = {
         const materializedBase = await materializeRefScopedSpecs({
           entryRelPaths: baseSpecRels,
           targetDir: baseCopyRoot,
-          readFileBytes: (rel) => readGitFileAtCommit(diff.repo_root, diff.base_sha, toRepoRel(rel), MAX_SPEC_COPY_BYTES),
+          readFileBytes: async (rel) => {
+            const wsPrefixed = await readGitFileAtCommit(diff.repo_root, diff.base_sha, toRepoRel(rel), MAX_SPEC_COPY_BYTES);
+            if (wsPrefixed !== null || diff.workspace_root === diff.repo_root) return wsPrefixed;
+            return readGitFileAtCommit(diff.repo_root, diff.base_sha, posix.normalize(rel.replace(/\\/g, '/')), MAX_SPEC_COPY_BYTES);
+          },
         });
 
         for (const specRel of specsToDiff) {

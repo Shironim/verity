@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { LayerResult } from '../../src/core/adapters';
-import { correlateCrossEngineDrift, selectRepresentativeRoutes } from '../../src/core/correlator';
-import type { GitDiffSnapshot } from '../../src/core/git-diff';
+import { correlateCrossEngineDrift, selectRepresentativeRoutes } from '../../src/core/verification/correlator';
+import type { GitDiffSnapshot } from '../../src/core/foundation/git-diff';
 
 function makeDiff(changedPaths: string[], uiFiles: string[] = []): GitDiffSnapshot {
   return {
@@ -296,4 +296,81 @@ test('correlator preserves service identity across origins and flags ambiguous c
   ]);
   expect(proxied.findings[0]?.severity).toBe('blocking');
   expect(proxied.findings[0]?.file).toBe('src/proxyClient.ts');
+});
+
+test('correlator avoids false positives on prefixed healthcheck paths and enriches remediation with spec file', () => {
+  const baseLayer = { status: 'PASS' as const, duration_ms: 0, findings: [], limitations: [] };
+  const diff = makeDiff(['api/openapi.yml']);
+
+  const result = correlateCrossEngineDrift(diff, [
+    {
+      ...baseLayer,
+      engine: 'openapi',
+      metadata: {
+        endpoint_changes: [
+          {
+            method: 'GET',
+            path: '/health',
+            change_code: 'RESPONSE_PROPERTY_REMOVED',
+            breaking: true,
+            detail: 'uptime removed',
+            spec_file: 'api/openapi.yml',
+          },
+          {
+            method: 'POST',
+            path: '/orders/',
+            change_code: 'REQUEST_BODY_CHANGED',
+            breaking: true,
+            detail: 'currency required',
+            spec_file: 'api/openapi.yml',
+          },
+        ],
+      },
+    },
+    {
+      ...baseLayer,
+      engine: 'strata',
+      metadata: {
+        flows: [
+          { file: 'src/nestedHealth.ts', method: 'GET', url: '/api/v1/health' },
+          { file: 'src/ordersClient.ts', method: 'POST', url: '/api/orders' },
+        ],
+      },
+    },
+  ]);
+
+  const drift = result.findings.filter((f) => f.code === 'FE_BE_CONTRACT_DRIFT');
+  expect(drift.map((d) => d.file)).toEqual(['src/ordersClient.ts']);
+  expect(drift[0]?.remediation).toContain("in 'api/openapi.yml'");
+});
+
+test('correlator does not let an ambiguous external-origin warning suppress a blocking relative call in the same file', () => {
+  const baseLayer = { status: 'PASS' as const, duration_ms: 0, findings: [], limitations: [] };
+  const diff = makeDiff(['openapi.yaml']);
+
+  const result = correlateCrossEngineDrift(diff, [
+    {
+      ...baseLayer,
+      engine: 'openapi',
+      metadata: {
+        endpoint_changes: [
+          { method: 'GET', path: '/api/users', change_code: 'RESPONSE_PROPERTY_REMOVED', breaking: true, detail: 'removed' },
+        ],
+      },
+    },
+    {
+      ...baseLayer,
+      engine: 'strata',
+      metadata: {
+        flows: [
+          { file: 'src/usersClient.ts', method: 'GET', url: 'https://external.example/api/users' },
+          { file: 'src/usersClient.ts', method: 'GET', url: '/api/users' },
+        ],
+      },
+    },
+  ]);
+
+  const drift = result.findings.filter((f) => f.code === 'FE_BE_CONTRACT_DRIFT');
+  expect(drift.some((f) => f.severity === 'warning')).toBe(true);
+  expect(drift.some((f) => f.severity === 'blocking')).toBe(true);
 });

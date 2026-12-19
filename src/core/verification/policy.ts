@@ -1,6 +1,13 @@
 import type { DriftFinding, EngineId, LayerResult, UiVerificationTarget } from '../adapters/types';
-import type { EngineReadinessEntry } from '../engine-readiness';
-import { globToRegExp, matchesAutoWaiver, type AutoWaiverRule, type MatchedInvariant } from '../invariants';
+import type { EngineReadinessEntry } from '../readiness/engine-readiness';
+import {
+  globToRegExp,
+  isAutoWaiverExpired,
+  matchesAutoWaiver,
+  matchesAutoWaiverShape,
+  type AutoWaiverRule,
+  type MatchedInvariant,
+} from '../foundation/invariants';
 
 export interface WaiverRecord {
   id: string;
@@ -9,6 +16,8 @@ export interface WaiverRecord {
   reason: string;
   reviewer: string;
   created_at: string;
+  source?: 'explicit' | 'auto_waiver';
+  expires_at?: string;
 }
 
 export interface StackedGateInput {
@@ -119,6 +128,8 @@ export function evaluateStackedGate(input: StackedGateInput): StackedGateResult 
   }
 
   const autoWaiverRules = input.auto_waivers ?? [];
+  const expiredWaiverWarnings = new Map<string, DriftFinding>();
+  const now = new Date();
   const resolveWaiverForTarget = (target: {
     id: string;
     engine?: string;
@@ -127,17 +138,34 @@ export function evaluateStackedGate(input: StackedGateInput): StackedGateResult 
     file?: string;
   }): WaiverRecord | undefined => {
     const explicit = activeWaiversByFinding.get(target.id);
-    if (explicit) return explicit;
+    if (explicit) return { ...explicit, source: explicit.source ?? 'explicit' };
     for (const rule of autoWaiverRules) {
-      if (matchesAutoWaiver(rule, target, changedPaths)) {
+      if (matchesAutoWaiver(rule, target, changedPaths, now)) {
         return {
           id: `auto-waiver:${rule.id}`,
           finding_id: target.id,
           diff_fingerprint: input.diff_fingerprint,
           reason: rule.reason,
           reviewer: 'invariants.yml:auto_waivers',
-          created_at: new Date().toISOString(),
+          created_at: now.toISOString(),
+          source: 'auto_waiver',
+          ...(rule.expires_at ? { expires_at: rule.expires_at } : {}),
         };
+      }
+      if (isAutoWaiverExpired(rule, now) && matchesAutoWaiverShape(rule, target, changedPaths)) {
+        const warnKey = `${rule.id}:${target.id}`;
+        if (!expiredWaiverWarnings.has(warnKey)) {
+          expiredWaiverWarnings.set(warnKey, {
+            id: `waiver:expired:${rule.id}:${target.id}`,
+            engine: 'invariants',
+            severity: 'warning',
+            code: 'WAIVER_APPLIED',
+            title: `Auto-waiver '${rule.id}' expired on ${rule.expires_at} and was not applied`,
+            file: target.file,
+            detail: `Auto-waiver rule '${rule.id}' matched '${target.id}' but expired on ${rule.expires_at}.`,
+            remediation: `Fix the underlying finding '${target.id}' or renew 'auto_waivers[${rule.id}].expires_at' with justification.`,
+          });
+        }
       }
     }
     return undefined;
@@ -165,10 +193,14 @@ export function evaluateStackedGate(input: StackedGateInput): StackedGateResult 
       warnings.push(finding);
     }
   }
+  for (const expiredWarning of expiredWaiverWarnings.values()) {
+    warnings.push(expiredWarning);
+  }
 
   const failedEngines: EngineId[] = [];
   const unknownEngines: EngineId[] = [];
   const skippedEngines: EngineId[] = [];
+  const explicitlyWaivedUnknownEngines = new Set<EngineId>();
 
   for (const layer of input.layers) {
     if (layer.status === 'SKIPPED') {
@@ -187,6 +219,12 @@ export function evaluateStackedGate(input: StackedGateInput): StackedGateResult 
       const allFindingsWaived =
         layer.findings.length > 0 && matchedFindingWaivers.every((item) => Boolean(item.waiver));
       if (engineUnknownWaiver || allFindingsWaived) {
+        const isAllowedUnknownWaiver =
+          (engineUnknownWaiver && engineUnknownWaiver.source !== 'auto_waiver') ||
+          allFindingsWaived;
+        if (isAllowedUnknownWaiver) {
+          explicitlyWaivedUnknownEngines.add(layer.engine);
+        }
         for (const item of matchedFindingWaivers) {
           if (item.waiver) {
             recordWaived(item.finding, item.waiver);
@@ -251,12 +289,11 @@ export function evaluateStackedGate(input: StackedGateInput): StackedGateResult 
 
   // Detect zero-engine runs on non-empty diffs when at least one engine is relevant (or readiness wasn't supplied),
   // while treating pure non-code/docs/config/asset diffs with zero relevant engines as PASS (not_applicable_to_diff).
-  const waivedUnknownEngines = new Set(
-    input.layers
-      .filter((layer) => layer.status === 'UNKNOWN' && !unknownEngines.includes(layer.engine))
-      .map((layer) => layer.engine),
-  );
+  // Auto-waived UNKNOWN layers must NOT satisfy ranActiveEngine; only explicit manual waivers may.
   const ranActiveEngine = input.layers.some((layer) => {
+    if (layer.engine === 'integrity') {
+      return false;
+    }
     if (layer.engine === 'spector') {
       return layer.status === 'PASS' || layer.status === 'FAIL';
     }
@@ -264,7 +301,7 @@ export function evaluateStackedGate(input: StackedGateInput): StackedGateResult 
       layer.status === 'PASS' ||
       layer.status === 'WARN' ||
       layer.status === 'FAIL' ||
-      waivedUnknownEngines.has(layer.engine)
+      explicitlyWaivedUnknownEngines.has(layer.engine)
     );
   });
   const hasRelevantEngine =

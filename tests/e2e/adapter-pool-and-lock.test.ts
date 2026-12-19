@@ -15,7 +15,7 @@ import {
   createDefaultAdapterRuntime,
   getPooledMcpSessionCount,
 } from '../../src/core/adapters/mcp-stdio-client';
-import { withEngineLock } from '../../src/core/lock';
+import { withEngineLock } from '../../src/core/foundation/lock';
 
 const tempDirs: string[] = [];
 
@@ -379,6 +379,93 @@ describe('P1: Pooled in-process bridge lifecycle', () => {
     }
     expect(createCounter.count).toBe(1);
     expect(getInProcessSessionCount()).toBe(1);
+  });
+
+  test('evicts pooled in-process session when underlying .septum/septum.db is replaced on disk', async () => {
+    const dir = createTempDir();
+    const dbDir = join(dir, '.septum');
+    const dbPath = join(dbDir, 'septum.db');
+    mkdirSync(dbDir, { recursive: true });
+    writeFileSync(dbPath, 'db-v1');
+
+    const createCounter = { count: 0 };
+    const closeCounter = { count: 0 };
+    const loadModuleFn = makeMockModule({ createCounter, closeCounter });
+
+    const r1 = await runSeptumInProcessSession(dir, { timeoutMs: 5_000, loadModuleFn }, async (s) => {
+      return (await s.callTool('ping', {})).text;
+    });
+    expect(r1.handled && r1.value).toBe('1');
+    expect(createCounter.count).toBe(1);
+
+    // Simulate CLI re-init replacing the DB file with a new inode/mtime
+    rmSync(dbPath);
+    writeFileSync(dbPath, 'db-v2-reinitialized');
+    const future = new Date(Date.now() + 5_000);
+    utimesSync(dbPath, future, future);
+
+    const r2 = await runSeptumInProcessSession(dir, { timeoutMs: 5_000, loadModuleFn }, async (s) => {
+      return (await s.callTool('ping', {})).text;
+    });
+    expect(r2.handled && r2.value).toBe('2');
+    expect(createCounter.count).toBe(2);
+    expect(closeCounter.count).toBe(1);
+  });
+
+  test('isolates engine manager lifecycle per workspace so DB replacement in repo A does not close repo B', async () => {
+    const dirA = createTempDir('verity-inproc-a-');
+    const dirB = createTempDir('verity-inproc-b-');
+    const dbDirA = join(dirA, '.septum');
+    const dbPathA = join(dbDirA, 'septum.db');
+    mkdirSync(dbDirA, { recursive: true });
+    writeFileSync(dbPathA, 'db-a-v1');
+
+    const closedManagers: number[] = [];
+    let nextManagerId = 0;
+    const loadModuleFn = async () => ({
+      AnalysisSupervisor: class {
+        async close() {}
+      },
+      WorkspaceManager: class {
+        readonly id = ++nextManagerId;
+        closed = false;
+        async close() {
+          this.closed = true;
+          closedManagers.push(this.id);
+        }
+      },
+      createMcpServer: (mgr: { id: number; closed: boolean }) => {
+        const server = new Server({ name: 'mock-isolated', version: '1.0.0' }, { capabilities: { tools: {} } });
+        server.setRequestHandler(ListToolsRequestSchema, async () => ({
+          tools: [{ name: 'ping', description: 'mock', inputSchema: { type: 'object' } }],
+        }));
+        server.setRequestHandler(CallToolRequestSchema, async () => ({
+          content: [{ type: 'text', text: `${mgr.id}:${mgr.closed}` }],
+        }));
+        return server;
+      },
+    });
+
+    const a1 = await runSeptumInProcessSession(dirA, { timeoutMs: 5_000, loadModuleFn }, async (s) => (await s.callTool('ping', {})).text);
+    const b1 = await runSeptumInProcessSession(dirB, { timeoutMs: 5_000, loadModuleFn }, async (s) => (await s.callTool('ping', {})).text);
+    expect(a1.handled && a1.value).toBe('1:false');
+    expect(b1.handled && b1.value).toBe('2:false');
+    expect(closedManagers).toEqual([]);
+
+    // Replace repo A's DB file with a new inode/mtime
+    rmSync(dbPathA);
+    writeFileSync(dbPathA, 'db-a-v2');
+    const future = new Date(Date.now() + 5_000);
+    utimesSync(dbPathA, future, future);
+
+    const a2 = await runSeptumInProcessSession(dirA, { timeoutMs: 5_000, loadModuleFn }, async (s) => (await s.callTool('ping', {})).text);
+    const b2 = await runSeptumInProcessSession(dirB, { timeoutMs: 5_000, loadModuleFn }, async (s) => (await s.callTool('ping', {})).text);
+    expect(a2.handled && a2.value).toBe('3:false');
+    expect(b2.handled && b2.value).toBe('2:false');
+    expect(closedManagers).toEqual([1]);
+
+    await closeInProcessBridges();
+    expect(closedManagers.sort()).toEqual([1, 2, 3]);
   });
 });
 

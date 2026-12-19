@@ -6,8 +6,8 @@ import {
   type LayerResult,
   type OutboundFlowRef,
   type UiVerificationTarget,
-} from './adapters/types';
-import type { GitDiffSnapshot } from './git-diff';
+} from '../adapters/types';
+import type { GitDiffSnapshot } from '../foundation/git-diff';
 
 export interface CorrelationOutput {
   findings: DriftFinding[];
@@ -78,12 +78,17 @@ function segmentsMatchEndpoint(
   if (flowMethod && epMethod && flowMethod !== epMethod) {
     return false;
   }
-  if (epSegs[0] === '/') return flowSegs.length === 1 && flowSegs[0] === '/';
+  if (epSegs[0] === '/') {
+    if (epMethod && flowMethod !== epMethod) return false;
+    return flowSegs.length === 1 && flowSegs[0] === '/';
+  }
   if (flowSegs[0] === '/' || epSegs.length === 0 || flowSegs.length < epSegs.length) return false;
 
-  // Match exact path or base-prefixed path (e.g. /api/v1 + /orders/:param).
-  // Require either exact match or known API/version base prefix when endpoint is single-segment to avoid false positives like /users/1/orders matching /orders.
   const offset = flowSegs.length - epSegs.length;
+  if (epSegs.length === 1 && /^(?:health|healthz|readyz|ping)$/i.test(epSegs[0]!)) {
+    if (offset !== 0) return false;
+    if (epMethod && flowMethod !== epMethod) return false;
+  }
   const suffixMatches = epSegs.every((seg, idx) => seg === ':param' || flowSegs[offset + idx] === seg);
   if (!suffixMatches) return false;
   if (offset === 0) return true;
@@ -252,7 +257,8 @@ export function correlateCrossEngineDrift(
           }
         }
 
-        const key = `${item.file}::${ep.method}::${ep.path}`;
+        const originKey = item.origin ?? (ambiguousOrigin ? 'ambiguous' : 'relative');
+        const key = `${item.file}::${originKey}::${ep.method}::${ep.path}`;
         if (seenFeDrift.has(key)) continue;
         seenFeDrift.add(key);
 
@@ -272,8 +278,8 @@ export function correlateCrossEngineDrift(
               ? `OpenAPI breaking change (${ep.change_code}: ${ep.detail}) matches path of '${item.flow.url}' in '${item.file}', but origin '${item.origin}' cannot be confirmed because the OpenAPI spec declares no servers/service_origins.`
               : `OpenAPI breaking change (${ep.change_code}: ${ep.detail}) affects outbound call '${item.flow.url}' in '${item.file}', which was not updated in this diff.`,
             remediation: ambiguousOrigin
-              ? `Confirm whether '${item.file}' targets this API or an external service; declare \`servers\` in the OpenAPI spec or \`engines.openapi.service_origins\` in .verity/config.json.`
-              : `Update '${item.file}' (and its request/response types) to match the new ${ep.method} ${ep.path} contract.`,
+              ? `Confirm whether '${item.file}' targets this API or an external service; declare \`servers\` in the OpenAPI spec (${relatedSpecs[0] ?? 'openapi'}) or \`engines.openapi.service_origins\` in .verity/config.json.`
+              : `Update '${item.file}' (and its request/response types) to match the updated ${ep.method} ${ep.path} contract${relatedSpecs[0] ? ` in '${relatedSpecs[0]}'` : ''}.`,
           });
         }
       }

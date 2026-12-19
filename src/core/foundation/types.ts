@@ -1,4 +1,4 @@
-import type { AssessmentFailure, AssessmentReasonCode } from '../results';
+import type { AssessmentFailure, AssessmentReasonCode } from './results';
 
 export type VerificationStatus = 'PASS' | 'FAIL' | 'UNKNOWN';
 export type JUnitCaseStatus = 'PASSED' | 'FAILED' | 'SKIPPED';
@@ -14,6 +14,7 @@ export interface JUnitSuiteError {
   message: string;
 }
 
+export type VerificationTier = 'fast' | 'full';
 export type CommandCheckKind = 'syntax' | 'lint' | 'typecheck' | 'test' | 'build' | 'integration' | 'security' | 'custom';
 
 export interface RunnerConfig {
@@ -31,6 +32,7 @@ export interface CommandCheckConfig extends RunnerConfig {
   kind: CommandCheckKind;
   required: boolean;
   inputs: string[];
+  tier?: VerificationTier;
 }
 
 export interface EnginePreferenceConfig {
@@ -43,10 +45,22 @@ export interface OpenApiEngineConfig extends EnginePreferenceConfig {
   service_origins?: string[];
 }
 
+export type IntegrityRuleSeverity = 'off' | 'warning' | 'blocking';
+
+export interface IntegrityConfig {
+  enabled?: boolean;
+  strict?: boolean;
+  ignore_paths?: string[];
+  require_test_delta?: boolean;
+  flag_console_log?: boolean;
+  rules?: Partial<Record<AssessmentReasonCode, IntegrityRuleSeverity>>;
+}
+
 export interface VerificationConfig {
   runner?: RunnerConfig;
   checks: CommandCheckConfig[];
   check_concurrency?: number;
+  integrity?: IntegrityConfig;
   engines?: {
     septum?: EnginePreferenceConfig;
     strata?: EnginePreferenceConfig;
@@ -75,5 +89,9 @@ export interface CommandCheckEvidence {
   stderr?: string;
   stdout_truncated?: boolean;
   stderr_truncated?: boolean;
+  queue_wait_ms?: number;
+  cached?: boolean;
+  cache_key?: string;
+  cached_from_at?: string;
   failure?: AssessmentFailure;
 }

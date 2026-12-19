@@ -1,7 +1,8 @@
 import { runSeptumInProcessSession } from './in-process-bridge';
-import { withEngineLock } from '../lock';
-import type { GitDiffSnapshot } from '../git-diff';
-import type { VerificationConfig } from '../verification/types';
+import { withEngineLock } from '../foundation/lock';
+import { VerityTelemetry } from '../telemetry/telemetry';
+import type { GitDiffSnapshot } from '../foundation/git-diff';
+import type { VerificationConfig } from '../foundation/types';
 import {
   extractJsonFromMcpText,
   hasFileUnder,
@@ -63,7 +64,12 @@ export const septumAdapter: VerifierAdapter = {
 
   shouldRun(diff: GitDiffSnapshot, config?: VerificationConfig): boolean {
     if (config?.engines?.septum?.enabled === false) return false;
-    if (!hasFileUnder(diff.workspace_root, '.septum/septum.db')) return false;
+    if (
+      !hasFileUnder(diff.workspace_root, '.septum/septum.db') &&
+      !hasFileUnder(diff.repo_root, '.septum/septum.db')
+    ) {
+      return false;
+    }
     return diff.buckets.backend_files.length > 0;
   },
 
@@ -80,10 +86,21 @@ export const septumAdapter: VerifierAdapter = {
       return await withEngineLock(diff.workspace_root, 'septum', async () => {
         const findings: DriftFinding[] = [];
         const consumers: ConsumerImpactRef[] = [];
-        const seenConsumers = new Set<string>();
+        const consumerIndexByPair = new Map<string, number>();
         const limitations: string[] = ['static_source_imports_only'];
 
-        const runSeptumAudit = async (session: import('./types').McpSession) => {
+        const runSeptumAudit = async (rawSession: import('./types').McpSession) => {
+            const traceId = VerityTelemetry.getActiveTraceId();
+            const session: import('./types').McpSession = traceId
+              ? {
+                  ...rawSession,
+                  callTool: (name, args) =>
+                    rawSession.callTool(
+                      name,
+                      args.trace_id === undefined ? { ...args, trace_id: traceId } : args
+                    ),
+                }
+              : rawSession;
             // Tier 1: O(1) authoritative boundary audit covering 100% of changed/workspace files.
             // Use 'staged' for index diffs, 'working_tree' for local edits, and 'all' for committed diffs or unborn repos.
             const scope =
@@ -262,10 +279,25 @@ export const septumAdapter: VerifierAdapter = {
         newViolations.forEach((v, idx) => findings.push(mapViolationToFinding(v, idx, 'blocking')));
         baselineViolations.slice(0, 10).forEach((v, idx) => findings.push(mapViolationToFinding(v, idx + 1000, 'info')));
 
+        const consumerKindPriority = (kind: string): number => {
+          if (kind === 'call' || kind === 'call_site') return 3;
+          if (kind === 'import') return 2;
+          return 1;
+        };
         const addConsumer = (ref: ConsumerImpactRef): void => {
-          const key = `${ref.source_file}::${ref.consumer_file}::${ref.kind}::${ref.symbol ?? ''}`;
-          if (seenConsumers.has(key)) return;
-          seenConsumers.add(key);
+          if (ref.consumer_file === ref.source_file) return;
+          const pairKey = `${ref.source_file}::${ref.consumer_file}`;
+          const existingIdx = consumerIndexByPair.get(pairKey);
+          if (existingIdx !== undefined) {
+            const existing = consumers[existingIdx]!;
+            const nextPrio = consumerKindPriority(ref.kind);
+            const curPrio = consumerKindPriority(existing.kind);
+            if (nextPrio > curPrio || (nextPrio === curPrio && !existing.symbol && ref.symbol)) {
+              consumers[existingIdx] = ref;
+            }
+            return;
+          }
+          consumerIndexByPair.set(pairKey, consumers.length);
           consumers.push(ref);
         };
 

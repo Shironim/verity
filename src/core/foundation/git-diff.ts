@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import { relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { AdapterInputError } from './adapter-error';
@@ -13,7 +13,40 @@ const MAX_HASHED_FILE_BYTES = 5 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 15_000;
 export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
+/**
+ * Fallback fingerprint for oversized (>5 MB) or unreadable working-tree files so in-place edits
+ * still invalidate diff_fingerprint instead of colliding on a constant 'unreadable' string.
+ */
+async function fallbackFileFingerprint(absPath: string, error: unknown): Promise<string> {
+  try {
+    const info = await lstat(absPath);
+    if (info.isFile()) {
+      return `oversize:${info.size}:${Math.trunc(info.mtimeMs)}:${Math.trunc(info.ctimeMs)}`;
+    }
+    if (info.isSymbolicLink()) {
+      return `symlink:${info.size}:${Math.trunc(info.mtimeMs)}:${Math.trunc(info.ctimeMs)}`;
+    }
+    return `special:${info.mode}:${Math.trunc(info.mtimeMs)}`;
+  } catch (statError) {
+    const code =
+      (statError as NodeJS.ErrnoException)?.code ??
+      (error as NodeJS.ErrnoException)?.code ??
+      'UNKNOWN';
+    return `unreadable:${code}`;
+  }
+}
+
 export type ChangedFileStatus = 'A' | 'M' | 'D' | 'R' | 'C' | 'T';
+export type GitDiffCandidateKind = 'working-tree' | 'staged' | 'commit';
+
+export function resolveCandidateKind(
+  snapshot: Pick<GitDiffSnapshot, 'candidate' | 'candidate_sha'>,
+): GitDiffCandidateKind | null {
+  if (snapshot.candidate === 'working-tree') return 'working-tree';
+  if (snapshot.candidate === 'staged') return 'staged';
+  if (snapshot.candidate_sha) return 'commit';
+  return null;
+}
 
 export interface ChangedFileEntry {
   path: string;
@@ -39,7 +72,8 @@ export interface GitDiffSnapshot {
   base_ref: string;
   base_sha: string;
   unborn_head?: boolean;
-  candidate: string;
+  candidate: GitDiffCandidateKind | (string & {});
+  candidate_kind?: GitDiffCandidateKind;
   candidate_sha: string | null;
   diff_fingerprint: string;
   content_fingerprint?: string;
@@ -50,9 +84,9 @@ export interface GitDiffSnapshot {
 const UI_EXT_RE = /\.(?:vue|svelte|astro|tsx|jsx|css|scss|sass|less|html)$/i;
 const JS_TS_EXT_RE = /\.(?:[cm]?[jt]sx?|vue|svelte|astro)$/i;
 const NON_JS_BACKEND_EXT_RE = /\.(?:go|py|php|rs|java|cs|rb|kt|scala|sql)$/i;
-const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__|spec|e2e)\/|\.(?:test|spec)\.[^./]+$/i;
+export const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__|spec|e2e)\/|(?:^|\/)test_[^/]+\.py$|[._](?:test|spec)\.[^./]+$|Tests?\.(?:php|java|cs)$/i;
 const OPENAPI_FILE_RE = /(?:^|\/)(?:openapi|swagger)(?:[-_.][^/]+)?\.(?:ya?ml|json)$/i;
-const CONFIG_FILE_RE = /(?:^|\/)(?:package\.json|tsconfig(?:\.[^/]+)?\.json|pnpm-workspace\.yaml|go\.mod|pyproject\.toml|composer\.json|Cargo\.toml)$/i;
+const CONFIG_FILE_RE = /(?:^|\/)(?:package\.json|tsconfig(?:\.[^/]+)?\.json|pnpm-workspace\.yaml|go\.mod|pyproject\.toml|composer\.json|Cargo\.toml|Gemfile|pom\.xml|build\.gradle(?:\.kts)?|[^/]+\.(?:csproj|sln))$/i;
 
 function validateRefName(ref: string, label: string): string {
   const trimmed = ref.trim();
@@ -73,7 +107,7 @@ function cleanGitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-async function runGit(cwd: string, args: string[], preserveIndexEnv = false): Promise<string> {
+export async function runGit(cwd: string, args: string[], preserveIndexEnv = false): Promise<string> {
   try {
     const result = await execFileAsync('git', ['--literal-pathspecs', ...args], {
       cwd,
@@ -97,7 +131,7 @@ async function runGitBuffer(cwd: string, args: string[], preserveIndexEnv = fals
     encoding: 'buffer',
     timeout: GIT_TIMEOUT_MS,
   });
-  return result.stdout as unknown as Buffer;
+  return Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout);
 }
 
 export async function getUnstagedDiffPaths(rootDir: string, paths: string[]): Promise<string[]> {
@@ -182,7 +216,7 @@ export function classifyChangedFiles(entries: ChangedFileEntry[]): DiffFileBucke
   return buckets;
 }
 
-function toWorkspaceRelative(repoRoot: string, workspaceRoot: string, repoRelPath: string): string | null {
+export function toWorkspaceRelative(repoRoot: string, workspaceRoot: string, repoRelPath: string): string | null {
   const abs = resolve(repoRoot, repoRelPath);
   if (!isWithin(workspaceRoot, abs)) return null;
   const rel = relative(workspaceRoot, abs).split(sep).join('/');
@@ -329,8 +363,10 @@ export async function collectGitDiff(
               hash: createHash('sha256').update(bytes).digest('hex'),
               lineCount: bytes.toString('utf8').split(/\r?\n/).length,
             };
-          } catch {
-            return { rel, hash: 'unreadable', lineCount: 0 };
+          } catch (error) {
+            const abs = resolve(workspaceRoot, rel);
+            const fallbackHash = await fallbackFileFingerprint(abs, error);
+            return { rel, hash: fallbackHash, lineCount: 0 };
           }
         }),
       );
@@ -375,8 +411,10 @@ export async function collectGitDiff(
             const abs = resolve(workspaceRoot, entry.path);
             const bytes = await readBoundedWorkspaceFile(abs, workspaceRoot, MAX_HASHED_FILE_BYTES);
             return { path: entry.path, hash: createHash('sha256').update(bytes).digest('hex') };
-          } catch {
-            return { path: entry.path, hash: 'unreadable' };
+          } catch (error) {
+            const abs = resolve(workspaceRoot, entry.path);
+            const fallbackHash = await fallbackFileFingerprint(abs, error);
+            return { path: entry.path, hash: fallbackHash };
           }
         }),
       );
@@ -387,7 +425,8 @@ export async function collectGitDiff(
   }
 
   const rawDiffHash = createHash('sha256').update(rawMeta).digest('hex');
-  const candidateLabel = isStaged ? 'staged' : (candidateSha ?? 'working-tree');
+  const candidateLabel: GitDiffCandidateKind | string = isStaged ? 'staged' : (candidateSha ?? 'working-tree');
+  const candidateKind: GitDiffCandidateKind = isStaged ? 'staged' : candidateSha ? 'commit' : 'working-tree';
   const contentFingerprint = (isWorkingTree || isStaged)
     ? createHash('sha256')
         .update(
@@ -416,6 +455,7 @@ export async function collectGitDiff(
     base_sha: baseSha,
     ...(unbornHead ? { unborn_head: true } : {}),
     candidate: candidateLabel,
+    candidate_kind: candidateKind,
     candidate_sha: candidateSha,
     diff_fingerprint: diffFingerprint,
     ...(contentFingerprint ? { content_fingerprint: contentFingerprint } : {}),
@@ -443,7 +483,7 @@ async function readGitBlob(
       maxBuffer: maxBytes,
       timeout: GIT_TIMEOUT_MS,
     });
-    return result.stdout as unknown as Buffer;
+    return Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout);
   } catch (error) {
     const err = error as { stderr?: Buffer | string; code?: string | number };
     const stderr = Buffer.isBuffer(err.stderr) ? err.stderr.toString('utf8') : String(err.stderr ?? '');

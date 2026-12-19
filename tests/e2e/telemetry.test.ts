@@ -139,9 +139,17 @@ describe('VerityTelemetry & Ecosystem Stats', () => {
         schema: 'verity.run.v2',
         run_id: 'run-1',
         created_at: new Date().toISOString(),
-        gate: { gate: 'ALLOW', verification: 'PASS' },
+        gate: {
+          gate: 'ALLOW',
+          verification: 'PASS',
+          waived_findings: [{ finding: { id: 'integrity:bypass:src/a.ts' }, waiver: { source: 'auto_waiver' } }],
+          warnings: [{ code: 'ENV_CONFIG_DRIFT' }],
+        },
         spector_evidence: [{ route: '/', status: 'PASS' }],
-        layers: [{ engine: 'spector', status: 'PASS', duration_ms: 120, findings: [] }],
+        layers: [
+          { engine: 'spector', status: 'PASS', duration_ms: 120, findings: [] },
+          { engine: 'checks', status: 'PASS', duration_ms: 30, findings: [], metadata: { checks: [{ id: 'unit', status: 'PASS' }] } },
+        ],
       }),
     );
     writeFileSync(
@@ -150,11 +158,16 @@ describe('VerityTelemetry & Ecosystem Stats', () => {
         schema: 'verity.run.v2',
         run_id: 'run-2',
         created_at: new Date().toISOString(),
-        gate: { gate: 'BLOCK', verification: 'FAIL' },
+        gate: {
+          gate: 'BLOCK',
+          verification: 'FAIL',
+          unwaived_blocking: [{ code: 'TYPE_OR_LINT_BYPASS_ADDED' }],
+        },
         spector_evidence: [],
         layers: [
           { engine: 'septum', status: 'FAIL', duration_ms: 50, findings: [] },
           { engine: 'spector', status: 'WARN', duration_ms: 0, findings: [] },
+          { engine: 'checks', status: 'FAIL', duration_ms: 40, findings: [], metadata: { checks: [{ id: 'unit', status: 'FAIL' }] } },
         ],
       }),
     );
@@ -165,7 +178,11 @@ describe('VerityTelemetry & Ecosystem Stats', () => {
       allowRuns: 1,
       blockRuns: 1,
       spectorRecordedRuns: 1,
-      engineFailureCounts: { septum: 1 },
+      engineFailureCounts: { septum: 1, checks: 1 },
+      topWaivedRules: [{ finding_id: 'integrity:bypass:src/a.ts', count: 1, sources: ['auto_waiver'] }],
+      topBlockingCodes: [{ code: 'TYPE_OR_LINT_BYPASS_ADDED', count: 1 }],
+      topWarningCodes: [{ code: 'ENV_CONFIG_DRIFT', count: 1 }],
+      flakyChecks: [{ id: 'unit', pass_count: 1, fail_count: 1 }],
     });
     const strata = summary.siblings.find((s) => s.server === 'strata')!;
     const spector = summary.siblings.find((s) => s.server === 'spector')!;

@@ -1,286 +1,53 @@
-import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync } from 'node:fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import {
+  calcPercentile,
+  computeWorkspaceIdentity,
+  formatVerityStatsText,
+  readJsonlLog,
+  resolveVerityLogPath,
+  summarizeSiblingLog,
+  type NorthStarMetricEntry,
+  type SiblingServerSummary,
+  type VerityDomainValue,
+  type VerityEcosystemSummary,
+  type VerityLogEvent,
+} from './sibling-reader';
 
-export type VerityDomainValue = string | number | boolean;
+export {
+  computeWorkspaceIdentity,
+  formatVerityStatsText,
+  resolveVerityLogPath,
+  type NorthStarMetricEntry,
+  type SiblingServerSummary,
+  type VerityDomainValue,
+  type VerityEcosystemSummary,
+  type VerityLogEvent,
+};
 
-export interface VerityLogEvent {
-  timestamp: string;
-  server: 'verity';
-  event: 'tool_call_completed' | 'tool_call_failed' | 'hook_evaluated';
-  tool: string;
-  action?: string;
-  duration_ms: number;
-  status: 'success' | 'error' | 'allow' | 'block' | 'warn';
-  workspace_name: string;
-  workspace_id: string;
-  metrics?: {
-    bytes_out?: number;
-    lines_out?: number;
-    estimated_tokens?: number;
-    response_bytes?: number;
-  };
-  bloat_alert?: boolean;
-  empty_result?: boolean;
-  domain?: Record<string, VerityDomainValue>;
-  error?: {
-    code?: string;
-    message: string;
-  };
-}
-
-export interface SiblingServerSummary {
-  server: 'strata' | 'septum' | 'spector' | 'openapi-mcp';
-  available: boolean;
-  logPath: string;
-  calls: number;
-  errors: number;
-  errorRatePercent: number;
-  p50DurationMs: number;
-  p95DurationMs: number;
-  bloatAlerts: number;
-  emptyResults: number;
-  totalBytesOut: number;
-  contextSavingsPercent: number | null;
-  domainSignals?: {
-    verifiedTierCalls?: number;
-    verifiedContextSavingsPercent?: number | null;
-    latestUnresolvedCount?: number;
-    latestUnclassifiedCount?: number;
-    breakingChangesCaught?: number;
-    truncatedByBudgetCount?: number;
-    defectsFoundTotal?: number;
-  };
-}
-
-export interface NorthStarMetricEntry {
-  server: 'strata' | 'septum' | 'openapi-mcp' | 'spector' | 'verity';
-  metric: string;
-  value: number | null;
-  unit: '%' | 'ms';
-  guardrail: string;
-}
-
-export interface VerityEcosystemSummary {
-  workspaceRoot: string;
-  logPath: string;
-  verityTools: {
-    totalCalls: number;
-    errorCount: number;
-    errorRatePercent: number;
-    p50DurationMs: number;
-    p95DurationMs: number;
-    totalBytesOut: number;
-    bloatAlertsCount: number;
-    toolBreakdown: Record<string, { calls: number; errors: number; p50DurationMs: number; p95DurationMs: number }>;
-  };
-  verityHooks: {
-    totalEvaluations: number;
-    preEditCount: number;
-    preEditMatchedCount: number;
-    verifyGateCount: number;
-    verifyGateAllowCount: number;
-    verifyGateBlockCount: number;
-    verifyGateWarnCount: number;
-    codeBreakdown: Record<string, number>;
-  };
-  verificationLedger: {
-    totalRuns: number;
-    allowRuns: number;
-    blockRuns: number;
-    spectorRecordedRuns: number;
-    waivedRuns: number;
-    blockedThenFixedCount: number;
-    engineFailureCounts: Record<string, number>;
-  };
-  siblings: SiblingServerSummary[];
-  northStar: NorthStarMetricEntry[];
-  recentErrors: Array<{
-    timestamp: string;
-    tool: string;
-    code?: string;
-    message: string;
-  }>;
-}
-
-export function computeWorkspaceIdentity(workspaceRoot: string = process.cwd()): {
-  workspace_name: string;
-  workspace_id: string;
-} {
-  let canonical = resolve(workspaceRoot);
-  try {
-    canonical = realpathSync(canonical);
-  } catch {
-    // Use resolved path when directory is not yet materialized on disk.
-  }
-  const digest = createHash('sha256').update(canonical).digest('hex').slice(0, 12);
-  return {
-    workspace_name: (basename(canonical) || 'workspace').slice(0, 64),
-    workspace_id: digest,
-  };
-}
-
-export function resolveVerityLogPath(workspaceRoot: string = process.cwd()): string {
-  const envPath = process.env.VERITY_LOG_PATH?.trim();
-  if (envPath) return envPath;
-  const localDir = join(workspaceRoot, '.verity');
-  if (existsSync(localDir)) {
-    return join(localDir, 'verity.log');
-  }
-  return join(homedir(), '.verity', 'verity.log');
-}
-
-function calcPercentile(values: number[], p: number): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const idx = Math.ceil((p / 100) * sorted.length) - 1;
-  return sorted[Math.max(0, Math.min(idx, sorted.length - 1))] ?? 0;
-}
-
-function readJsonlLog(logPath: string, limit = 500, cutoffMs: number | null = null): Array<Record<string, unknown>> {
-  const rawLines: string[] = [];
-  for (const candidate of [`${logPath}.1`, logPath]) {
-    if (!existsSync(candidate)) continue;
-    try {
-      const lines = readFileSync(candidate, 'utf8').split('\n').filter((l) => l.trim().length > 0);
-      rawLines.push(...lines);
-    } catch {
-      // Ignore unreadable rotated file slices.
-    }
-  }
-  if (rawLines.length === 0) return [];
-  const parsedEvents: Array<Record<string, unknown>> = [];
-  for (const line of rawLines.slice(-limit)) {
-    try {
-      const obj = JSON.parse(line);
-      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
-      if (cutoffMs !== null && typeof obj.timestamp === 'string') {
-        const ms = Date.parse(obj.timestamp);
-        if (Number.isFinite(ms) && ms < cutoffMs) continue;
-      }
-      parsedEvents.push(obj as Record<string, unknown>);
-    } catch {
-      // Skip malformed JSONL lines.
-    }
-  }
-  return parsedEvents;
-}
-
-function summarizeSiblingLog(
-  server: SiblingServerSummary['server'],
-  logPath: string,
-  options: { filterWorkspaceId?: string; fallbackWorkspaceIds?: string[]; cutoffMs: number | null; limit: number }
-): SiblingServerSummary {
-  const base: SiblingServerSummary = {
-    server,
-    available: existsSync(logPath) || existsSync(`${logPath}.1`),
-    logPath,
-    calls: 0,
-    errors: 0,
-    errorRatePercent: 0,
-    p50DurationMs: 0,
-    p95DurationMs: 0,
-    bloatAlerts: 0,
-    emptyResults: 0,
-    totalBytesOut: 0,
-    contextSavingsPercent: null,
-  };
-  if (!base.available) return base;
-
-  const allEvents = readJsonlLog(logPath, options.limit, options.cutoffMs).filter(
-    (ev) => ev.event === 'tool_call_completed' || ev.event === 'tool_call_failed'
-  );
-  let events = allEvents;
-  if (options.filterWorkspaceId) {
-    const exact = allEvents.filter(
-      (ev) => typeof ev.workspace_id !== 'string' || ev.workspace_id === options.filterWorkspaceId
-    );
-    if (exact.length > 0 || !options.fallbackWorkspaceIds?.length) {
-      events = exact;
-    } else {
-      const allowedFallbacks = new Set(options.fallbackWorkspaceIds);
-      events = allEvents.filter(
-        (ev) => typeof ev.workspace_id === 'string' && allowedFallbacks.has(ev.workspace_id)
-      );
-    }
-  }
-
-  if (events.length === 0) return base;
-
-  const durations: number[] = [];
-  let totalSourceBytes = 0;
-  let sourceOutputBytes = 0;
-  let verifiedSourceBytes = 0;
-  let verifiedOutputBytes = 0;
-  let verifiedTierCalls = 0;
-  let latestUnresolvedCount: number | undefined;
-  let latestUnclassifiedCount: number | undefined;
-  let breakingChangesCaught = 0;
-  let truncatedByBudgetCount = 0;
-  let defectsFoundTotal = 0;
-
-  for (const ev of events) {
-    base.calls++;
-    if (ev.status === 'error') base.errors++;
-    if (typeof ev.duration_ms === 'number' && Number.isFinite(ev.duration_ms)) {
-      durations.push(ev.duration_ms);
-    }
-    if (ev.bloat_alert === true) base.bloatAlerts++;
-    if (ev.empty_result === true || ev.outcome === 'not_found') base.emptyResults++;
-    const metrics = ev.metrics && typeof ev.metrics === 'object' ? (ev.metrics as Record<string, unknown>) : undefined;
-    const bytesOut = typeof metrics?.bytes_out === 'number' ? metrics.bytes_out : 0;
-    base.totalBytesOut += bytesOut;
-    if (typeof metrics?.source_bytes === 'number' && metrics.source_bytes > 0) {
-      totalSourceBytes += metrics.source_bytes;
-      sourceOutputBytes += bytesOut;
-    }
-    const domain = ev.domain && typeof ev.domain === 'object' ? (ev.domain as Record<string, unknown>) : undefined;
-    if (domain) {
-      if (domain.verification_tier === 'semantic' || domain.verification_tier === 'graph') {
-        verifiedTierCalls++;
-        if (typeof metrics?.source_bytes === 'number' && metrics.source_bytes > 0) {
-          verifiedSourceBytes += metrics.source_bytes;
-          verifiedOutputBytes += bytesOut;
-        }
-      }
-      if (typeof domain.unresolved_count === 'number') latestUnresolvedCount = domain.unresolved_count;
-      if (typeof domain.unclassified_count === 'number') latestUnclassifiedCount = domain.unclassified_count;
-      if (typeof domain.breaking_count === 'number') breakingChangesCaught += domain.breaking_count;
-      if (domain.truncated_by_budget === true) truncatedByBudgetCount++;
-      if (typeof domain.defects_found === 'number') defectsFoundTotal += domain.defects_found;
-    }
-  }
-
-  base.errorRatePercent = Math.round((base.errors / base.calls) * 1000) / 10;
-  base.p50DurationMs = calcPercentile(durations, 50);
-  base.p95DurationMs = calcPercentile(durations, 95);
-  base.contextSavingsPercent = totalSourceBytes > 0
-    ? Math.round(((totalSourceBytes - sourceOutputBytes) / totalSourceBytes) * 1000) / 10
-    : null;
-  const verifiedContextSavingsPercent = verifiedSourceBytes > 0
-    ? Math.round(((verifiedSourceBytes - verifiedOutputBytes) / verifiedSourceBytes) * 1000) / 10
-    : null;
-  const domainSignals: NonNullable<SiblingServerSummary['domainSignals']> = {
-    ...(verifiedTierCalls > 0 ? { verifiedTierCalls } : {}),
-    ...(verifiedContextSavingsPercent !== null ? { verifiedContextSavingsPercent } : {}),
-    ...(latestUnresolvedCount !== undefined ? { latestUnresolvedCount } : {}),
-    ...(latestUnclassifiedCount !== undefined ? { latestUnclassifiedCount } : {}),
-    ...(breakingChangesCaught > 0 ? { breakingChangesCaught } : {}),
-    ...(truncatedByBudgetCount > 0 ? { truncatedByBudgetCount } : {}),
-    ...(defectsFoundTotal > 0 ? { defectsFoundTotal } : {}),
-  };
-  if (Object.keys(domainSignals).length > 0) {
-    base.domainSignals = domainSignals;
-  }
-  return base;
+export function sanitizeErrorMessage(raw: string): string {
+  return raw
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]')
+    .replace(/([?&]?(?:api[_-]?key|token|secret|password|passwd|access[_-]?token|client[_-]?secret)\s*[:=]\s*)([^\s&'",;]+)/gi, '$1[REDACTED]')
+    .replace(/(:\/\/[^/\s:@]+:)[^/\s@]+(@)/g, '$1[REDACTED]$2');
 }
 
 export class VerityTelemetry {
+  private static readonly traceStorage = new AsyncLocalStorage<{ traceId: string }>();
   public static readonly MAX_LOG_SIZE_BYTES = 2 * 1024 * 1024;
   public static readonly MAX_EVENT_BYTES = 4096;
   public static readonly SLOW_EXECUTION_THRESHOLD_MS = 1500;
   public static readonly BLOAT_BYTE_THRESHOLD = 16 * 1024;
+
+  public static withTrace<T>(traceId: string, fn: () => T): T {
+    return this.traceStorage.run({ traceId }, fn);
+  }
+
+  public static getActiveTraceId(): string | undefined {
+    return this.traceStorage.getStore()?.traceId;
+  }
 
   private static appendLine(payload: VerityLogEvent, workspaceRoot: string): void {
     let line = JSON.stringify(payload);
@@ -305,9 +72,13 @@ export class VerityTelemetry {
       mkdirSync(logDir, { recursive: true, mode: 0o700 });
     }
     if (existsSync(logPath)) {
-      const st = statSync(logPath);
-      if (st.size + Buffer.byteLength(line, 'utf8') + 1 > this.MAX_LOG_SIZE_BYTES) {
-        renameSync(logPath, `${logPath}.1`);
+      try {
+        const st = statSync(logPath);
+        if (st.size + Buffer.byteLength(line, 'utf8') + 1 > this.MAX_LOG_SIZE_BYTES) {
+          renameSync(logPath, `${logPath}.1`);
+        }
+      } catch {
+        // Another writer may have rotated the file concurrently; fall through to append.
       }
     }
     appendFileSync(logPath, `${line}\n`, { encoding: 'utf8', mode: 0o600 });
@@ -382,11 +153,13 @@ export class VerityTelemetry {
         }
       }
 
+      const activeTraceId = this.getActiveTraceId();
       const payload: VerityLogEvent = {
         timestamp: new Date().toISOString(),
         server: 'verity',
         event: isError ? 'tool_call_failed' : 'tool_call_completed',
         tool: meta.tool.slice(0, 64),
+        ...(activeTraceId ? { trace_id: activeTraceId.slice(0, 64) } : {}),
         duration_ms: Math.max(0, Math.round(meta.durationMs)),
         status: isError ? 'error' : 'success',
         workspace_name: identity.workspace_name,
@@ -403,7 +176,9 @@ export class VerityTelemetry {
           ? {
               error: {
                 ...(derivedErrorCode ? { code: derivedErrorCode.slice(0, 64) } : {}),
-                message: (derivedErrorMessage ?? (combinedText.trim().split('\n')[0] || 'Tool error')).slice(0, 256),
+                message: sanitizeErrorMessage(
+                  derivedErrorMessage ?? (combinedText.trim().split('\n')[0] || 'Tool error')
+                ).slice(0, 256),
               },
             }
           : {}),
@@ -432,6 +207,7 @@ export class VerityTelemetry {
       if (meta.stagedOnly !== undefined) domain.staged_only = meta.stagedOnly;
       if (meta.matchedInvariants !== undefined) domain.matched_invariants = meta.matchedInvariants;
 
+      const activeTraceId = this.getActiveTraceId();
       this.appendLine(
         {
           timestamp: new Date().toISOString(),
@@ -439,6 +215,7 @@ export class VerityTelemetry {
           event: 'hook_evaluated',
           tool: `hook:${meta.subcommand}`,
           action: meta.mode.slice(0, 32),
+          ...(activeTraceId ? { trace_id: activeTraceId.slice(0, 64) } : {}),
           duration_ms: Math.max(0, Math.round(meta.durationMs)),
           status: meta.decision,
           workspace_name: identity.workspace_name,
@@ -539,7 +316,7 @@ export class VerityTelemetry {
     }
 
     // Aggregate .verity/runs/*.json verification ledger
-    const verificationLedger = {
+    const verificationLedger: VerityEcosystemSummary['verificationLedger'] = {
       totalRuns: 0,
       allowRuns: 0,
       blockRuns: 0,
@@ -548,13 +325,28 @@ export class VerityTelemetry {
       blockedThenFixedCount: 0,
       engineFailureCounts: {} as Record<string, number>,
     };
+    const waivedRuleMap = new Map<string, { count: number; sources: Set<string> }>();
+    const blockingCodeCounts = new Map<string, number>();
+    const warningCodeCounts = new Map<string, number>();
+    const checkOutcomeCounts = new Map<string, { pass_count: number; fail_count: number }>();
+    const agentOutcomeCounts = new Map<string, { agent_id: string; role?: string; allow: number; block: number; total: number }>();
     const fpStates = new Map<string, { sawBlock: boolean; sawAllow: boolean }>();
     const runsDir = join(resolvedRoot, '.verity', 'runs');
     if (existsSync(runsDir)) {
       try {
         const files = readdirSync(runsDir)
           .filter((f) => f.endsWith('.json') && f !== 'latest.json')
-          .slice(-100);
+          .map((f) => {
+            try {
+              return { f, mtimeMs: statSync(join(runsDir, f)).mtimeMs };
+            } catch {
+              return null;
+            }
+          })
+          .filter((entry): entry is { f: string; mtimeMs: number } => entry !== null)
+          .sort((a, b) => b.mtimeMs - a.mtimeMs)
+          .slice(0, 100)
+          .map((entry) => entry.f);
         for (const file of files) {
           try {
             const run = JSON.parse(readFileSync(join(runsDir, file), 'utf8')) as Record<string, unknown>;
@@ -579,8 +371,57 @@ export class VerityTelemetry {
                 : undefined;
             if (gateStatus === 'ALLOW') verificationLedger.allowRuns++;
             else if (gateStatus === 'BLOCK') verificationLedger.blockRuns++;
+            const prov = run.provenance && typeof run.provenance === 'object' && !Array.isArray(run.provenance)
+              ? (run.provenance as { agent_id?: unknown; role?: unknown })
+              : undefined;
+            const provAgentId = typeof prov?.agent_id === 'string' && prov.agent_id.trim()
+              ? prov.agent_id.trim()
+              : typeof prov?.role === 'string' && prov.role.trim()
+                ? `role:${prov.role.trim()}`
+                : undefined;
+            if (provAgentId) {
+              const role = typeof prov?.role === 'string' && prov.role.trim() ? prov.role.trim() : undefined;
+              const entry = agentOutcomeCounts.get(provAgentId) ?? {
+                agent_id: provAgentId,
+                ...(role ? { role } : {}),
+                allow: 0,
+                block: 0,
+                total: 0,
+              };
+              entry.total += 1;
+              if (gateStatus === 'ALLOW') entry.allow += 1;
+              else if (gateStatus === 'BLOCK') entry.block += 1;
+              agentOutcomeCounts.set(provAgentId, entry);
+            }
             if (Array.isArray(run.waivers) && run.waivers.length > 0) {
               verificationLedger.waivedRuns++;
+            }
+            const waivedFindings = Array.isArray(gateObj?.waived_findings) ? gateObj.waived_findings : [];
+            for (const rawWf of waivedFindings) {
+              if (!rawWf || typeof rawWf !== 'object') continue;
+              const wf = rawWf as { finding?: { id?: unknown }; waiver?: { source?: unknown } };
+              const findingId = typeof wf.finding?.id === 'string' ? wf.finding.id : undefined;
+              if (!findingId) continue;
+              const entry = waivedRuleMap.get(findingId) ?? { count: 0, sources: new Set<string>() };
+              entry.count += 1;
+              entry.sources.add(typeof wf.waiver?.source === 'string' ? wf.waiver.source : 'explicit');
+              waivedRuleMap.set(findingId, entry);
+            }
+            const unwaivedBlocking = Array.isArray(gateObj?.unwaived_blocking) ? gateObj.unwaived_blocking : [];
+            for (const rawFinding of unwaivedBlocking) {
+              if (!rawFinding || typeof rawFinding !== 'object') continue;
+              const code = typeof (rawFinding as { code?: unknown }).code === 'string'
+                ? (rawFinding as { code: string }).code
+                : undefined;
+              if (code) blockingCodeCounts.set(code, (blockingCodeCounts.get(code) ?? 0) + 1);
+            }
+            const warningsList = Array.isArray(gateObj?.warnings) ? gateObj.warnings : [];
+            for (const rawWarning of warningsList) {
+              if (!rawWarning || typeof rawWarning !== 'object') continue;
+              const code = typeof (rawWarning as { code?: unknown }).code === 'string'
+                ? (rawWarning as { code: string }).code
+                : undefined;
+              if (code) warningCodeCounts.set(code, (warningCodeCounts.get(code) ?? 0) + 1);
             }
             const fp = typeof run.diff_fingerprint === 'string' ? run.diff_fingerprint : undefined;
             if (fp && (gateStatus === 'ALLOW' || gateStatus === 'BLOCK')) {
@@ -603,6 +444,21 @@ export class VerityTelemetry {
                 verificationLedger.engineFailureCounts[engine] =
                   (verificationLedger.engineFailureCounts[engine] ?? 0) + 1;
               }
+              if (engine === 'checks' && layer.metadata && typeof layer.metadata === 'object') {
+                const checks = (layer.metadata as { checks?: unknown }).checks;
+                if (Array.isArray(checks)) {
+                  for (const rawCheck of checks) {
+                    if (!rawCheck || typeof rawCheck !== 'object') continue;
+                    const chk = rawCheck as { id?: unknown; status?: unknown };
+                    if (typeof chk.id !== 'string') continue;
+                    if (chk.status !== 'PASS' && chk.status !== 'FAIL') continue;
+                    const outcome = checkOutcomeCounts.get(chk.id) ?? { pass_count: 0, fail_count: 0 };
+                    if (chk.status === 'PASS') outcome.pass_count += 1;
+                    if (chk.status === 'FAIL') outcome.fail_count += 1;
+                    checkOutcomeCounts.set(chk.id, outcome);
+                  }
+                }
+              }
             }
             if (spectorRecorded) {
               verificationLedger.spectorRecordedRuns++;
@@ -624,6 +480,30 @@ export class VerityTelemetry {
     for (const st of fpStates.values()) {
       if (st.sawBlock && st.sawAllow) verificationLedger.blockedThenFixedCount++;
     }
+    const topWaivedRules = [...waivedRuleMap.entries()]
+      .map(([finding_id, entry]) => ({ finding_id, count: entry.count, sources: [...entry.sources].sort() }))
+      .sort((a, b) => b.count - a.count || a.finding_id.localeCompare(b.finding_id))
+      .slice(0, 10);
+    const topBlockingCodes = [...blockingCodeCounts.entries()]
+      .map(([code, count]) => ({ code, count }))
+      .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code))
+      .slice(0, 10);
+    const topWarningCodes = [...warningCodeCounts.entries()]
+      .map(([code, count]) => ({ code, count }))
+      .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code))
+      .slice(0, 10);
+    const flakyChecks = [...checkOutcomeCounts.entries()]
+      .filter(([, outcome]) => outcome.pass_count > 0 && outcome.fail_count > 0)
+      .map(([id, outcome]) => ({ id, ...outcome }))
+      .sort((a, b) => (b.pass_count + b.fail_count) - (a.pass_count + a.fail_count) || a.id.localeCompare(b.id));
+    if (topWaivedRules.length > 0) verificationLedger.topWaivedRules = topWaivedRules;
+    if (topBlockingCodes.length > 0) verificationLedger.topBlockingCodes = topBlockingCodes;
+    if (topWarningCodes.length > 0) verificationLedger.topWarningCodes = topWarningCodes;
+    if (flakyChecks.length > 0) verificationLedger.flakyChecks = flakyChecks;
+    const byAgent = [...agentOutcomeCounts.values()]
+      .sort((a, b) => b.total - a.total || a.agent_id.localeCompare(b.agent_id))
+      .slice(0, 15);
+    if (byAgent.length > 0) verificationLedger.byAgent = byAgent;
 
     const spectorLocal = existsSync(join(resolvedRoot, '.spector'));
     const spectorPath =
@@ -727,57 +607,4 @@ export class VerityTelemetry {
       recentErrors: recentErrors.slice(-10).reverse(),
     };
   }
-}
-
-export function formatVerityStatsText(summary: VerityEcosystemSummary): string {
-  const lines: string[] = [
-    '# Verity Ecosystem Observability & Verification Summary',
-    `- Workspace: ${summary.workspaceRoot}`,
-    `- Verity Log: ${summary.logPath}`,
-    `- Verity MCP Calls: ${summary.verityTools.totalCalls} (${summary.verityTools.errorCount} errors, ${summary.verityTools.errorRatePercent}%, p50/p95 ${summary.verityTools.p50DurationMs}/${summary.verityTools.p95DurationMs}ms)`,
-    `- Verity Hooks: ${summary.verityHooks.totalEvaluations} evals (pre-edit: ${summary.verityHooks.preEditCount} [${summary.verityHooks.preEditMatchedCount} matched invariants]; verify-gate: ${summary.verityHooks.verifyGateCount} [${summary.verityHooks.verifyGateAllowCount} allow, ${summary.verityHooks.verifyGateBlockCount} block, ${summary.verityHooks.verifyGateWarnCount} warn])`,
-    `- Verification Runs (.verity/runs): ${summary.verificationLedger.totalRuns} total (${summary.verificationLedger.allowRuns} ALLOW, ${summary.verificationLedger.blockRuns} BLOCK, ${summary.verificationLedger.spectorRecordedRuns} with Spector evidence)`,
-    '',
-    '### Ecosystem MCP Servers:',
-    '| Server | Status | Calls | Errors | p50 / p95 ms | Bloat | Empty | Context Savings |',
-    '|---|---|---|---|---|---|---|---|',
-  ];
-
-  for (const s of summary.siblings) {
-    const status = s.available ? 'active' : 'no log';
-    const savings = s.contextSavingsPercent !== null ? `${s.contextSavingsPercent}%` : 'n/a';
-    lines.push(
-      `| \`${s.server}\` | ${status} | ${s.calls} | ${s.errors} (${s.errorRatePercent}%) | ${s.p50DurationMs} / ${s.p95DurationMs} | ${s.bloatAlerts} | ${s.emptyResults} | ${savings} |`
-    );
-  }
-
-  if (summary.northStar.length > 0) {
-    lines.push(
-      '',
-      '### North Star Metrics:',
-      '| Server | North Star Metric | Value | Guardrail |',
-      '|---|---|---|---|'
-    );
-    for (const ns of summary.northStar) {
-      const val = ns.value !== null ? `${ns.value}${ns.unit}` : 'n/a';
-      lines.push(`| \`${ns.server}\` | ${ns.metric} | ${val} | ${ns.guardrail} |`);
-    }
-  }
-
-  const hookCodes = Object.entries(summary.verityHooks.codeBreakdown);
-  if (hookCodes.length > 0) {
-    lines.push('', '### Verify-Gate Decisions:');
-    for (const [code, count] of hookCodes.sort(([a], [b]) => a.localeCompare(b))) {
-      lines.push(`- \`${code}\`: ${count}`);
-    }
-  }
-
-  if (summary.recentErrors.length > 0) {
-    lines.push('', '### Recent Verity Tool Errors:');
-    for (const err of summary.recentErrors) {
-      lines.push(`- [${err.timestamp}] \`${err.tool}\`${err.code ? ` (${err.code})` : ''}: ${err.message}`);
-    }
-  }
-
-  return lines.join('\n');
 }

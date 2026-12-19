@@ -1,14 +1,14 @@
 import { realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { collectGitDiff, getUnstagedDiffPaths } from '../git-diff';
+import { collectGitDiff, getUnstagedDiffPaths } from '../foundation/git-diff';
 import {
   filterNonExemptPaths,
   loadInvariantsDocument,
   matchInvariantsForPaths,
   type MatchedInvariant,
-} from '../invariants';
-import { loadLatestRun } from '../verification/evidence-store';
-import { isWithin, normalizeWorkspaceRelPath } from '../workspace-files';
+} from '../foundation/invariants';
+import { loadLatestRun, loadRunByFingerprint } from '../verification/evidence-store';
+import { isWithin, normalizeWorkspaceRelPath } from '../foundation/workspace-files';
 
 export interface PreEditHookResult {
   workspace_root: string;
@@ -89,7 +89,23 @@ export async function evaluateVerifyGateHook(options: {
 }): Promise<VerifyGateHookResult> {
   const workspaceRoot = await realpath(options.rootDir ?? process.cwd());
   const stagedOnly = Boolean(options.stagedOnly);
-  const diff = await collectGitDiff(workspaceRoot, 'HEAD', stagedOnly ? 'staged' : 'working-tree');
+  let diff;
+  try {
+    diff = await collectGitDiff(workspaceRoot, 'HEAD', stagedOnly ? 'staged' : 'working-tree');
+  } catch (error) {
+    if (error instanceof Error && /not a git repository/i.test(error.message)) {
+      return {
+        decision: 'allow',
+        code: 'CLEAN_DIFF',
+        message: 'Directory is not a Git repository; skipping verify-gate.',
+      };
+    }
+    return {
+      decision: 'block',
+      code: 'STALE_VERIFICATION_RUN',
+      message: `Unable to collect Git diff for verify-gate: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
 
   if (diff.changed_files.length === 0) {
     return {
@@ -110,7 +126,13 @@ export async function evaluateVerifyGateHook(options: {
     };
   }
 
-  const latest = await loadLatestRun(workspaceRoot);
+  const candidateName = stagedOnly ? 'staged' : 'working-tree';
+  const byFingerprint = await loadRunByFingerprint(workspaceRoot, diff.diff_fingerprint, candidateName);
+  let latest = byFingerprint;
+  let fingerprintFresh = byFingerprint !== 'NOT_FOUND' && byFingerprint !== 'INVALID';
+  if (!fingerprintFresh) {
+    latest = await loadLatestRun(workspaceRoot);
+  }
   if (latest === 'NOT_FOUND' || latest === 'INVALID') {
     return {
       decision: 'block',
@@ -120,7 +142,9 @@ export async function evaluateVerifyGateHook(options: {
     };
   }
 
-  let fingerprintFresh = latest.diff_fingerprint === diff.diff_fingerprint;
+  if (!fingerprintFresh) {
+    fingerprintFresh = latest.diff_fingerprint === diff.diff_fingerprint;
+  }
   if (!fingerprintFresh && stagedOnly && latest.candidate === 'working-tree') {
     if (latest.content_fingerprint && diff.content_fingerprint) {
       if (latest.content_fingerprint === diff.content_fingerprint) {

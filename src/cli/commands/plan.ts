@@ -1,4 +1,4 @@
-import { formatEngineReadinessMarkdown } from '../../core/engine-readiness';
+import { formatEngineReadinessMarkdown } from '../../core/readiness/engine-readiness';
 import { planVerification } from '../../core/verification';
 
 export async function runPlanCommand(options: {

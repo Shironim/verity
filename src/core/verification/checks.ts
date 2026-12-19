@@ -1,10 +1,16 @@
-import { relative } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 import type { DriftFinding, LayerResult } from '../adapters/types';
-import type { CommandCheckConfig, CommandCheckEvidence, VerificationConfig } from './types';
-import { executeRunner, mergeProcessEnv, redactKnownSecrets, safeCommand } from './process';
+import { computeCheckCacheKey, readCheckCache, writeCheckCache } from '../foundation/check-cache';
+import { TEST_FILE_RE } from '../foundation/git-diff';
+import { withHostSlot } from '../foundation/host-semaphore';
+import type { CommandCheckConfig, CommandCheckEvidence, VerificationConfig } from '../foundation/types';
+import { executeRunner, mergeProcessEnv, redactKnownSecrets, safeCommand } from '../foundation/process';
+import { findAffectedTestsByImportGraph } from './import-graph';
 
 const DEFAULT_CHECK_CONCURRENCY = 1;
 const MAX_CHECK_CONCURRENCY = 4;
+const HEAVY_CHECK_KINDS = new Set(['test', 'build', 'integration', 'security']);
 
 // eslint-disable-next-line no-control-regex
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
@@ -46,7 +52,28 @@ async function runSingleCheck(
     result.reason_codes.push('CHECK_CANCELLED');
   } else {
     try {
-      const proc = await executeRunner(check, check.command, signal);
+      const cacheKey = await computeCheckCacheKey(root, check);
+      if (cacheKey) {
+        const hit = await readCheckCache(cacheKey);
+        if (hit) {
+          result.exit_code = 0;
+          result.status = 'PASS';
+          result.stdout = hit.stdout;
+          result.stderr = hit.stderr;
+          result.stdout_truncated = hit.stdout_truncated;
+          result.stderr_truncated = hit.stderr_truncated;
+          result.cached = true;
+          result.cache_key = cacheKey.slice(0, 16);
+          result.cached_from_at = hit.created_at;
+          result.completed_at = new Date().toISOString();
+          return result;
+        }
+      }
+      const execCheck = () => executeRunner(check, check.command, signal);
+      const { value: proc, queue_wait_ms } = HEAVY_CHECK_KINDS.has(check.kind)
+        ? await withHostSlot(`${check.kind}:${check.id}`, execCheck, { signal })
+        : { value: await execCheck(), queue_wait_ms: 0 };
+      if (queue_wait_ms > 0) result.queue_wait_ms = queue_wait_ms;
       result.exit_code = proc.exit_code;
       result.signal = proc.signal_code ?? undefined;
       result.stdout = proc.stdout;
@@ -64,6 +91,14 @@ async function runSingleCheck(
         );
       } else {
         result.status = proc.exit_code === 0 ? 'PASS' : 'FAIL';
+        if (proc.exit_code === 0 && cacheKey) {
+          await writeCheckCache(cacheKey, {
+            stdout: proc.stdout,
+            stderr: proc.stderr,
+            stdout_truncated: proc.stdout_truncated,
+            stderr_truncated: proc.stderr_truncated,
+          }).catch(() => {});
+        }
         if (proc.exit_code !== 0) result.reason_codes.push('CHECK_NONZERO_EXIT');
       }
     } catch (error) {
@@ -103,12 +138,26 @@ function normalizeMatchPath(input: string): string {
   return posix === '.' ? '' : posix;
 }
 
+const NON_CODE_DOC_OR_ASSET_RE = /(?:^|\/)(?:README[^/]*|CHANGELOG[^/]*|LICENSE[^/]*)$|\.(?:md|mdx|txt|rst|png|jpe?g|gif|webp|svg|ico|pdf|woff2?)$/i;
+const CODE_CHECK_KINDS = new Set(['syntax', 'lint', 'typecheck', 'test', 'build', 'integration', 'security']);
+
+function isPureNonCodeDiff(changedFiles?: string[]): boolean {
+  if (!changedFiles || changedFiles.length === 0) return false;
+  return changedFiles.every((f) => NON_CODE_DOC_OR_ASSET_RE.test(normalizeMatchPath(f)));
+}
+
 export function shouldRunCheckForChangedFiles(check: CommandCheckConfig, changedFiles?: string[]): boolean {
   if (!changedFiles || changedFiles.length === 0) return true;
   if (!check.inputs || check.inputs.length === 0) return true;
 
   const normalizedInputs = check.inputs.map(normalizeMatchPath);
-  if (normalizedInputs.some((inp) => inp === '')) return true;
+  if (normalizedInputs.some((inp) => inp === '')) {
+    // Skip catch-all code checks when the diff only touches documentation/assets.
+    if (CODE_CHECK_KINDS.has(check.kind) && isPureNonCodeDiff(changedFiles)) {
+      return false;
+    }
+    return true;
+  }
 
   const normalizedFiles = changedFiles.map(normalizeMatchPath).filter(Boolean);
   if (normalizedFiles.length === 0) return true;
@@ -118,11 +167,158 @@ export function shouldRunCheckForChangedFiles(check: CommandCheckConfig, changed
   );
 }
 
+export function resolveCheckTier(check: CommandCheckConfig): 'fast' | 'full' {
+  if (check.tier === 'fast' || check.tier === 'full') return check.tier;
+  if (check.kind === 'build' || check.kind === 'integration' || !check.required) return 'full';
+  return 'fast';
+}
+
+const CORE_CONFIG_DIFF_RE = /(?:^|\/)(?:package\.json|bun\.lockb?|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|tsconfig(?:\.[^/]+)?\.json|vitest\.config\.[^/]+|jest\.config\.[^/]+|pytest\.ini|pyproject\.toml|go\.mod|Cargo\.toml)$/i;
+const MAX_DIFF_SCOPED_CHANGED_FILES = 12;
+
+function resolvePkgTestBaseCommand(cwd: string): string[] | null {
+  const pkgPath = join(cwd, 'package.json');
+  if (!existsSync(pkgPath)) return null;
+  try {
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { scripts?: Record<string, unknown> };
+    const testScript = typeof pkg.scripts?.test === 'string' ? pkg.scripts.test.trim() : '';
+    if (!testScript) return null;
+    if (/^bun\s+test(?:\s|$)/.test(testScript) && !/[|;&><]/.test(testScript)) {
+      return testScript.split(/\s+/);
+    }
+    if (/^(?:npx\s+)?vitest\s+run(?:\s|$)/.test(testScript) && !/[|;&><]/.test(testScript)) {
+      return testScript.startsWith('npx') ? testScript.split(/\s+/) : ['npx', ...testScript.split(/\s+/)];
+    }
+    if (/^(?:npx\s+)?jest(?:\s|$)/.test(testScript) && !/[|;&><]/.test(testScript)) {
+      return testScript.startsWith('npx') ? testScript.split(/\s+/) : ['npx', ...testScript.split(/\s+/)];
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function resolveScopedRunnerBase(check: CommandCheckConfig): string[] | null {
+  const cmd = check.command;
+  if (cmd.length === 0 || cmd.includes('--')) return null;
+  const [bin, arg1, arg2] = cmd;
+  if (bin === 'bun' && arg1 === 'test' && cmd.length === 2) return ['bun', 'test'];
+  if (bin === 'vitest' && arg1 === 'run' && cmd.length === 2) return ['vitest', 'run'];
+  if (bin === 'npx' && arg1 === 'vitest' && arg2 === 'run' && cmd.length === 3) return ['npx', 'vitest', 'run'];
+  if (bin === 'jest' && cmd.length === 1) return ['jest'];
+  if (bin === 'npx' && arg1 === 'jest' && cmd.length === 2) return ['npx', 'jest'];
+  if (bin === 'pytest' && cmd.length === 1) return ['pytest'];
+  if ((bin === 'python' || bin === 'python3') && arg1 === '-m' && arg2 === 'pytest' && cmd.length === 3) {
+    return [bin, '-m', 'pytest'];
+  }
+  if ((bin === 'bun' && arg1 === 'run' && arg2 === 'test' && cmd.length === 3)
+    || ((bin === 'npm' || bin === 'pnpm' || bin === 'yarn') && arg1 === 'run' && arg2 === 'test' && cmd.length === 3)
+    || ((bin === 'npm' || bin === 'pnpm' || bin === 'yarn') && arg1 === 'test' && cmd.length === 2)) {
+    return resolvePkgTestBaseCommand(check.cwd);
+  }
+  return null;
+}
+
+function findMatchingTestsForFile(workspaceRoot: string, checkCwd: string, relFile: string): string[] {
+  const normalized = normalizeMatchPath(relFile);
+  if (!normalized) return [];
+  const absTarget = resolve(workspaceRoot, normalized);
+  const cwdRel = relative(checkCwd, absTarget).replace(/\\/g, '/');
+  if (cwdRel.startsWith('..') || cwdRel === '') return [];
+
+  if (TEST_FILE_RE.test(normalized)) {
+    return existsSync(absTarget) ? [cwdRel] : [];
+  }
+
+  const ext = extname(cwdRel);
+  const stem = basename(cwdRel, ext);
+  const dir = dirname(cwdRel);
+  const candidates: string[] = [];
+
+  if (ext === '.py') {
+    candidates.push(join(dir, `test_${stem}.py`), join('tests', `test_${stem}.py`), join('tests', 'unit', `test_${stem}.py`));
+  } else if (ext && !ext.endsWith('.json')) {
+    for (const suffix of ['.test', '.spec']) {
+      candidates.push(
+        join(dir, `${stem}${suffix}${ext}`),
+        join(dir, '__tests__', `${stem}${suffix}${ext}`),
+        join('tests', `${stem}${suffix}${ext}`),
+        join('tests', 'unit', `${stem}${suffix}${ext}`),
+        join('test', `${stem}${suffix}${ext}`),
+      );
+      if (cwdRel.startsWith('src/')) {
+        const sub = cwdRel.slice('src/'.length);
+        const subDir = dirname(sub);
+        candidates.push(
+          join('tests', subDir, `${stem}${suffix}${ext}`),
+          join('tests', 'unit', subDir, `${stem}${suffix}${ext}`),
+        );
+      }
+    }
+  }
+
+  const matches: string[] = [];
+  for (const cand of candidates) {
+    const clean = cand.replace(/\\/g, '/');
+    if (existsSync(resolve(checkCwd, clean))) {
+      matches.push(clean);
+    }
+  }
+  return matches;
+}
+
+export function resolveDiffScopedTestCheck(
+  workspaceRoot: string,
+  check: CommandCheckConfig,
+  changedFiles?: string[],
+  tier: 'fast' | 'full' = 'full',
+): { check: CommandCheckConfig; scopedFiles?: string[] } {
+  if (tier !== 'fast' || check.kind !== 'test' || !changedFiles || changedFiles.length === 0) {
+    return { check };
+  }
+  if (changedFiles.length > MAX_DIFF_SCOPED_CHANGED_FILES || changedFiles.some((f) => CORE_CONFIG_DIFF_RE.test(f))) {
+    return { check };
+  }
+  const baseCommand = resolveScopedRunnerBase(check);
+  if (!baseCommand) return { check };
+
+  const matched = new Set<string>();
+  const cwdChangedFiles: string[] = [];
+  for (const file of changedFiles) {
+    const absTarget = resolve(workspaceRoot, normalizeMatchPath(file));
+    const cwdRel = relative(check.cwd, absTarget).replace(/\\/g, '/');
+    if (cwdRel && !cwdRel.startsWith('..')) {
+      cwdChangedFiles.push(cwdRel);
+    }
+    for (const testRel of findMatchingTestsForFile(workspaceRoot, check.cwd, file)) {
+      matched.add(testRel);
+    }
+  }
+  const graphResult = findAffectedTestsByImportGraph(check.cwd, cwdChangedFiles);
+  if (graphResult.overflow || graphResult.truncated_scan) {
+    return { check };
+  }
+  for (const testRel of graphResult.tests) {
+    matched.add(testRel);
+  }
+  if (matched.size === 0) return { check };
+
+  const scopedFiles = [...matched].sort();
+  return {
+    check: {
+      ...check,
+      command: [...baseCommand, ...scopedFiles],
+    },
+    scopedFiles,
+  };
+}
+
 export async function runChecksLayer(
   workspaceRoot: string,
   config: VerificationConfig,
   signal?: AbortSignal,
   changedFiles?: string[],
+  tier: 'fast' | 'full' = 'full',
 ): Promise<LayerResult> {
   if (config.checks.length === 0) {
     return {
@@ -135,34 +331,53 @@ export async function runChecksLayer(
   }
 
   const checksToRun: CommandCheckConfig[] = [];
-  const skippedChecks: CommandCheckConfig[] = [];
+  const skippedByInputs: CommandCheckConfig[] = [];
+  const skippedByTier: CommandCheckConfig[] = [];
   for (const check of config.checks) {
-    if (shouldRunCheckForChangedFiles(check, changedFiles)) {
-      checksToRun.push(check);
-    } else {
-      skippedChecks.push(check);
+    if (!shouldRunCheckForChangedFiles(check, changedFiles)) {
+      skippedByInputs.push(check);
+      continue;
     }
+    if (tier === 'fast' && resolveCheckTier(check) === 'full') {
+      skippedByTier.push(check);
+      continue;
+    }
+    checksToRun.push(check);
   }
 
+  const skippedChecks = [...skippedByInputs, ...skippedByTier];
+
   if (checksToRun.length === 0) {
+    const limitations: string[] = [];
+    if (skippedByInputs.length > 0) limitations.push('all_checks_skipped_unchanged_inputs');
+    if (skippedByTier.length > 0) limitations.push('skipped_by_fast_tier');
+    if (limitations.length === 0) limitations.push('all_checks_skipped_unchanged_inputs');
     return {
       engine: 'checks',
       status: 'SKIPPED',
       duration_ms: 0,
       findings: [],
-      limitations: ['all_checks_skipped_unchanged_inputs'],
+      limitations,
       metadata: {
         checks: skippedChecks.map((c) => ({ id: c.id, status: 'SKIPPED', required: c.required })),
         skipped_checks: skippedChecks.map((c) => c.id),
         skipped_checks_count: skippedChecks.length,
+        ...(skippedByTier.length > 0 ? { skipped_by_fast_tier: skippedByTier.map((c) => c.id) } : {}),
       },
     };
   }
 
+  const scopedFilesByCheckId = new Map<string, string[]>();
+  const effectiveChecksToRun = checksToRun.map((chk) => {
+    const scoped = resolveDiffScopedTestCheck(workspaceRoot, chk, changedFiles, tier);
+    if (scoped.scopedFiles) scopedFilesByCheckId.set(chk.id, scoped.scopedFiles);
+    return scoped.check;
+  });
+
   const started = Date.now();
   const checkResults = await runCommandChecks(
     workspaceRoot,
-    checksToRun,
+    effectiveChecksToRun,
     signal,
     config.check_concurrency ?? DEFAULT_CHECK_CONCURRENCY,
   );
@@ -195,10 +410,17 @@ export async function runChecksLayer(
   }
 
   const limitations = ['command_checks_use_process_exit_status'];
-  if (skippedChecks.length > 0) {
+  if (scopedFilesByCheckId.size > 0) {
+    limitations.push('diff_scoped_test_selection');
+  }
+  if (skippedByInputs.length > 0) {
     limitations.push('some_checks_skipped_unchanged_inputs');
   }
+  if (skippedByTier.length > 0) {
+    limitations.push('some_checks_skipped_by_fast_tier');
+  }
 
+  const cachedCheckIds = checkResults.filter((c) => c.cached).map((c) => c.id);
   return {
     engine: 'checks',
     status: anyFail ? 'FAIL' : anyUnknown ? 'UNKNOWN' : 'PASS',
@@ -207,9 +429,15 @@ export async function runChecksLayer(
     limitations,
     metadata: {
       checks: [
-        ...checkResults.map((c) => ({ id: c.id, status: c.status, required: c.required })),
+        ...checkResults.map((c) => ({
+          id: c.id,
+          status: c.status,
+          required: c.required,
+          ...(scopedFilesByCheckId.has(c.id) ? { scoped_files: scopedFilesByCheckId.get(c.id) } : {}),
+        })),
         ...skippedChecks.map((c) => ({ id: c.id, status: 'SKIPPED', required: c.required })),
       ],
+      ...(cachedCheckIds.length > 0 ? { cached_checks: cachedCheckIds } : {}),
       ...(skippedChecks.length > 0
         ? {
             skipped_checks: skippedChecks.map((c) => c.id),

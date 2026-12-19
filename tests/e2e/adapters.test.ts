@@ -15,7 +15,7 @@ import {
 } from '../../src/core/adapters/in-process-bridge';
 import { extractRelativeRefPaths } from '../../src/core/adapters/openapi';
 import { evaluateSpectorLayer, normalizeSpectorEvidence, validateSpectorEvidenceTarget } from '../../src/core/adapters/spector';
-import type { GitDiffSnapshot } from '../../src/core/git-diff';
+import type { GitDiffSnapshot } from '../../src/core/foundation/git-diff';
 
 const tempDirs: string[] = [];
 

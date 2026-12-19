@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -18,7 +19,7 @@ import { VerityTelemetry } from '../core/telemetry/telemetry';
 
 export const VERITY_INSTRUCTIONS = `Verity MCP Server — Diff-First Verification Orchestrator & Evidence Ledger
 - Use 'verity_plan' before editing to check matched invariants (.verity/invariants.yml), clone/duplicate risks, and blast-radius consumers.
-- Use 'verity_verify' after editing (candidate: 'working-tree', 'staged', or commit ref; pass verbosity: 'summary' on large diffs or atomic-commit batches) to verify git diff across active engines (septum, strata, openapi, checks, junit), correlate cross-engine drift, and generate an atomic run under .verity/runs/.
+- Use 'verity_verify' after editing (candidate: 'working-tree', 'staged', or commit ref; pass verbosity: 'summary' on large diffs or atomic-commit batches) to verify git diff across active engines (septum, strata, openapi, checks, junit, integrity), correlate cross-engine drift, and generate an atomic run under .verity/runs/.
 - Fail-closed discipline: never treat verification='UNKNOWN' or 'UNVERIFIED' as ALLOW; inspect gate.unwaived_blocking and gate.limitations. MCP gate status ALLOW/BLOCK is advisory, whereas installed git pre-commit and Stop/verify-gate hooks enforce blocking until verified (and auto-scope to staged changes on staged git commit commands).
 - When 'verity_verify' returns 'ui_plan' routes, run Spector MCP checks on those routes and record the result (or a justified waiver, or rule-based auto_waivers in .verity/invariants.yml) via 'verity_record_evidence', strictly bound to the current diff_fingerprint.
 - Use 'verity_dossier' to render a concise 60-second review summary for human approval or PR handoff.`;
@@ -64,6 +65,8 @@ export function createMcpServer(): Server {
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToolResult> => {
+    const traceId = randomUUID();
+    return VerityTelemetry.withTrace(traceId, async (): Promise<CallToolResult> => {
     const startedMs = performance.now();
     const { name, arguments: args = {} } = request.params;
     const argsRecord = args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
@@ -129,6 +132,7 @@ export function createMcpServer(): Server {
       );
       return errResult;
     }
+    });
   });
 
   server.onclose = () => {

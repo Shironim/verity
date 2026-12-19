@@ -2,11 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { lstat, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { DriftFinding, LayerResult } from '../adapters/types';
-import { readBoundedWorkspaceFile } from '../workspace-files';
+import { readBoundedWorkspaceFile } from '../foundation/workspace-files';
 import { materializeRunnerCommand } from './config';
 import { ensureRunsDirectory } from './evidence-store';
-import { executeRunner, mergeProcessEnv, redactKnownSecrets } from './process';
-import type { JUnitCaseResult, JUnitSuiteError, RunnerConfig } from './types';
+import { executeRunner, mergeProcessEnv, redactKnownSecrets } from '../foundation/process';
+import type { JUnitCaseResult, JUnitSuiteError, RunnerConfig } from '../foundation/types';
 
 const MAX_JUNIT_BYTES = 5_000_000;
 

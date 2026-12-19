@@ -22,6 +22,29 @@ export interface AutoWaiverRule {
   detail_pattern?: string;
   paths?: string[];
   reason: string;
+  expires_at?: string;
+  max_scope_files?: number;
+}
+
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function parseWaiverExpiryMs(expiresAt: string): number {
+  const trimmed = expiresAt.trim();
+  const normalized = DATE_ONLY_RE.test(trimmed) ? `${trimmed}T23:59:59.999Z` : trimmed;
+  const parsed = Date.parse(normalized);
+  if (!Number.isFinite(parsed)) {
+    throw new AdapterInputError(`auto_waivers expires_at '${expiresAt}' must be a valid ISO-8601 date or timestamp.`);
+  }
+  return parsed;
+}
+
+export function isAutoWaiverExpired(rule: Pick<AutoWaiverRule, 'expires_at'>, now: Date = new Date()): boolean {
+  if (!rule.expires_at) return false;
+  try {
+    return now.getTime() > parseWaiverExpiryMs(rule.expires_at);
+  } catch {
+    return true;
+  }
 }
 
 export interface InvariantsDocument {
@@ -173,6 +196,17 @@ export async function loadInvariantsDocument(workspaceRoot: string): Promise<Inv
     if (paths !== undefined && paths.length === 0) {
       throw new AdapterInputError(`auto_waivers[${idx}].paths must be a non-empty array when provided.`);
     }
+    const expiresAt = row.expires_at === undefined ? undefined : validateString(row.expires_at, `auto_waivers[${idx}].expires_at`);
+    if (expiresAt !== undefined) {
+      parseWaiverExpiryMs(expiresAt);
+    }
+    let maxScopeFiles: number | undefined;
+    if (row.max_scope_files !== undefined) {
+      if (typeof row.max_scope_files !== 'number' || !Number.isInteger(row.max_scope_files) || row.max_scope_files < 1) {
+        throw new AdapterInputError(`auto_waivers[${idx}].max_scope_files must be a positive integer.`);
+      }
+      maxScopeFiles = row.max_scope_files;
+    }
 
     return {
       id,
@@ -181,13 +215,15 @@ export async function loadInvariantsDocument(workspaceRoot: string): Promise<Inv
       ...(engine !== undefined ? { engine } : {}),
       ...(detailPattern !== undefined ? { detail_pattern: detailPattern } : {}),
       ...(paths !== undefined ? { paths } : {}),
+      ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
+      ...(maxScopeFiles !== undefined ? { max_scope_files: maxScopeFiles } : {}),
     };
   });
 
   return { exempt_paths: exemptPaths, invariants, auto_waivers: autoWaivers };
 }
 
-export function matchesAutoWaiver(
+export function matchesAutoWaiverShape(
   rule: AutoWaiverRule,
   target: { id: string; engine?: string; title?: string; detail?: string; file?: string },
   changedPaths: string[],
@@ -207,6 +243,17 @@ export function matchesAutoWaiver(
     }
   }
   return true;
+}
+
+export function matchesAutoWaiver(
+  rule: AutoWaiverRule,
+  target: { id: string; engine?: string; title?: string; detail?: string; file?: string },
+  changedPaths: string[],
+  now: Date = new Date(),
+): boolean {
+  if (isAutoWaiverExpired(rule, now)) return false;
+  if (rule.max_scope_files !== undefined && changedPaths.length > rule.max_scope_files) return false;
+  return matchesAutoWaiverShape(rule, target, changedPaths);
 }
 
 export async function loadRepoInvariants(workspaceRoot: string): Promise<RepoInvariant[]> {

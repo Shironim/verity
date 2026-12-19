@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,6 +13,14 @@ import { RUN_SCHEMA, type VerityRunRecord } from '../../src/core/verification/ev
 
 const tempDirs: string[] = [];
 const cliEntry = resolve(import.meta.dir, '../../src/cli/index.ts');
+let origVerityLogPath: string | undefined;
+
+beforeEach(() => {
+  origVerityLogPath = process.env.VERITY_LOG_PATH;
+  const logDir = mkdtempSync(join(tmpdir(), 'verity-parity-log-'));
+  tempDirs.push(logDir);
+  process.env.VERITY_LOG_PATH = join(logDir, 'verity.log');
+});
 
 function createGitProject(): string {
   const dir = mkdtempSync(join(tmpdir(), 'verity-e2e-v2-'));
@@ -28,6 +36,8 @@ function createGitProject(): string {
 }
 
 afterEach(() => {
+  if (origVerityLogPath === undefined) delete process.env.VERITY_LOG_PATH;
+  else process.env.VERITY_LOG_PATH = origVerityLogPath;
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -181,6 +191,14 @@ describe('Init, CLI, and MCP server v2 parity', () => {
         arguments: { unknownFlag: true },
       });
       expect(badArgs.isError).toBe(true);
+
+      const badEngine = await client.callTool({
+        name: 'verity_verify',
+        arguments: { rootDir: dir, engines: ['unknown_engine'] },
+      });
+      expect(badEngine.isError).toBe(true);
+      const badEngineText = (badEngine.content as Array<{ text: string }>)[0]?.text ?? '';
+      expect(badEngineText).toContain('INVALID_ARGUMENT');
     } finally {
       await client.close();
       await server.close();
@@ -360,12 +378,29 @@ describe('Init, CLI, and MCP server v2 parity', () => {
     try {
       const mcpSummary = await client.callTool({
         name: 'verity_verify',
-        arguments: { rootDir: dir, verbosity: 'summary' },
+        arguments: { rootDir: dir, verbosity: 'summary', tier: 'fast' },
       });
       expect(mcpSummary.isError).toBeFalsy();
       const parsedMcp = JSON.parse((mcpSummary.content[0] as { text: string }).text);
       expect(parsedMcp.gate.warnings_count).toBeDefined();
+      expect(parsedMcp.tier).toBe('fast');
       expect(parsedMcp.changed_files_sample).toBeUndefined();
+
+      const planRes = await client.callTool({
+        name: 'verity_plan',
+        arguments: { rootDir: dir, files: ['src/app.ts'] },
+      });
+      expect(planRes.isError).toBeFalsy();
+      const parsedPlan = JSON.parse((planRes.content[0] as { text: string }).text);
+      expect(parsedPlan.agent_guidance).toBeDefined();
+      expect(parsedPlan.agent_guidance.diff_profile).toBe('backend_only');
+      expect(Array.isArray(parsedPlan.agent_guidance.next_actions)).toBe(true);
+
+      const invalidTierRes = await client.callTool({
+        name: 'verity_verify',
+        arguments: { rootDir: dir, tier: 'turbo' },
+      });
+      expect(invalidTierRes.isError).toBe(true);
     } finally {
       await client.close();
       await server.close();

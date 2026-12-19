@@ -1,16 +1,17 @@
 import { createHash } from 'node:crypto';
 import { lstat, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
-import { AdapterInputError } from '../adapter-error';
-import { isWithin, readBoundedWorkspaceFile } from '../workspace-files';
+import { AdapterInputError } from '../foundation/adapter-error';
+import { isWithin, readBoundedWorkspaceFile } from '../foundation/workspace-files';
 import type {
   CommandCheckConfig,
   CommandCheckKind,
   EnginePreferenceConfig,
+  IntegrityConfig,
   OpenApiEngineConfig,
   RunnerConfig,
   VerificationConfig,
-} from './types';
+} from '../foundation/types';
 
 const RUNNER_CONFIG_PATH = '.verity/config.json';
 const JUNIT_REPORT_TOKEN = '{junit_report}';
@@ -146,10 +147,20 @@ async function readVerificationConfigInternal(rootDir: string, optional: boolean
     if (!Array.isArray(checkInputs) || checkInputs.length === 0 || checkInputs.some((p) => typeof p !== 'string' || !p.trim())) {
       throw new AdapterInputError(`Check '${row.id}' inputs must be non-empty workspace-relative file or directory paths.`);
     }
+    if (row.tier !== undefined && row.tier !== 'fast' && row.tier !== 'full') {
+      throw new AdapterInputError(`Check '${row.id}' tier must be 'fast' or 'full'.`);
+    }
     let normalized: RunnerConfig;
     try { normalized = await normalizeCommand(workspaceRoot, row, configHash, false); }
     catch (error) { throw new AdapterInputError(`Check '${row.id}': ` + (error instanceof Error ? error.message.replaceAll('runner.', 'check.') : 'Invalid command configuration.')); }
-    checks.push({ ...normalized, id: row.id, kind: kind as CommandCheckKind, required: row.required, inputs: checkInputs as string[] });
+    checks.push({
+      ...normalized,
+      id: row.id,
+      kind: kind as CommandCheckKind,
+      required: row.required,
+      inputs: checkInputs as string[],
+      ...(row.tier !== undefined ? { tier: row.tier } : {}),
+    });
   }
 
   let engines: VerificationConfig['engines'];
@@ -205,10 +216,59 @@ async function readVerificationConfigInternal(rootDir: string, optional: boolean
     checkConcurrency = settings.check_concurrency;
   }
 
+  let integrity: IntegrityConfig | undefined;
+  if (settings.integrity !== undefined) {
+    if (!settings.integrity || typeof settings.integrity !== 'object' || Array.isArray(settings.integrity)) {
+      throw new AdapterInputError('integrity must be an object.');
+    }
+    const rawInt = settings.integrity as Record<string, unknown>;
+    if (rawInt.enabled !== undefined && typeof rawInt.enabled !== 'boolean') {
+      throw new AdapterInputError('integrity.enabled must be a boolean.');
+    }
+    if (rawInt.strict !== undefined && typeof rawInt.strict !== 'boolean') {
+      throw new AdapterInputError('integrity.strict must be a boolean.');
+    }
+    if (rawInt.require_test_delta !== undefined && typeof rawInt.require_test_delta !== 'boolean') {
+      throw new AdapterInputError('integrity.require_test_delta must be a boolean.');
+    }
+    if (rawInt.flag_console_log !== undefined && typeof rawInt.flag_console_log !== 'boolean') {
+      throw new AdapterInputError('integrity.flag_console_log must be a boolean.');
+    }
+    if (
+      rawInt.ignore_paths !== undefined
+      && (!Array.isArray(rawInt.ignore_paths) || rawInt.ignore_paths.some((p) => typeof p !== 'string' || !p.trim()))
+    ) {
+      throw new AdapterInputError('integrity.ignore_paths must be an array of non-empty glob strings.');
+    }
+    let rules: IntegrityConfig['rules'];
+    if (rawInt.rules !== undefined) {
+      if (!rawInt.rules || typeof rawInt.rules !== 'object' || Array.isArray(rawInt.rules)) {
+        throw new AdapterInputError('integrity.rules must be an object mapping reason codes to "off", "warning", or "blocking".');
+      }
+      const parsedRules: NonNullable<IntegrityConfig['rules']> = {};
+      for (const [code, rawSev] of Object.entries(rawInt.rules as Record<string, unknown>)) {
+        if (rawSev !== 'off' && rawSev !== 'warning' && rawSev !== 'blocking') {
+          throw new AdapterInputError(`integrity.rules.${code} must be 'off', 'warning', or 'blocking'.`);
+        }
+        parsedRules[code as keyof NonNullable<IntegrityConfig['rules']>] = rawSev;
+      }
+      rules = parsedRules;
+    }
+    integrity = {
+      ...(rawInt.enabled !== undefined ? { enabled: rawInt.enabled } : {}),
+      ...(rawInt.strict !== undefined ? { strict: rawInt.strict } : {}),
+      ...(rawInt.require_test_delta !== undefined ? { require_test_delta: rawInt.require_test_delta } : {}),
+      ...(rawInt.flag_console_log !== undefined ? { flag_console_log: rawInt.flag_console_log } : {}),
+      ...(rawInt.ignore_paths !== undefined ? { ignore_paths: rawInt.ignore_paths as string[] } : {}),
+      ...(rules !== undefined ? { rules } : {}),
+    };
+  }
+
   return {
     ...(runner ? { runner } : {}),
     checks,
     ...(checkConcurrency !== undefined ? { check_concurrency: checkConcurrency } : {}),
+    ...(integrity ? { integrity } : {}),
     ...(engines ? { engines } : {}),
   };
 }

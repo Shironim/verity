@@ -1,8 +1,9 @@
 import { runStrataInProcessSession } from './in-process-bridge';
-import { withEngineLock } from '../lock';
-import type { GitDiffSnapshot } from '../git-diff';
-import type { VerificationConfig } from '../verification/types';
-import { normalizeWorkspaceRelPath } from '../workspace-files';
+import { withEngineLock } from '../foundation/lock';
+import { VerityTelemetry } from '../telemetry/telemetry';
+import type { GitDiffSnapshot } from '../foundation/git-diff';
+import type { VerificationConfig } from '../foundation/types';
+import { normalizeWorkspaceRelPath } from '../foundation/workspace-files';
 import {
   extractJsonFromMcpText,
   isSqliteBusyMessage,
@@ -146,10 +147,22 @@ export const strataAdapter: VerifierAdapter = {
         const clones: ClonePairRef[] = [];
         const flows: OutboundFlowRef[] = [];
         const consumers: ConsumerImpactRef[] = [];
+        const seenConsumers = new Set<string>();
         const routeCandidates = new Set<string>();
         const limitations: string[] = ['static_ast_and_graph_only'];
 
-        const runStrataAudit = async (session: import('./types').McpSession) => {
+        const runStrataAudit = async (rawSession: import('./types').McpSession) => {
+            const traceId = VerityTelemetry.getActiveTraceId();
+            const session: import('./types').McpSession = traceId
+              ? {
+                  ...rawSession,
+                  callTool: (name, args) =>
+                    rawSession.callTool(
+                      name,
+                      args.trace_id === undefined ? { ...args, trace_id: traceId } : args
+                    ),
+                }
+              : rawSession;
             const overviewRes = await session.callTool('map_workspace', {
               root: diff.workspace_root,
               view: 'overview',
@@ -159,10 +172,39 @@ export const strataAdapter: VerifierAdapter = {
             const overview = extractEnvelopeData(extractJsonFromMcpText(overviewRes.text));
             const expectedRevision = overview.revision;
 
-            const needFlows =
+            const overviewData = (overview.data ?? {}) as Record<string, unknown>;
+            const overviewTotals = (
+              overviewData.totals && typeof overviewData.totals === 'object'
+                ? overviewData.totals
+                : {}
+            ) as Record<string, unknown>;
+            const overviewPackages = Array.isArray(overviewData.packages)
+              ? (overviewData.packages as Array<Record<string, unknown>>)
+              : [];
+            const hasWebFramework = overviewPackages.some((pkg) => {
+              const fw = typeof pkg.framework === 'string' ? pkg.framework.toLowerCase() : '';
+              const router = typeof pkg.router === 'string' ? pkg.router.toLowerCase() : '';
+              const pkgRoutes = typeof pkg.routeCount === 'number' ? pkg.routeCount : 0;
+              const isPlainLang =
+                fw.length === 0 || fw === 'ts' || fw === 'js' || fw === 'typescript' || fw === 'javascript' || fw === 'unknown';
+              return !isPlainLang || (router.length > 0 && router !== 'none') || pkgRoutes > 0;
+            });
+            const hasRoutes =
+              (typeof overviewTotals.routes === 'number' && overviewTotals.routes > 0) ||
+              (typeof overviewTotals.routeCount === 'number' && overviewTotals.routeCount > 0);
+            const hasHttpSurface =
+              diff.buckets.openapi_files.length > 0 ||
+              diff.buckets.ui_files.length > 0 ||
+              hasRoutes ||
+              hasWebFramework;
+            const hasFlowRelevantDiff =
               diff.buckets.openapi_files.length > 0 ||
               diff.buckets.backend_files.length > 0 ||
               diff.buckets.js_ts_files.length > 0;
+            const needFlows = hasHttpSurface && hasFlowRelevantDiff;
+            if (!needFlows && hasFlowRelevantDiff) {
+              limitations.push('strata_flows_skipped_no_http_surface');
+            }
             const needRoutes = diff.buckets.ui_files.length > 0;
 
             const [healthRes, flowsPaged, routesPaged] = await Promise.all([
@@ -298,12 +340,28 @@ export const strataAdapter: VerifierAdapter = {
                   const errors: string[] = [];
                   if (impactRes?.isError) errors.push(`impact: ${summarizeMcpToolError(impactRes.text)}`);
                   if (treeRes?.isError) errors.push(`component_tree: ${summarizeMcpToolError(treeRes.text)}`);
+                  let impactData: ReturnType<typeof extractEnvelopeData> | undefined;
+                  let treeData: Record<string, unknown> | undefined;
+                  if (impactRes && !impactRes.isError) {
+                    try {
+                      impactData = extractEnvelopeData(extractJsonFromMcpText(impactRes.text));
+                    } catch {
+                      errors.push('impact: malformed JSON response');
+                    }
+                  }
+                  if (treeRes && !treeRes.isError) {
+                    try {
+                      treeData = extractEnvelopeData(extractJsonFromMcpText(treeRes.text)).data as Record<string, unknown> | undefined;
+                    } catch {
+                      errors.push('component_tree: malformed JSON response');
+                    }
+                  }
                   return {
                     errorDetail: errors.length > 0 ? errors.join('; ') : undefined,
                     entry: {
                       file,
-                      impact: impactRes && !impactRes.isError ? extractEnvelopeData(extractJsonFromMcpText(impactRes.text)) : undefined,
-                      tree: treeRes && !treeRes.isError ? extractEnvelopeData(extractJsonFromMcpText(treeRes.text)).data : undefined,
+                      impact: impactData,
+                      tree: treeData,
                     },
                   };
                 }),
@@ -346,7 +404,9 @@ export const strataAdapter: VerifierAdapter = {
               limitations: ['strata executable not found in workspace or PATH'],
             };
           }
-          const args = cfg?.command ? cmd.prefixArgs : ['serve'];
+          const args = cfg?.command
+            ? (cmd.prefixArgs.includes('serve') ? cmd.prefixArgs : [...cmd.prefixArgs, 'serve'])
+            : ['serve'];
           sessionOutcome = await runtime.withMcpSession(
             cmd.bin,
             args,
@@ -514,12 +574,18 @@ export const strataAdapter: VerifierAdapter = {
             for (const node of impactNodes) {
               const consumerFile = resolveRelPath(diff.workspace_root, node.relPath ?? node.file ?? node.filePath ?? node.path);
               if (consumerFile && consumerFile !== entry.file) {
-                consumers.push({
-                  source_file: entry.file,
-                  consumer_file: consumerFile,
-                  kind: typeof node.edgeKind === 'string' ? node.edgeKind : 'impact',
-                  ...(hasDynamicSpread ? { omission: 'DYNAMIC_SPREAD' } : {}),
-                });
+                const kind = typeof node.edgeKind === 'string' ? node.edgeKind : 'impact';
+                const omission = hasDynamicSpread ? 'DYNAMIC_SPREAD' : undefined;
+                const key = `${entry.file}::${consumerFile}::${kind}::${omission ?? ''}`;
+                if (!seenConsumers.has(key)) {
+                  seenConsumers.add(key);
+                  consumers.push({
+                    source_file: entry.file,
+                    consumer_file: consumerFile,
+                    kind,
+                    ...(omission ? { omission } : {}),
+                  });
+                }
               }
             }
           }

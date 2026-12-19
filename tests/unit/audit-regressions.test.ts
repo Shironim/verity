@@ -3,11 +3,14 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { classifyChangedFiles, collectGitDiff } from '../../src/core/git-diff';
+import { septumAdapter } from '../../src/core/adapters/septum';
+import { strataAdapter } from '../../src/core/adapters/strata';
+import type { AdapterRuntime, McpSession } from '../../src/core/adapters/types';
+import { classifyChangedFiles, collectGitDiff } from '../../src/core/foundation/git-diff';
 import { evaluateVerifyGateHook } from '../../src/core/hooks/verify-gate';
 import { publishRunRecord, RUN_SCHEMA, type VerityRunRecord } from '../../src/core/verification/evidence-store';
 import { runJUnitLayer } from '../../src/core/verification/junit';
-import { recordRunEvidence } from '../../src/core/verification/orchestrator';
+import { planVerification, recordRunEvidence } from '../../src/core/verification/orchestrator';
 
 const tempDirs: string[] = [];
 
@@ -216,5 +219,106 @@ describe('Audit regression tests', () => {
       { path: 'package.json', status: 'M', added_lines: 1, removed_lines: 0 },
     ]);
     expect(buckets.config_files).toEqual(['package.json']);
+  });
+
+  test('planVerification distinguishes fast and full-only checks in next_actions', async () => {
+    const dir = createGitProject();
+    mkdirSync(join(dir, '.verity'), { recursive: true });
+    writeFileSync(
+      join(dir, '.verity/config.json'),
+      JSON.stringify({
+        checks: [
+          { id: 'typecheck', kind: 'typecheck', required: true, command: ['bun', 'run', 'typecheck'] },
+          { id: 'build', kind: 'build', required: false, command: ['bun', 'run', 'build'] },
+        ],
+      }),
+    );
+
+    const plan = await planVerification({ rootDir: dir, files: ['src/a.ts'] });
+    expect(plan.agent_guidance.recommended_checks).toEqual(['typecheck', 'build']);
+    expect(plan.agent_guidance.next_actions.some((a) => a.includes('(tier: fast)') && a.includes('(tier: full only)'))).toBe(true);
+  });
+
+  test('septumAdapter filters self-consumers and strataAdapter deduplicates identical impact consumers', async () => {
+    const dir = createGitProject();
+    mkdirSync(join(dir, '.septum'), { recursive: true });
+    mkdirSync(join(dir, '.strata'), { recursive: true });
+    writeFileSync(join(dir, '.septum/septum.db'), '');
+    writeFileSync(join(dir, '.strata/graph.db'), '');
+    writeFileSync(join(dir, 'src/a.ts'), 'export const a = 2;\n');
+    const diff = await collectGitDiff(dir, 'HEAD', 'working-tree');
+
+    const septumSession: McpSession = {
+      async callTool(name, args) {
+        if (name === 'septum_boundary') {
+          return { text: JSON.stringify({ status: 'approved', new_violations: [] }) };
+        }
+        if (name === 'septum_symbol' && (args as { action?: string }).action === 'locate') {
+          return { text: JSON.stringify({ candidates: [{ name: 'a', kind: 'function' }] }) };
+        }
+        if (name === 'septum_symbol' && (args as { action?: string }).action === 'impact') {
+          return {
+            text: JSON.stringify({
+              call_sites: [
+                { file: 'src/a.ts', kind: 'call', caller: 'selfFn' },
+                { file: 'src/b.ts', kind: 'call', caller: 'callerFn' },
+              ],
+              import_dependents: ['src/a.ts', 'src/b.ts'],
+            }),
+          };
+        }
+        return { text: '{}' };
+      },
+    };
+
+    const strataSession: McpSession = {
+      async callTool(name, args) {
+        const view = (args as { view?: string }).view;
+        const query = (args as { query?: string }).query;
+        if (name === 'map_workspace' && view === 'overview') return { text: JSON.stringify({ data: { revision: '1' } }) };
+        if (name === 'map_workspace' && view === 'health') return { text: JSON.stringify({ data: {} }) };
+        if (name === 'map_workspace' && view === 'flows') return { text: JSON.stringify({ data: { items: [] } }) };
+        if (name === 'map_workspace' && view === 'routes') return { text: JSON.stringify({ data: { items: [] } }) };
+        if (name === 'query_graph' && query === 'impact') {
+          return {
+            text: JSON.stringify({
+              data: {
+                nodes: [
+                  { relPath: 'src/b.ts', edgeKind: 'impact' },
+                  { relPath: 'src/b.ts', edgeKind: 'impact' },
+                ],
+              },
+            }),
+          };
+        }
+        return { text: JSON.stringify({ data: {} }) };
+      },
+    };
+
+    const makeRuntime = (session: McpSession): AdapterRuntime => ({
+      resolveBinary: () => '/usr/local/bin/mock',
+      runCommand: async () => ({ exit_code: 0, stdout: '', stderr: '' }),
+      withMcpSession: async (_cmd, _args, _opts, fn) => fn(session),
+    });
+
+    const septumLayer = await septumAdapter.execute({
+      diff,
+      mode: 'plan',
+      runtime: makeRuntime(septumSession),
+      config: { engines: { septum: { command: 'septum' } } },
+    });
+    const septumConsumers = (septumLayer.metadata?.consumers ?? []) as Array<{ source_file: string; consumer_file: string }>;
+    expect(septumConsumers.some((c) => c.consumer_file === c.source_file)).toBe(false);
+    expect(septumConsumers.some((c) => c.consumer_file === 'src/b.ts')).toBe(true);
+
+    const strataLayer = await strataAdapter.execute({
+      diff,
+      mode: 'plan',
+      runtime: makeRuntime(strataSession),
+      config: { engines: { strata: { command: 'strata' } } },
+    });
+    const strataConsumers = (strataLayer.metadata?.consumers ?? []) as Array<{ source_file: string; consumer_file: string }>;
+    expect(strataConsumers).toHaveLength(1);
+    expect(strataConsumers[0]?.consumer_file).toBe('src/b.ts');
   });
 });

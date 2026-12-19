@@ -3,8 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AdapterInputError } from '../../src/core/adapter-error';
-import { collectGitDiff, EMPTY_TREE_SHA } from '../../src/core/git-diff';
+import { AdapterInputError } from '../../src/core/foundation/adapter-error';
+import { collectGitDiff, EMPTY_TREE_SHA } from '../../src/core/foundation/git-diff';
 
 const tempDirs: string[] = [];
 
@@ -81,6 +81,22 @@ describe('collectGitDiff', () => {
 
     writeFileSync(join(dir, 'src/untracked.vue'), '<template><p>Updated</p></template>\n');
     const diff2 = await collectGitDiff(dir, 'HEAD', 'working-tree');
+    expect(diff2.diff_fingerprint).not.toBe(diff1.diff_fingerprint);
+  });
+
+  test('collectGitDiff invalidates diff_fingerprint when an oversized (>5 MB) file changes in place', async () => {
+    const repo = createGitRepo();
+    const bigPath = join(repo, 'big.bin');
+    writeFileSync(bigPath, Buffer.alloc(5 * 1024 * 1024 + 16, 0x41));
+    execFileSync('git', ['add', 'big.bin'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add big'], { cwd: repo, stdio: 'ignore' });
+
+    writeFileSync(bigPath, Buffer.alloc(5 * 1024 * 1024 + 32, 0x42));
+    const diff1 = await collectGitDiff(repo, 'HEAD', 'working-tree');
+
+    writeFileSync(bigPath, Buffer.alloc(5 * 1024 * 1024 + 64, 0x43));
+    const diff2 = await collectGitDiff(repo, 'HEAD', 'working-tree');
+
     expect(diff2.diff_fingerprint).not.toBe(diff1.diff_fingerprint);
   });
 });

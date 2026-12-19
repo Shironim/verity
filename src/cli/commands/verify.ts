@@ -1,4 +1,5 @@
 import { renderDossierMarkdown } from '../../core/dossier';
+import type { VerificationTier } from '../../core/foundation/types';
 import { runDiffVerification } from '../../core/verification';
 import { formatSummaryRunResult } from '../../core/verification/formatters';
 
@@ -7,6 +8,7 @@ export async function runVerifyCommand(options: {
   base?: string;
   candidate?: string;
   engines?: string[];
+  tier?: VerificationTier;
   json?: boolean;
   summary?: boolean;
 }): Promise<void> {
@@ -19,6 +21,7 @@ export async function runVerifyCommand(options: {
       base: options.base,
       candidate: options.candidate,
       engines: options.engines,
+      tier: options.tier,
       signal: cancellation.signal,
     });
     if (options.json || !process.stdout.isTTY) {

@@ -7,13 +7,15 @@ Usage:
 
 Commands:
   plan        Pre-edit triage: invariants, clones, and blast-radius consumers.
-  verify      Diff-first verification across septum, strata, openapi, checks, and junit.
+  verify      Diff-first verification across septum, strata, openapi, checks, junit, and integrity.
   record      Attach live Spector UI evidence or a structured waiver to a run.
   dossier     Render a 60-second human review dossier (Markdown or JSON).
   init        Install agent skill and MCP configuration.
   mcp         Start the Verity MCP server over stdio.
   hook        Run O(1) lifecycle guardrails (pre-edit, verify-gate).
   stats       Show Verity telemetry, hooks, runs, and connected MCP ecosystem stats.
+  doctor      Validate config, invariants, dead globs, engine readiness, hooks, and ledger health.
+  verify-receipt  Verify a stored run receipt against the current Git diff fingerprint and waiver TTLs.
   update      Update verity and/or compatible ecosystem engines (--check, --engines, --all).
 
 Options:
@@ -34,7 +36,7 @@ Usage:
     case 'verify':
       console.log(`
 Usage:
-  verity verify [--base <ref>] [--candidate <ref|working-tree|staged>] [--engines <list>] [--root <dir>] [--summary] [--json]
+  verity verify [--base <ref>] [--candidate <ref|working-tree|staged>] [--engines <list>] [--tier <fast|full>] [--root <dir>] [--summary] [--json]
 
 Exit codes:
   0  ALLOW (PASS)
@@ -61,7 +63,7 @@ Usage:
     case 'init':
       console.log(`
 Usage:
-  verity init [--agent antigravity,claude-code,codex,opencode] [-p, --path <dir>] [--json]
+  verity init [--agent|--harness antigravity,claude-code,codex,opencode] [--profile backend-prod|frontend-prod|fullstack-prod] [-p, --path <dir>] [-y, --yes] [--json]
 `);
       return true;
 
@@ -84,6 +86,25 @@ Usage:
       console.log(`
 Usage:
   verity update [version] [--check] [--engines] [--all] [--latest] [--root <dir>] [--json]
+`);
+      return true;
+
+    case 'doctor':
+      console.log(`
+Usage:
+  verity doctor [--root <dir>] [--strict] [--json]
+`);
+      return true;
+
+    case 'verify-receipt':
+      console.log(`
+Usage:
+  verity verify-receipt [--run-id <uuid> | --run-file <path>] [--base <ref>] [--candidate <ref>] [--fail-on-waived] [--max-age-minutes <N>] [--expect-base-sha <sha>] [--expect-agent <id>] [--root <dir>] [--json]
+
+Exit codes:
+  0  PASS (fingerprint matches, gate ALLOW, no expired waivers)
+  1  FAIL (fingerprint mismatch, non-ALLOW gate, or expired waiver)
+  2  NOT_FOUND (missing or invalid run record)
 `);
       return true;
 

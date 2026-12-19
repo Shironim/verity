@@ -4,24 +4,44 @@ import {
   spectorEvidenceTarget,
   type NormalizedSpectorEvidence,
 } from './adapters/spector';
-import { formatEngineReadinessMarkdown } from './engine-readiness';
+import { formatEngineReadinessMarkdown } from './readiness/engine-readiness';
 import type { VerityRunRecord } from './verification/evidence-store';
+
+function formatStaleReason(
+  run: VerityRunRecord,
+  options: { currentDiffFingerprint?: string; currentBaseSha?: string },
+): string | null {
+  const fpChanged = Boolean(
+    options.currentDiffFingerprint && options.currentDiffFingerprint !== run.diff_fingerprint,
+  );
+  const headChanged = Boolean(options.currentBaseSha && options.currentBaseSha !== run.base_sha);
+  if (!fpChanged && !headChanged) return null;
+  if (headChanged && fpChanged) {
+    return `HEAD shifted (${run.base_sha.slice(0, 8)} -> ${options.currentBaseSha!.slice(0, 8)}) and diff fingerprint changed`;
+  }
+  if (headChanged) {
+    return `HEAD shifted (${run.base_sha.slice(0, 8)} -> ${options.currentBaseSha!.slice(0, 8)})`;
+  }
+  return 'diff fingerprint changed after this run';
+}
 
 export function renderDossierMarkdown(
   run: VerityRunRecord,
-  options: { currentDiffFingerprint?: string } = {},
+  options: { currentDiffFingerprint?: string; currentBaseSha?: string } = {},
 ): string {
-  const stale = Boolean(
-    options.currentDiffFingerprint && options.currentDiffFingerprint !== run.diff_fingerprint,
-  );
+  const staleReason = formatStaleReason(run, options);
+  const stale = staleReason !== null;
   const lines: string[] = [];
 
   lines.push(`# Verity Verification Dossier`);
   lines.push('');
   lines.push(
-    `- **Gate:** \`${run.gate.gate}\` (Verification: \`${run.gate.verification}\`${stale ? ' · **STALE: workspace changed after this run**' : ''})`,
+    `- **Gate:** \`${run.gate.gate}\` (Verification: \`${run.gate.verification}\`${stale ? ` · **STALE: workspace changed after this run (${staleReason})**` : ''})`,
   );
   lines.push(`- **Run ID:** \`${run.run_id}\``);
+  if (run.created_at) {
+    lines.push(`- **Created At:** \`${run.created_at}\``);
+  }
   lines.push(`- **Diff Scope:** \`${run.base_ref}\` (\`${run.base_sha.slice(0, 8)}\`) -> \`${run.candidate}\``);
   lines.push(`- **Diff Fingerprint:** \`${run.diff_fingerprint.slice(0, 12)}\``);
   lines.push(`- **Changed Files:** ${run.changed_files.length}`);
@@ -116,7 +136,9 @@ export function renderDossierMarkdown(
     lines.push(`## ${section++}. Applied Waivers`);
     lines.push('');
     for (const w of run.gate.waived_findings) {
-      lines.push(`- \`${w.finding.id}\` waived by **${w.waiver.reviewer}**: ${w.waiver.reason}`);
+      const sourceLabel = w.waiver.source ? ` [${w.waiver.source}]` : '';
+      const expiryLabel = w.waiver.expires_at ? ` (expires: ${w.waiver.expires_at})` : '';
+      lines.push(`- \`${w.finding.id}\` waived by **${w.waiver.reviewer}**${sourceLabel}${expiryLabel}: ${w.waiver.reason}`);
     }
     lines.push('');
   }
@@ -126,6 +148,85 @@ export function renderDossierMarkdown(
   for (const lim of run.gate.limitations) {
     lines.push(`- \`${lim}\``);
   }
+  lines.push('');
+
+  return lines.join('\n');
+}
+
+/**
+ * Renders a compact, PR-comment-ready Markdown verification receipt bound to the git diff fingerprint.
+ */
+export function renderPrDossierMarkdown(
+  run: VerityRunRecord,
+  options: { currentDiffFingerprint?: string; currentBaseSha?: string } = {},
+): string {
+  const staleReason = formatStaleReason(run, options);
+  const stale = staleReason !== null;
+  const lines: string[] = [];
+  const badge = run.gate.gate === 'ALLOW' && !stale ? 'PASS' : 'BLOCK';
+  const cov = run.coverage_summary;
+
+  lines.push(`### Verity Verification Receipt: \`${badge}\``);
+  lines.push('');
+  lines.push(
+    `**Gate:** \`${run.gate.gate}\` (${run.gate.verification}${stale ? ` · **STALE: workspace changed after run (${staleReason})**` : ''}) · `
+    + (run.created_at ? `**Created:** \`${run.created_at}\` · ` : '')
+    + `**Diff:** \`${run.base_ref}\` (\`${run.base_sha.slice(0, 8)}\`) -> \`${run.candidate}\` · `
+    + `**Fingerprint:** \`${run.diff_fingerprint.slice(0, 12)}\` · `
+    + `**Mode:** \`${cov?.provenance ?? 'standalone'}\``,
+  );
+  lines.push('');
+
+  if (cov) {
+    lines.push('| Coverage Dimension | Result |');
+    lines.push('| --- | --- |');
+    lines.push(`| Runtime Checks | ${cov.runtime_checks_passed} passed, ${cov.runtime_checks_failed} failed, ${cov.runtime_checks_skipped} skipped |`);
+    lines.push(`| Anti-Theater Audit | ${cov.anti_theater_findings} finding(s) |`);
+    lines.push(`| Cross-Layer Contracts | ${cov.cross_layer_findings} finding(s) |`);
+    lines.push(`| Active Enhancers | ${cov.enhancers_active.length > 0 ? cov.enhancers_active.map((e) => `\`${e}\``).join(', ') : 'none (standalone)'} |`);
+    lines.push('');
+  }
+
+  if (run.gate.unwaived_blocking.length > 0) {
+    lines.push('<details open>');
+    lines.push(`<summary>Blocking Findings (${run.gate.unwaived_blocking.length})</summary>`);
+    lines.push('');
+    for (const f of run.gate.unwaived_blocking) {
+      const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ''})` : '';
+      lines.push(`- **[${f.code}]** \`${f.engine}\`${loc}: ${f.title}`);
+      if (f.remediation) lines.push(`  - *Fix:* ${f.remediation}`);
+    }
+    lines.push('');
+    lines.push('</details>');
+    lines.push('');
+  }
+
+  if (run.gate.warnings.length > 0) {
+    lines.push('<details>');
+    lines.push(`<summary>Warnings, Integrity &amp; Drift Signals (${run.gate.warnings.length})</summary>`);
+    lines.push('');
+    for (const w of run.gate.warnings) {
+      const loc = w.file ? ` (${w.file})` : '';
+      lines.push(`- **[${w.code}]** \`${w.engine}\`${loc}: ${w.title}`);
+    }
+    lines.push('');
+    lines.push('</details>');
+    lines.push('');
+  }
+
+  const unverifiedAreas: string[] = [];
+  if (run.gate.skipped_engines.length > 0) {
+    unverifiedAreas.push(`Skipped engines: ${run.gate.skipped_engines.map((e) => `\`${e}\``).join(', ')}`);
+  }
+  if (run.ui_plan.length > 0 && run.spector_evidence.length === 0) {
+    unverifiedAreas.push(`Live UI targets pending Spector evidence: ${run.ui_plan.map((t) => `\`${t.route}\``).join(', ')}`);
+  }
+  if (unverifiedAreas.length > 0) {
+    lines.push(`**Unverified / Gaps:** ${unverifiedAreas.join(' · ')}`);
+    lines.push('');
+  }
+
+  lines.push(`<sub>Run ID: \`${run.run_id}\` · Changed files: ${run.changed_files.length}</sub>`);
   lines.push('');
 
   return lines.join('\n');

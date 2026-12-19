@@ -1,11 +1,11 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { GitDiffSnapshot } from '../git-diff';
-import type { AssessmentReasonCode } from '../results';
-import type { VerificationConfig } from '../verification/types';
+import type { GitDiffSnapshot } from '../foundation/git-diff';
+import type { AssessmentReasonCode } from '../foundation/results';
+import type { VerificationConfig } from '../foundation/types';
 
-export type EngineId = 'septum' | 'strata' | 'openapi' | 'spector' | 'checks' | 'junit';
+export type EngineId = 'septum' | 'strata' | 'openapi' | 'spector' | 'checks' | 'junit' | 'integrity';
 export type LayerStatus = 'PASS' | 'FAIL' | 'WARN' | 'SKIPPED' | 'UNKNOWN';
 
 export interface DriftFinding {

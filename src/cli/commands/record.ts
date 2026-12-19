@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { AdapterInputError } from '../../core/adapter-error';
+import { AdapterInputError } from '../../core/foundation/adapter-error';
 import type { SpectorEvidenceInput } from '../../core/adapters/spector';
 import { renderDossierMarkdown } from '../../core/dossier';
 import { recordRunEvidence } from '../../core/verification';

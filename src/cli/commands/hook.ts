@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { evaluatePreEditHook, evaluateVerifyGateHook } from '../../core/hooks/verify-gate';
-import { collectGitDiff } from '../../core/git-diff';
+import { collectGitDiff } from '../../core/foundation/git-diff';
 import { VerityTelemetry } from '../../core/telemetry/telemetry';
 
 export type HookMode = 'claude' | 'codex' | 'opencode' | 'git' | 'generic';

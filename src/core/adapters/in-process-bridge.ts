@@ -1,11 +1,19 @@
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createAbortError, raceWithAbort, throwIfAborted } from './abort-utils';
-import type { McpSession, McpToolCallResult } from './types';
+import { raceWithAbort, throwIfAborted } from './abort-utils';
+import {
+  closeAllPooledEntries,
+  evictOldestIdleEntries,
+  evictPooledEntry,
+  makeMcpSession,
+  runQueuedOnPooledEntry,
+  type PooledEntryBase,
+} from './session-pool';
+import type { McpSession } from './types';
 
 type DynamicModule = Record<string, any>;
 
@@ -15,24 +23,16 @@ const dynamicImport = new Function('specifier', 'return import(specifier);') as 
   specifier: string,
 ) => Promise<DynamicModule>;
 
-interface InProcessSessionEntry {
-  key: string;
+interface InProcessSessionEntry extends PooledEntryBase {
   client: Client;
   server: { close: () => Promise<void> };
-  session: McpSession;
-  tail: Promise<unknown>;
-  idleTimer?: ReturnType<typeof setTimeout>;
-  closed: boolean;
-  closePromise?: Promise<void>;
+  manager: { close: () => Promise<void> };
+  dbStamp: string | null;
 }
 
 const inProcessSessions = new Map<string, InProcessSessionEntry>();
 const inflightInProcessInits = new Map<string, Promise<InProcessSessionEntry>>();
 const moduleCache = new Map<string, Promise<DynamicModule | null>>();
-
-let sharedSeptumManager: { close: () => Promise<void> } | null = null;
-let sharedStrataSupervisor: { close: () => Promise<void> } | null = null;
-const trackedTestManagers = new Set<{ close: () => Promise<void> }>();
 
 function isDisabledByEnv(): boolean {
   return process.env.VERITY_DISABLE_INPROCESS === '1';
@@ -71,52 +71,23 @@ async function loadOptionalEngineModule(packageName: string, repoFolderName: str
   })();
 
   moduleCache.set(packageName, loader);
+  void loader.then((resolved) => {
+    // Do not permanently cache misses so newly installed engines can be discovered later.
+    if (resolved === null && moduleCache.get(packageName) === loader) {
+      moduleCache.delete(packageName);
+    }
+  });
   return loader;
 }
 
-function makeInProcessSession(client: Client): McpSession {
-  return {
-    async callTool(name: string, toolArgs: Record<string, unknown>): Promise<McpToolCallResult> {
-      const res = await client.callTool({ name, arguments: toolArgs });
-      const blocks = Array.isArray(res.content) ? res.content : [];
-      const text = blocks
-        .filter((b): b is { type: 'text'; text: string } => Boolean(b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string'))
-        .map((b) => b.text)
-        .join('\n');
-      return { isError: Boolean(res.isError), text };
-    },
-  };
-}
-
-async function closeInProcessEntry(entry: InProcessSessionEntry): Promise<void> {
-  if (entry.closePromise) {
-    await entry.closePromise;
-    return;
-  }
-  entry.closed = true;
-  if (entry.idleTimer) {
-    clearTimeout(entry.idleTimer);
-    entry.idleTimer = undefined;
-  }
-  entry.closePromise = (async () => {
-    await entry.client.close().catch(() => {});
-    await entry.server.close().catch(() => {});
-  })();
-  await entry.closePromise;
+async function closeInProcessResources(entry: InProcessSessionEntry): Promise<void> {
+  await entry.client.close().catch(() => {});
+  await entry.server.close().catch(() => {});
+  await entry.manager.close().catch(() => {});
 }
 
 async function evictInProcessSession(key: string, expectedEntry?: InProcessSessionEntry): Promise<void> {
-  const current = inProcessSessions.get(key);
-  if (expectedEntry) {
-    if (current === expectedEntry) {
-      inProcessSessions.delete(key);
-    }
-    await closeInProcessEntry(expectedEntry);
-    return;
-  }
-  if (!current) return;
-  inProcessSessions.delete(key);
-  await closeInProcessEntry(current);
+  await evictPooledEntry(inProcessSessions, key, closeInProcessResources, expectedEntry);
 }
 
 export function getInProcessSessionCount(): number {
@@ -124,73 +95,64 @@ export function getInProcessSessionCount(): number {
 }
 
 export async function closeInProcessBridges(): Promise<void> {
-  while (inflightInProcessInits.size > 0 || inProcessSessions.size > 0) {
-    const pendingInits = [...inflightInProcessInits.values()];
-    if (pendingInits.length > 0) {
-      const settled = await Promise.allSettled(pendingInits);
-      for (const result of settled) {
-        if (result.status === 'fulfilled') {
-          await evictInProcessSession(result.value.key, result.value);
-        }
-      }
-    }
-    const keys = [...inProcessSessions.keys()];
-    if (keys.length > 0) {
-      await Promise.all(keys.map((k) => evictInProcessSession(k)));
-    }
-  }
-  if (sharedSeptumManager) {
-    const mgr = sharedSeptumManager;
-    sharedSeptumManager = null;
-    await mgr.close().catch(() => {});
-  }
-  if (sharedStrataSupervisor) {
-    const sup = sharedStrataSupervisor;
-    sharedStrataSupervisor = null;
-    await sup.close().catch(() => {});
-  }
-  if (trackedTestManagers.size > 0) {
-    const managers = [...trackedTestManagers];
-    trackedTestManagers.clear();
-    await Promise.all(managers.map((m) => m.close().catch(() => {})));
+  await closeAllPooledEntries(inProcessSessions, inflightInProcessInits, closeInProcessResources);
+}
+
+function readDbFileStamp(engine: 'septum' | 'strata', cwd: string): string | null {
+  const dbPath = join(cwd, engine === 'septum' ? '.septum/septum.db' : '.strata/graph.db');
+  try {
+    const st = statSync(dbPath);
+    return `${st.dev}:${st.ino}:${st.mtimeMs}`;
+  } catch {
+    return null;
   }
 }
+
+type SessionResourcesFactory = () => {
+  server: { close: () => Promise<void>; connect: (t: InMemoryTransport) => Promise<void> };
+  manager: { close: () => Promise<void> };
+};
 
 async function getOrCreateInProcessEntry(
   key: string,
   engine: 'septum' | 'strata',
-  createServerFn: () => { close: () => Promise<void>; connect: (t: InMemoryTransport) => Promise<void> },
+  cwd: string,
+  createResourcesFn: SessionResourcesFactory,
   timeoutMs: number,
   signal?: AbortSignal,
+  retryDepth = 0,
 ): Promise<InProcessSessionEntry> {
   throwIfAborted(signal);
 
+  const currentDbStamp = readDbFileStamp(engine, cwd);
   const existing = inProcessSessions.get(key);
   if (existing && !existing.closed) {
-    return existing;
+    if (existing.dbStamp === currentDbStamp) {
+      return existing;
+    }
+    await evictInProcessSession(key, existing);
   }
 
   const inflight = inflightInProcessInits.get(key);
   if (inflight) {
     const entry = await raceWithAbort(inflight, signal);
-    if (!entry.closed) {
+    if (!entry.closed && entry.dbStamp === readDbFileStamp(engine, cwd)) {
       return entry;
     }
-    return await getOrCreateInProcessEntry(key, engine, createServerFn, timeoutMs, signal);
+    if (retryDepth >= 3) {
+      throw new Error(`In-process ${engine} database stamp kept changing after ${retryDepth + 1} attempts.`);
+    }
+    return await getOrCreateInProcessEntry(key, engine, cwd, createResourcesFn, timeoutMs, signal, retryDepth + 1);
   }
 
   let initPromise!: Promise<InProcessSessionEntry>;
   initPromise = (async () => {
     await Promise.resolve();
     try {
-      while (inProcessSessions.size >= MAX_INPROCESS_SESSIONS) {
-        const oldest = inProcessSessions.keys().next().value;
-        if (!oldest) break;
-        await evictInProcessSession(oldest);
-      }
+      await evictOldestIdleEntries(inProcessSessions, MAX_INPROCESS_SESSIONS, closeInProcessResources);
 
       const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-      const server = createServerFn();
+      const { server, manager } = createResourcesFn();
       const client = new Client({ name: 'verity-inprocess-orchestrator', version: '1.0.0' });
 
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -206,24 +168,23 @@ async function getOrCreateInProcessEntry(
       } catch (err) {
         await client.close().catch(() => {});
         await server.close().catch(() => {});
+        await manager.close().catch(() => {});
         throw err;
       } finally {
         if (timer) clearTimeout(timer);
       }
 
-      while (inProcessSessions.size >= MAX_INPROCESS_SESSIONS) {
-        const oldest = inProcessSessions.keys().next().value;
-        if (!oldest) break;
-        await evictInProcessSession(oldest);
-      }
+      await evictOldestIdleEntries(inProcessSessions, MAX_INPROCESS_SESSIONS, closeInProcessResources);
 
       const created: InProcessSessionEntry = {
         key,
         client,
         server,
-        session: makeInProcessSession(client),
+        manager,
+        session: makeMcpSession(client),
         tail: Promise.resolve(),
         closed: false,
+        dbStamp: readDbFileStamp(engine, cwd),
       };
       const displaced = inProcessSessions.get(key);
       if (displaced && displaced !== created) {
@@ -243,138 +204,38 @@ async function getOrCreateInProcessEntry(
   return await raceWithAbort(initPromise, signal);
 }
 
-type InProcessOutcome<T> =
-  | { kind: 'ok'; value: T }
-  | { kind: 'closed_before_start' }
-  | { kind: 'error'; error: unknown };
-
 async function runWithPooledInProcessSession<T>(
   engine: 'septum' | 'strata',
   cwd: string,
-  createServerFn: () => { close: () => Promise<void>; connect: (t: InMemoryTransport) => Promise<void> },
+  createResourcesFn: SessionResourcesFactory,
   options: { timeoutMs?: number; signal?: AbortSignal },
   fn: (session: McpSession) => Promise<T>,
 ): Promise<T> {
   const timeoutMs = options.timeoutMs ?? 45_000;
   const key = `${engine}\0${cwd}`;
-
-  const runOnEntry = async (target: InProcessSessionEntry): Promise<InProcessOutcome<T>> => {
-    if (target.closed) {
-      return { kind: 'closed_before_start' };
-    }
-    throwIfAborted(options.signal);
-
-    if (target.idleTimer) {
-      clearTimeout(target.idleTimer);
-      target.idleTimer = undefined;
-    }
-    if (inProcessSessions.get(key) === target) {
-      inProcessSessions.delete(key);
-      inProcessSessions.set(key, target);
-    }
-
-    let timedOut = false;
-    let aborted = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadlinePromise = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        timedOut = true;
-        reject(new Error(`In-process ${engine} session timed out after ${timeoutMs}ms.`));
-      }, timeoutMs);
-    });
-
-    let onAbort: (() => void) | undefined;
-    const abortPromise = new Promise<never>((_, reject) => {
-      if (!options.signal) return;
-      onAbort = () => {
-        aborted = true;
-        reject(createAbortError(options.signal));
-      };
-      options.signal.addEventListener('abort', onAbort, { once: true });
-    });
-
-    try {
-      const value = await Promise.race(
-        options.signal ? [fn(target.session), deadlinePromise, abortPromise] : [fn(target.session), deadlinePromise],
-      );
-      return { kind: 'ok', value };
-    } catch (error) {
-      if (timedOut || aborted) {
-        await evictInProcessSession(key, target);
-      }
-      return { kind: 'error', error };
-    } finally {
-      if (timer) clearTimeout(timer);
-      if (onAbort) options.signal?.removeEventListener('abort', onAbort);
-      if (!target.closed && !timedOut && !aborted) {
-        target.idleTimer = setTimeout(() => {
-          void evictInProcessSession(key, target);
-        }, DEFAULT_INPROCESS_IDLE_MS);
-        target.idleTimer.unref();
-      }
-    }
+  const runOpts = {
+    sessions: inProcessSessions,
+    key,
+    timeoutMs,
+    idleTtlMs: DEFAULT_INPROCESS_IDLE_MS,
+    timeoutMessage: `In-process ${engine} session timed out after ${timeoutMs}ms.`,
+    signal: options.signal,
+    closeResources: closeInProcessResources,
   };
 
-  const runQueuedOnEntry = (target: InProcessSessionEntry): Promise<InProcessOutcome<T>> => {
-    if (options.signal?.aborted) {
-      return Promise.reject(createAbortError(options.signal));
-    }
-
-    let started = false;
-    let queueAborted = false;
-    let onQueueAbort: (() => void) | undefined;
-
-    const abortWhileQueued = new Promise<never>((_, reject) => {
-      if (!options.signal) return;
-      onQueueAbort = () => {
-        if (started) return;
-        queueAborted = true;
-        reject(createAbortError(options.signal));
-      };
-      options.signal.addEventListener('abort', onQueueAbort, { once: true });
-    });
-
-    const next = target.tail.then(async (): Promise<InProcessOutcome<T>> => {
-      if (onQueueAbort) {
-        options.signal?.removeEventListener('abort', onQueueAbort);
-      }
-      if (queueAborted || options.signal?.aborted) {
-        throw createAbortError(options.signal);
-      }
-      if (target.closed) {
-        return { kind: 'closed_before_start' };
-      }
-      started = true;
-      return await runOnEntry(target);
-    });
-    target.tail = next.then(
-      () => {},
-      () => {},
-    );
-
-    if (!options.signal) {
-      return next;
-    }
-    return Promise.race([next, abortWhileQueued]).finally(() => {
-      if (onQueueAbort) {
-        options.signal?.removeEventListener('abort', onQueueAbort);
-      }
-    });
-  };
-
-  let entry = await getOrCreateInProcessEntry(key, engine, createServerFn, timeoutMs, options.signal);
+  let entry = await getOrCreateInProcessEntry(key, engine, cwd, createResourcesFn, timeoutMs, options.signal);
   for (let attempt = 0; attempt < 3; attempt++) {
     throwIfAborted(options.signal);
-    if (entry.closed) {
-      entry = await getOrCreateInProcessEntry(key, engine, createServerFn, timeoutMs, options.signal);
+    if (entry.closed || entry.dbStamp !== readDbFileStamp(engine, cwd)) {
+      entry = await getOrCreateInProcessEntry(key, engine, cwd, createResourcesFn, timeoutMs, options.signal);
     }
 
-    const outcome = await runQueuedOnEntry(entry);
+    const outcome = await runQueuedOnPooledEntry(entry, runOpts, fn);
     if (outcome.kind === 'closed_before_start') {
-      entry = await getOrCreateInProcessEntry(key, engine, createServerFn, timeoutMs, options.signal);
+      entry = await getOrCreateInProcessEntry(key, engine, cwd, createResourcesFn, timeoutMs, options.signal);
       continue;
     }
-    if (outcome.kind === 'error') {
+    if (outcome.kind === 'error' || outcome.kind === 'transport_broken') {
       throw outcome.error;
     }
     return outcome.value;
@@ -400,19 +261,18 @@ export async function runSeptumInProcessSession<T>(
     return { handled: false };
   }
 
-  const manager = options.loadModuleFn
-    ? (new mod.WorkspaceManager() as { close: () => Promise<void> })
-    : (sharedSeptumManager ??= new mod.WorkspaceManager() as { close: () => Promise<void> });
-  if (options.loadModuleFn) trackedTestManagers.add(manager);
   const value = await runWithPooledInProcessSession(
     'septum',
     cwd,
-    () =>
-      mod.createMcpServer(manager, {
+    () => {
+      const manager = new mod.WorkspaceManager() as { close: () => Promise<void> };
+      const server = mod.createMcpServer(manager, {
         daemonSession: true,
         clientCwd: cwd,
         initialRoot: cwd,
-      }),
+      });
+      return { server, manager };
+    },
     options,
     fn,
   );
@@ -436,19 +296,18 @@ export async function runStrataInProcessSession<T>(
     return { handled: false };
   }
 
-  const supervisor = options.loadModuleFn
-    ? (new mod.AnalysisSupervisor() as { close: () => Promise<void> })
-    : (sharedStrataSupervisor ??= new mod.AnalysisSupervisor() as { close: () => Promise<void> });
-  if (options.loadModuleFn) trackedTestManagers.add(supervisor);
   const value = await runWithPooledInProcessSession(
     'strata',
     cwd,
-    () =>
-      mod.createMcpServer({
-        supervisor,
+    () => {
+      const manager = new mod.AnalysisSupervisor() as { close: () => Promise<void> };
+      const server = mod.createMcpServer({
+        supervisor: manager,
         daemonSession: true,
         clientCwd: cwd,
-      }),
+      });
+      return { server, manager };
+    },
     options,
     fn,
   );

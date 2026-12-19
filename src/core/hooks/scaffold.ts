@@ -1,6 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import type { AgentTarget } from '../init';
+import { dirname, join, resolve } from 'node:path';
+import type { AgentTarget } from './types';
 
 export type GitHookStatus = 'installed' | 'already_installed' | 'preserved_user_hook' | 'skipped_no_git';
 
@@ -215,32 +216,44 @@ function scaffoldCodexHooks(rootDir: string, result: HooksScaffoldResult): void 
 
 function scaffoldOpenCodePlugin(rootDir: string, result: HooksScaffoldResult): void {
   const legacySingularPath = join(rootDir, '.opencode/plugin/verity-guard.ts');
-  if (existsSync(legacySingularPath)) {
-    try {
-      const legacyText = readFileSync(legacySingularPath, 'utf8');
-      if (legacyText.includes(VERITY_OPENCODE_MARKER) || legacyText.includes('verity-guard')) {
-        rmSync(legacySingularPath, { force: true });
-      }
-    } catch {
-      // Best-effort cleanup
+  try {
+    const legacyText = readFileSync(legacySingularPath, 'utf8');
+    if (legacyText.includes(VERITY_OPENCODE_MARKER) || legacyText.includes('verity-guard')) {
+      rmSync(legacySingularPath, { force: true });
     }
+  } catch {
+    // Best-effort cleanup (ENOENT or unreadable)
   }
 
   const pluginPath = join(rootDir, '.opencode/plugins/verity-guard.ts');
   assertSafeTarget(pluginPath);
-  if (existsSync(pluginPath)) {
+  try {
     const existing = readFileSync(pluginPath, 'utf8');
     if (existing.includes(VERITY_OPENCODE_MARKER)) return;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
   }
 
   const content = `${VERITY_OPENCODE_MARKER}
 import { spawnSync } from 'node:child_process';
 
+interface OpenCodeHookEvent {
+  tool?: unknown;
+  input?: unknown;
+  args?: unknown;
+}
+
+interface OpenCodeHookContext {
+  tool?: {
+    hook?: (event: string, handler: (s: OpenCodeHookEvent) => Promise<void>) => void;
+  };
+}
+
 export default function verityGuardPlugin() {
   return {
     id: 'verity-guard',
-    setup(ctx: any) {
-      ctx?.tool?.hook?.('execute.before', async (s: any) => {
+    setup(ctx: OpenCodeHookContext) {
+      ctx?.tool?.hook?.('execute.before', async (s: OpenCodeHookEvent) => {
         const toolName = String(s?.tool ?? '').toLowerCase();
         const input = s?.input ?? s?.args ?? {};
         const payload = JSON.stringify({ tool_name: toolName, tool_input: input, cwd: process.cwd() });
@@ -265,35 +278,118 @@ export default function verityGuardPlugin() {
   result.configuredPaths.push('.opencode/plugins/verity-guard.ts');
 }
 
-function installGitPreCommitHook(rootDir: string): GitHookStatus {
-  const gitDir = join(rootDir, '.git');
-  if (!existsSync(gitDir)) return 'skipped_no_git';
+/**
+ * Resolves the effective Git hooks directory for regular repos, custom core.hooksPath
+ * (e.g. Husky), linked worktrees, and submodules (where `.git` is a file containing `gitdir: <path>`).
+ */
+export function resolveGitHooksDir(rootDir: string): string | null {
+  const dotGit = join(rootDir, '.git');
+  if (!existsSync(dotGit)) return null;
   try {
-    if (!lstatSync(gitDir).isDirectory()) return 'skipped_no_git';
+    const rawHooksPath = execFileSync('git', ['rev-parse', '--git-path', 'hooks'], {
+      cwd: rootDir,
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (rawHooksPath) {
+      return resolve(rootDir, rawHooksPath);
+    }
   } catch {
-    return 'skipped_no_git';
+    // Git CLI unavailable or not a valid git worktree; fall back to filesystem inspection.
   }
+  try {
+    const stat = lstatSync(dotGit);
+    if (stat.isDirectory()) {
+      return join(dotGit, 'hooks');
+    }
+    if (stat.isFile()) {
+      const content = readFileSync(dotGit, 'utf8');
+      const match = /^gitdir:\s*(.+)$/m.exec(content);
+      if (!match) return null;
+      const gitDir = resolve(rootDir, match[1]!.trim());
+      const commonDirFile = join(gitDir, 'commondir');
+      if (existsSync(commonDirFile)) {
+        const commonRel = readFileSync(commonDirFile, 'utf8').trim();
+        if (commonRel) {
+          return join(resolve(gitDir, commonRel), 'hooks');
+        }
+      }
+      return join(gitDir, 'hooks');
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
-  const hookPath = join(gitDir, 'hooks', 'pre-commit');
-  assertSafeTarget(hookPath);
-
-  const script = `#!/usr/bin/env sh
-${VERITY_PRE_COMMIT_MARKER}
-set -eu
+function buildVerityPreCommitBlock(): string {
+  return `${VERITY_PRE_COMMIT_MARKER}
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
 if command -v verity >/dev/null 2>&1; then
-  exec verity hook verify-gate --git --root "$ROOT"
-fi
-if [ -x "$HOME/.local/bin/verity" ]; then
-  exec "$HOME/.local/bin/verity" hook verify-gate --git --root "$ROOT"
-fi
-exit 0
+  verity hook verify-gate --git --root "$ROOT" || exit $?
+elif [ -x "$HOME/.local/bin/verity" ]; then
+  "$HOME/.local/bin/verity" hook verify-gate --git --root "$ROOT" || exit $?
+fi`;
+}
+
+function isSeptumManagedHook(content: string): boolean {
+  return (
+    content.includes('Septum deterministic boundary pre-commit hook') ||
+    content.includes('septum check --staged') ||
+    content.includes('bun run ./bin/septum.ts check --staged')
+  );
+}
+
+function isHuskyHooksDir(rootDir: string, hooksDir: string): boolean {
+  const huskyDir = resolve(rootDir, '.husky');
+  const resolvedHooksDir = resolve(hooksDir);
+  return (
+    existsSync(huskyDir) &&
+    (resolvedHooksDir === huskyDir || resolvedHooksDir.startsWith(`${huskyDir}/`) || resolvedHooksDir.startsWith(`${huskyDir}\\`))
+  );
+}
+
+function installGitPreCommitHook(rootDir: string): GitHookStatus {
+  const hooksDir = resolveGitHooksDir(rootDir);
+  if (!hooksDir) return 'skipped_no_git';
+
+  ensureDir(hooksDir);
+  const hookPath = join(hooksDir, 'pre-commit');
+  assertSafeTarget(hookPath);
+
+  const block = buildVerityPreCommitBlock();
+  const script = `#!/usr/bin/env sh
+set -eu
+${block}
 `;
 
   if (existsSync(hookPath)) {
     const existing = readFileSync(hookPath, 'utf8');
     if (existing.includes(VERITY_PRE_COMMIT_MARKER) || existing.includes('verity hook verify-gate')) {
       return 'already_installed';
+    }
+    if (isSeptumManagedHook(existing) || isHuskyHooksDir(rootDir, hooksDir)) {
+      const lines = existing.split('\n');
+      let lastNonEmptyIdx = -1;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const trimmed = lines[i]!.trim();
+        if (trimmed && !trimmed.startsWith('#')) {
+          lastNonEmptyIdx = i;
+          break;
+        }
+      }
+      const terminalLine = lastNonEmptyIdx >= 0 ? lines[lastNonEmptyIdx]!.trim() : '';
+      if (/^(?:exec|exit)(?:\s|$)/.test(terminalLine)) {
+        const before = lines.slice(0, lastNonEmptyIdx).join('\n');
+        const after = lines.slice(lastNonEmptyIdx).join('\n');
+        const prefix = before ? `${before}\n\n` : '';
+        writeHookScript(hookPath, `${prefix}${block}\n\n${after}${after.endsWith('\n') ? '' : '\n'}`);
+      } else {
+        const separator = existing.endsWith('\n') ? '\n' : '\n\n';
+        writeHookScript(hookPath, `${existing}${separator}${block}\n`);
+      }
+      return 'installed';
     }
     return 'preserved_user_hook';
   }
