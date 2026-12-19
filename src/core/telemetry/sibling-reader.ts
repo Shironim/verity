@@ -282,7 +282,11 @@ export function summarizeSiblingLog(
       if (typeof domain.unclassified_count === 'number') latestUnclassifiedCount = domain.unclassified_count;
       if (typeof domain.breaking_count === 'number') breakingChangesCaught += domain.breaking_count;
       if (domain.truncated_by_budget === true) truncatedByBudgetCount++;
-      if (typeof domain.defects_found === 'number') defectsFoundTotal += domain.defects_found;
+      if (typeof domain.total_issues === 'number') {
+        defectsFoundTotal += domain.total_issues;
+      } else if (typeof domain.defects_found === 'number') {
+        defectsFoundTotal += domain.defects_found;
+      }
     }
   }
 
