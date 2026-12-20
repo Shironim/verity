@@ -29,12 +29,12 @@ flowchart LR
 
 | Invariant | Enforcement Mechanism | Source |
 | --- | --- | --- |
-| **Zero mandatory specs** | `verity verify` runs on any Git repo (including unborn `HEAD` with 0 commits); `.verity/invariants.yml` and `.verity/config.json` are optional. | [orchestrator.ts](../../src/core/verification/orchestrator.ts), [git-diff.ts](../../src/core/git-diff.ts) |
-| **$O(1)$ verify-mode fan-out** | `verify` runs workspace-level engine queries (`septum_boundary`, paginated `strata map_workspace`, `$ref`-scoped `openapi-mcp`) without per-file N+1 impact loops; symbol/file impact drill-down is scoped to explicit `verity_plan`. | [septum.ts](../../src/core/adapters/septum.ts), [strata.ts](../../src/core/adapters/strata.ts), [openapi.ts](../../src/core/adapters/openapi.ts) |
-| **Fail-closed gate & no false green** | Unwaived `blocking` findings (`FAIL`), engine errors/timeouts/`SQLITE_BUSY`/missing `required_engine` (`UNKNOWN`), and zero-engine runs on non-empty diffs (`UNVERIFIED`) all yield `gate: 'BLOCK'`. | [policy.ts](../../src/core/verification/policy.ts), [engine-readiness.ts](../../src/core/engine-readiness.ts) |
+| **Zero mandatory specs** | `verity verify` runs on any Git repo (including unborn `HEAD` with 0 commits); `.verity/invariants.yml` and `.verity/config.json` are optional. | [orchestrator.ts](../../src/core/verification/orchestrator.ts), [git-diff.ts](../../src/core/foundation/git-diff.ts) |
+| **$O(1)$ verify-mode fan-out** | `verify` runs workspace-level engine queries (`septum_boundary`, paginated `strata map_workspace` skipped on OpenAPI-only diffs without frontend dirs, `$ref`-scoped `openapi-mcp`) without per-file N+1 impact loops; supports `--only-failed` and `--carry-forward-passed` incremental re-runs. | [septum.ts](../../src/core/adapters/septum.ts), [strata.ts](../../src/core/adapters/strata.ts), [openapi.ts](../../src/core/adapters/openapi.ts), [orchestrator.ts](../../src/core/verification/orchestrator.ts) |
+| **Fail-closed gate & no false green** | Unwaived `blocking` findings (`FAIL`), engine errors/timeouts/`SQLITE_BUSY`/missing `required_engine` (`UNKNOWN`), and zero-engine runs on non-empty diffs (`UNVERIFIED`) all yield `gate: 'BLOCK'`. | [policy.ts](../../src/core/verification/policy.ts), [engine-readiness.ts](../../src/core/readiness/engine-readiness.ts) |
 | **Fingerprint-bound evidence** | `recordRunEvidence` rejects waivers and Spector attachments with `DIFF_FINGERPRINT_MISMATCH` if workspace files changed. | [orchestrator.ts](../../src/core/verification/orchestrator.ts) |
 | **Atomic, bounded ledger** | Run records write via `O_CREAT \| O_EXCL` `.pending` + `fsync` + `link`/`rename`, update `latest.json` for $O(1)$ lookup, and auto-prune `.verity/runs/` to the 20 newest runs. | [evidence-store.ts](../../src/core/verification/evidence-store.ts) |
-| **Typed finding codes** | Every `DriftFinding.code` is statically checked against `AssessmentReasonCode`. | [results.ts](../../src/core/results.ts) |
+| **Typed finding codes** | Every `DriftFinding.code` is statically checked against `AssessmentReasonCode` (including `COVERAGE_GAP`). | [results.ts](../../src/core/foundation/results.ts) |
 
 ## Feature Specifications
 
@@ -42,6 +42,6 @@ flowchart LR
 | --- | --- | --- |
 | **Diff Collection & Invariants** | `collectGitDiff`, unborn `HEAD`, SHA-256 `diff_fingerprint`, file buckets, `.verity/invariants.yml` | [diff-and-invariants.md](./diff-and-invariants.md) |
 | **Engine Adapters & Readiness** | `septum`, `strata`, `openapi`, `spector`, `checks`, `junit`, cross-platform binary readiness, locks | [engine-adapters.md](./engine-adapters.md) |
-| **Cross-Engine Drift Correlation** | `PARTIAL_CLONE_UPDATE`, `FE_BE_CONTRACT_DRIFT`, segment-safe URL matching, representative `ui_plan` | [cross-engine-correlation.md](./cross-engine-correlation.md) |
+| **Cross-Engine Drift Correlation** | `PARTIAL_CLONE_UPDATE`, `FE_BE_CONTRACT_DRIFT`, `COVERAGE_GAP`, segment-safe URL matching, representative `ui_plan` | [cross-engine-correlation.md](./cross-engine-correlation.md) |
 | **Stacked Gate, Waivers & Ledger** | `PASS`/`FAIL`/`UNKNOWN`/`UNVERIFIED` rules, fingerprint-bound waivers, `latest.json`, ring-buffer pruning, `dossier` | [gate-waivers-and-ledger.md](./gate-waivers-and-ledger.md) |
 | **CLI, MCP Server & `init`** | Commands, TTY vs `--json` behavior, exit codes, MCP tools, harness init & engine readiness | [cli-mcp-and-init.md](./cli-mcp-and-init.md) |

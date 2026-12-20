@@ -1,7 +1,7 @@
 ---
 title: Introduction
 description: Diff-first verification orchestrator and fingerprint-bound evidence ledger for AI-assisted development.
-badge: v0.4.3
+badge: v0.5.0
 ---
 
 **Verity** (`@dimassetoid/verity`) connects specialist static and runtime verification engines (`septum`, `strata`, `openapi-mcp`, `spector`, plus optional project command `checks` and `junit` suites) into one **$O(1)$ workspace-level verification run** and one fail-closed gate (`ALLOW` / `BLOCK`).
