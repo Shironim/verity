@@ -49,7 +49,7 @@ describe('VerityTelemetry & Ecosystem Stats', () => {
     const handler = (server as any)._requestHandlers.get(CallToolRequestSchema.shape.method.value);
     const planRes = await handler({
       method: 'tools/call',
-      params: { name: 'verity_plan', arguments: { rootDir: root, files: ['src/payments/charge.ts'] } },
+      params: { name: 'verity_plan', arguments: { workspace_path: root, files: ['src/payments/charge.ts'] } },
     });
     expect(planRes.isError).toBeUndefined();
 

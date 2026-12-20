@@ -126,13 +126,13 @@ describe('Init, CLI, and MCP server v2 parity', () => {
 
       const planRes = await client.callTool({
         name: 'verity_plan',
-        arguments: { rootDir: dir, files: ['src/Page.vue'] },
+        arguments: { workspace_path: dir, files: ['src/Page.vue'] },
       });
       expect(planRes.isError).toBeFalsy();
 
       const verifyRes = await client.callTool({
         name: 'verity_verify',
-        arguments: { rootDir: dir, base: 'HEAD' },
+        arguments: { workspace_path: dir, base: 'HEAD' },
       });
       expect(verifyRes.isError).toBeFalsy();
       const mcpRun = JSON.parse((verifyRes.content[0] as { text: string }).text) as {
@@ -146,8 +146,8 @@ describe('Init, CLI, and MCP server v2 parity', () => {
       const barePlaceholderRes = await client.callTool({
         name: 'verity_record_evidence',
         arguments: {
-          rootDir: dir,
-          runId: mcpRun.run_id,
+          workspace_path: dir,
+          run_id: mcpRun.run_id,
           spector: {
             route: '<dev-route-for-changed-ui>',
             status: 'PASS',
@@ -160,8 +160,8 @@ describe('Init, CLI, and MCP server v2 parity', () => {
       const recordRes = await client.callTool({
         name: 'verity_record_evidence',
         arguments: {
-          rootDir: dir,
-          runId: mcpRun.run_id,
+          workspace_path: dir,
+          run_id: mcpRun.run_id,
           spector: {
             route: 'http://localhost:3000/page',
             planned_route: '<dev-route-for-changed-ui>',
@@ -178,7 +178,7 @@ describe('Init, CLI, and MCP server v2 parity', () => {
 
       const dossierRes = await client.callTool({
         name: 'verity_dossier',
-        arguments: { rootDir: dir, runId: mcpRun.run_id, format: 'markdown' },
+        arguments: { workspace_path: dir, run_id: mcpRun.run_id, format: 'markdown' },
       });
       expect(dossierRes.isError).toBeFalsy();
       const md = (dossierRes.content[0] as { text: string }).text;
@@ -194,7 +194,7 @@ describe('Init, CLI, and MCP server v2 parity', () => {
 
       const badEngine = await client.callTool({
         name: 'verity_verify',
-        arguments: { rootDir: dir, engines: ['unknown_engine'] },
+        arguments: { workspace_path: dir, engines: ['unknown_engine'] },
       });
       expect(badEngine.isError).toBe(true);
       const badEngineText = (badEngine.content as Array<{ text: string }>)[0]?.text ?? '';
@@ -378,7 +378,7 @@ describe('Init, CLI, and MCP server v2 parity', () => {
     try {
       const mcpSummary = await client.callTool({
         name: 'verity_verify',
-        arguments: { rootDir: dir, verbosity: 'summary', tier: 'fast' },
+        arguments: { workspace_path: dir, verbosity: 'summary', tier: 'fast' },
       });
       expect(mcpSummary.isError).toBeFalsy();
       const parsedMcp = JSON.parse((mcpSummary.content[0] as { text: string }).text);
@@ -388,7 +388,7 @@ describe('Init, CLI, and MCP server v2 parity', () => {
 
       const planRes = await client.callTool({
         name: 'verity_plan',
-        arguments: { rootDir: dir, files: ['src/app.ts'] },
+        arguments: { workspace_path: dir, files: ['src/app.ts'] },
       });
       expect(planRes.isError).toBeFalsy();
       const parsedPlan = JSON.parse((planRes.content[0] as { text: string }).text);
@@ -398,7 +398,7 @@ describe('Init, CLI, and MCP server v2 parity', () => {
 
       const invalidTierRes = await client.callTool({
         name: 'verity_verify',
-        arguments: { rootDir: dir, tier: 'turbo' },
+        arguments: { workspace_path: dir, tier: 'turbo' },
       });
       expect(invalidTierRes.isError).toBe(true);
     } finally {

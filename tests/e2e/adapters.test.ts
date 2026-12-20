@@ -155,7 +155,7 @@ describe('Engine adapters', () => {
             if (name === 'query_graph' && args.query === 'impact') {
               return {
                 text: JSON.stringify({
-                  omissions: ['DYNAMIC_SPREAD'],
+                  omissions: [{ code: 'DYNAMIC_SPREAD', filePath: 'src/pages/Checkout.vue' }],
                   data: { nodes: [{ file: 'src/pages/Checkout.vue', edgeKind: 'renders' }] },
                 }),
               };
@@ -396,7 +396,7 @@ describe('Engine adapters', () => {
             if (name === 'map_workspace' && args.view === 'overview') {
               return { text: JSON.stringify({ workspaceRevision: 'rev:1:abc', data: {} }) };
             }
-            if (name === 'query_graph' && args.query === 'impact' && (args.target as { file?: string })?.file === 'src/file0.ts') {
+            if (name === 'query_graph' && args.query === 'impact' && (args.target as { file_path?: string })?.file_path === 'src/file0.ts') {
               return { isError: true, text: 'parse failure' };
             }
             return { text: JSON.stringify({ data: {} }) };
@@ -862,7 +862,7 @@ components:
               return { text: JSON.stringify({ data: { flows: [] } }) };
             }
             if (name === 'query_graph' && args.query === 'component_tree') {
-              const targetFile = (args.target as { file: string }).file;
+              const targetFile = (args.target as { file_path: string }).file_path;
               treeQueriedFiles.push(targetFile);
               if (targetFile === 'web/app/components/Bad.vue') {
                 return { isError: true, text: '[NOT_FOUND] Indexed file not found: "web/app/components/Bad.vue"' };
