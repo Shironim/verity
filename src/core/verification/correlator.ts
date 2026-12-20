@@ -341,5 +341,47 @@ export function correlateCrossEngineDrift(
     });
   }
 
+  // 4. Coverage Gap Detection for Newly Added OpenAPI Endpoints
+  const addedEndpoints = endpointChanges.filter((e) => e.change_code === 'ENDPOINT_ADDED' && Boolean(e.path));
+  if (addedEndpoints.length > 0) {
+    const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests?|spec)\/|\.(?:test|spec)\.[a-z0-9]+$/i;
+    const hasChangedTests = diff.changed_files.some((c) => TEST_FILE_RE.test(normPath(c.path)));
+    const flowSegEntries = flows
+      .map((flow) => ({
+        method: flow.method ? flow.method.toUpperCase() : undefined,
+        segs: parseUrlOriginAndSegments(flow.url).segs,
+      }))
+      .filter((entry) => entry.segs.length > 0);
+    const uiRouteSegEntries = uiPlan
+      .filter((t) => t.route !== UNMAPPED_UI_ROUTE_PLACEHOLDER)
+      .map((t) => parseUrlOriginAndSegments(t.route).segs)
+      .filter((segs) => segs.length > 0);
+    const seenCoverageGap = new Set<string>();
+
+    for (const ep of addedEndpoints) {
+      const epSegs = normalizePathSegments(ep.path);
+      if (epSegs.length === 0) continue;
+      const epMethod = ep.method ? ep.method.toUpperCase() : undefined;
+      const key = `${epMethod ?? 'ANY'}:${ep.path}`;
+      if (seenCoverageGap.has(key)) continue;
+      const hasMatchingFlow = flowSegEntries.some((f) => segmentsMatchEndpoint(f.segs, f.method, epSegs, epMethod));
+      const hasMatchingUiRoute = uiRouteSegEntries.some((rSegs) => segmentsMatchEndpoint(rSegs, undefined, epSegs, epMethod));
+      if (!hasChangedTests && !hasMatchingFlow && !hasMatchingUiRoute) {
+        seenCoverageGap.add(key);
+        const label = [epMethod, ep.path].filter(Boolean).join(' ');
+        findings.push({
+          id: `correlator:coverage-gap:${key}`,
+          engine: 'correlator',
+          severity: 'warning',
+          code: 'COVERAGE_GAP',
+          title: `New OpenAPI endpoint ${label} has no matching test or UI route in diff`,
+          file: ep.spec_file,
+          detail: `Endpoint ${label} was added${ep.spec_file ? ` in '${ep.spec_file}'` : ''}, but this diff includes no test file changes and no matching UI outbound flow or route.`,
+          remediation: `Add a contract/integration test covering ${label} or confirm it is intentionally backend-only and covered elsewhere.`,
+        });
+      }
+    }
+  }
+
   return { findings, ui_plan: uiPlan, limitations };
 }

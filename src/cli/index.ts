@@ -107,10 +107,10 @@ async function main(): Promise<void> {
 
     case 'verify': {
       const stringOpts = ['base', 'candidate', 'engines', 'tier', 'root'];
-      const badFlag = hasDisallowedFlags(flags, new Set([...stringOpts, 'json', 'summary', 'help', 'h']));
+      const badFlag = hasDisallowedFlags(flags, new Set([...stringOpts, 'onlyFailed', 'carryForwardPassed', 'json', 'summary', 'help', 'h']));
       const emptyOpt = hasEmptyStringFlags(flags, stringOpts);
       if (badFlag || duplicateFlags.size > 0 || positional.length > 1 || emptyOpt) {
-        failInput('Usage: verity verify [--base <ref>] [--candidate <ref|working-tree|staged>] [--engines <list>] [--tier <fast|full>] [--root <dir>] [--summary] [--json]');
+        failInput('Usage: verity verify [--base <ref>] [--candidate <ref|working-tree|staged>] [--engines <list>] [--only-failed] [--carry-forward-passed] [--tier <fast|full>] [--root <dir>] [--summary] [--json]');
       }
       const rawTier = parseStringFlag(flags.tier);
       if (rawTier !== undefined && rawTier !== 'fast' && rawTier !== 'full') {
@@ -122,6 +122,8 @@ async function main(): Promise<void> {
           base: parseStringFlag(flags.base),
           candidate: parseStringFlag(flags.candidate),
           engines: parseStringList(flags.engines),
+          onlyFailed: Boolean(flags.onlyFailed),
+          carryForwardPassed: Boolean(flags.carryForwardPassed),
           tier: rawTier,
           json: Boolean(flags.json),
           summary: Boolean(flags.summary),

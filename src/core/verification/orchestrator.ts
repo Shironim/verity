@@ -30,6 +30,7 @@ import type { VerificationTier } from '../foundation/types';
 import { runChecksLayer } from './checks';
 import { readOptionalVerificationConfig } from './config';
 import {
+  isValidRunId,
   loadLatestRun,
   loadRunById,
   publishRunRecord,
@@ -56,9 +57,12 @@ export interface VerifyDiffOptions {
   base?: string;
   candidate?: string;
   engines?: string[];
+  onlyFailed?: boolean;
+  carryForwardPassed?: boolean;
   tier?: VerificationTier;
   runtime?: AdapterRuntime;
   signal?: AbortSignal;
+  traceId?: string;
 }
 
 export interface RecordEvidenceOptions {
@@ -218,12 +222,56 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
     runtime,
   });
 
-  const engineFilter = options.engines?.length ? new Set(options.engines.map((e) => e.trim().toLowerCase())) : undefined;
+  const extraLimitations: string[] = [];
+  let carriedForwardRunId: string | undefined;
+  const carriedForwardLayers = new Map<string, LayerResult>();
+  let engineFilter = options.engines?.length ? new Set(options.engines.map((e) => e.trim().toLowerCase())) : undefined;
+  if (options.onlyFailed && !engineFilter) {
+    const latestRun = await loadLatestRun(workspaceRoot);
+    if (
+      latestRun !== 'NOT_FOUND' &&
+      latestRun !== 'INVALID' &&
+      latestRun.base_sha === diff.base_sha &&
+      latestRun.candidate === diff.candidate
+    ) {
+      const failedEngines = latestRun.layers
+        .filter(
+          (l) =>
+            l.status === 'FAIL' ||
+            l.status === 'UNKNOWN' ||
+            (l.status === 'WARN' && l.findings.some((f) => f.severity === 'blocking')),
+        )
+        .map((l) => l.engine.toLowerCase());
+      if (failedEngines.length > 0) {
+        engineFilter = new Set(failedEngines);
+        extraLimitations.push(`only_failed_from_run:${latestRun.run_id}`);
+        if (options.carryForwardPassed) {
+          carriedForwardRunId = latestRun.run_id;
+          for (const prevLayer of latestRun.layers) {
+            if (prevLayer.status === 'PASS') {
+              carriedForwardLayers.set(prevLayer.engine.toLowerCase(), prevLayer);
+            }
+          }
+        }
+      } else {
+        extraLimitations.push('only_failed_fallback_full');
+      }
+    } else {
+      extraLimitations.push('only_failed_fallback_full');
+    }
+  }
   const unstagedDrift = diff.candidate === 'staged' ? await listUnstagedWorkingTreeDrift(workspaceRoot) : [];
   const staticAdapters = [septumAdapter, strataAdapter, openapiAdapter];
 
   const layerPromises: Array<Promise<LayerResult>> = staticAdapters.map(async (adapter): Promise<LayerResult> => {
     if (engineFilter && !engineFilter.has(adapter.id)) {
+      const carried = carriedForwardLayers.get(adapter.id);
+      if (carried && carriedForwardRunId) {
+        return {
+          ...carried,
+          limitations: [...carried.limitations, `carried_forward_from_run:${carriedForwardRunId}`],
+        };
+      }
       return {
         engine: adapter.id,
         status: 'SKIPPED',
@@ -253,8 +301,17 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
     if ((adapter.id === 'strata' || (adapter.id === 'septum' && diff.unborn_head)) && unstagedDrift.length > 0) {
       return buildStagedDriftLayer(adapter.id, unstagedDrift);
     }
-    return adapter.execute({ diff, config, runtime, mode: 'verify', signal: options.signal });
+    return adapter.execute({ diff, config, runtime, mode: 'verify', signal: options.signal, traceId: options.traceId });
   });
+
+  const carryForwardIfAvailable = (engine: EngineId): LayerResult | undefined => {
+    const carried = carriedForwardLayers.get(engine);
+    if (!carried || !carriedForwardRunId) return undefined;
+    return {
+      ...carried,
+      limitations: [...carried.limitations, `carried_forward_from_run:${carriedForwardRunId}`],
+    };
+  };
 
   if (config?.checks.length && (!engineFilter || engineFilter.has('checks'))) {
     layerPromises.push(
@@ -262,6 +319,9 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
         ? Promise.resolve(buildStagedDriftLayer('checks', unstagedDrift))
         : runChecksLayer(workspaceRoot, config, options.signal, diff.changed_files.map((c) => c.path), tier),
     );
+  } else if (engineFilter && !engineFilter.has('checks')) {
+    const carried = carryForwardIfAvailable('checks');
+    if (carried) layerPromises.push(Promise.resolve(carried));
   }
   if (config?.runner && (!engineFilter || engineFilter.has('junit'))) {
     layerPromises.push(
@@ -269,9 +329,15 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
         ? Promise.resolve(buildStagedDriftLayer('junit', unstagedDrift))
         : runJUnitLayer(workspaceRoot, config.runner, options.signal),
     );
+  } else if (engineFilter && !engineFilter.has('junit')) {
+    const carried = carryForwardIfAvailable('junit');
+    if (carried) layerPromises.push(Promise.resolve(carried));
   }
   if (!engineFilter || engineFilter.has('integrity')) {
     layerPromises.push(runIntegrityLayer(diff, config));
+  } else {
+    const carried = carryForwardIfAvailable('integrity');
+    if (carried) layerPromises.push(Promise.resolve(carried));
   }
 
   const layers = await Promise.all(layerPromises);
@@ -302,7 +368,12 @@ export async function runDiffVerification(options: VerifyDiffOptions = {}): Prom
     changed_file_paths: diff.changed_files.map((c) => c.path),
     changed_files_count: diff.changed_files.length,
     engine_readiness: engineReadiness,
-    extra_limitations: correlation.limitations,
+    extra_limitations: [
+      ...correlation.limitations,
+      ...extraLimitations,
+      ...(diff.changed_files.length === 0 ? ['empty_diff_no_changes'] : []),
+      ...(engineFilter && engineFilter.size > 0 ? ['partial_engine_filter'] : []),
+    ],
   });
 
   const provenance = collectRunProvenance(workspaceRoot, diff.repo_root);
@@ -432,6 +503,9 @@ export async function getRunDossier(options: { rootDir?: string; runId?: string 
   current_diff_fingerprint?: string;
 }> {
   const workspaceRoot = await realpath(options.rootDir ?? process.cwd());
+  if (options.runId && !isValidRunId(options.runId)) {
+    throw new AdapterInputError(`Invalid runId format '${options.runId}'; expected UUID.`);
+  }
   const loaded = options.runId
     ? await loadRunById(workspaceRoot, options.runId)
     : await loadLatestRun(workspaceRoot);

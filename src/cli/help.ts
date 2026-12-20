@@ -36,7 +36,7 @@ Usage:
     case 'verify':
       console.log(`
 Usage:
-  verity verify [--base <ref>] [--candidate <ref|working-tree|staged>] [--engines <list>] [--tier <fast|full>] [--root <dir>] [--summary] [--json]
+  verity verify [--base <ref>] [--candidate <ref|working-tree|staged>] [--engines <list>] [--only-failed] [--carry-forward-passed] [--tier <fast|full>] [--root <dir>] [--summary] [--json]
 
 Exit codes:
   0  ALLOW (PASS)

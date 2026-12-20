@@ -96,7 +96,7 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
       type: 'object',
       additionalProperties: false,
       properties: {
-        rootDir: { type: 'string', description: 'Workspace root directory (defaults to cwd).' },
+        workspace_path: { type: 'string', description: 'Workspace root directory (defaults to cwd).' },
         files: { type: 'array', items: { type: 'string' }, description: 'Target workspace-relative files to inspect.' },
         query: { type: 'string', description: 'Optional task summary for context.' },
         verbosity: {
@@ -109,13 +109,13 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
     handler: async (args) => {
       try {
         const obj = asObject(args);
-        assertAllowedKeys(obj, new Set(['rootDir', 'files', 'query', 'verbosity']), 'verity_plan');
+        assertAllowedKeys(obj, new Set(['workspace_path', 'files', 'query', 'verbosity']), 'verity_plan');
         const verbosityRaw = optionalString(obj, 'verbosity') ?? 'compact';
         if (verbosityRaw !== 'summary' && verbosityRaw !== 'compact' && verbosityRaw !== 'full') {
           throw new AdapterInputError("Argument 'verbosity' must be 'summary', 'compact', or 'full'.");
         }
         const report = await planVerification({
-          rootDir: optionalString(obj, 'rootDir'),
+          rootDir: optionalString(obj, 'workspace_path'),
           files: optionalStringArray(obj, 'files'),
           query: optionalString(obj, 'query'),
           runtime: mcpRuntime,
@@ -135,13 +135,21 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
       type: 'object',
       additionalProperties: false,
       properties: {
-        rootDir: { type: 'string', description: 'Workspace root directory (defaults to cwd).' },
+        workspace_path: { type: 'string', description: 'Workspace root directory (defaults to cwd).' },
         base: { type: 'string', description: 'Git base ref/SHA (defaults to HEAD).' },
         candidate: { type: 'string', description: "Git candidate ref/SHA, 'working-tree', or 'staged' (defaults to working-tree)." },
         engines: {
           type: 'array',
           items: { type: 'string', enum: [...VALID_ENGINE_IDS] },
           description: 'Optional subset of engines to run: septum, strata, openapi, spector, checks, junit, integrity.',
+        },
+        only_failed: {
+          type: 'boolean',
+          description: 'Re-run only layers that failed, returned UNKNOWN, or had blocking warnings in the latest run for the same base SHA and candidate (falls back to full verification if none match).',
+        },
+        carry_forward_passed: {
+          type: 'boolean',
+          description: 'When used with only_failed, carry forward previously PASS layers marked with carried_forward_from_run:<run_id> instead of reporting them as SKIPPED.',
         },
         tier: {
           type: 'string',
@@ -158,7 +166,7 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
     handler: async (args) => {
       try {
         const obj = asObject(args);
-        assertAllowedKeys(obj, new Set(['rootDir', 'base', 'candidate', 'engines', 'tier', 'verbosity']), 'verity_verify');
+        assertAllowedKeys(obj, new Set(['workspace_path', 'base', 'candidate', 'engines', 'only_failed', 'carry_forward_passed', 'tier', 'verbosity']), 'verity_verify');
         const verbosityRaw = optionalString(obj, 'verbosity') ?? 'compact';
         if (verbosityRaw !== 'summary' && verbosityRaw !== 'compact' && verbosityRaw !== 'full') {
           throw new AdapterInputError("Argument 'verbosity' must be 'summary', 'compact', or 'full'.");
@@ -176,11 +184,21 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
             );
           }
         }
+        const onlyFailedRaw = obj.only_failed;
+        if (onlyFailedRaw !== undefined && typeof onlyFailedRaw !== 'boolean') {
+          throw new AdapterInputError("Argument 'only_failed' must be a boolean.");
+        }
+        const carryForwardRaw = obj.carry_forward_passed;
+        if (carryForwardRaw !== undefined && typeof carryForwardRaw !== 'boolean') {
+          throw new AdapterInputError("Argument 'carry_forward_passed' must be a boolean.");
+        }
         const result = await runDiffVerification({
-          rootDir: optionalString(obj, 'rootDir'),
+          rootDir: optionalString(obj, 'workspace_path'),
           base: optionalString(obj, 'base'),
           candidate: optionalString(obj, 'candidate'),
           engines: enginesRaw as EngineId[] | undefined,
+          onlyFailed: onlyFailedRaw,
+          carryForwardPassed: carryForwardRaw,
           tier: tierRaw,
           runtime: mcpRuntime,
         });
@@ -193,14 +211,14 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
   {
     name: 'verity_record_evidence',
     description:
-      'Attach live Spector UI verification evidence or a structured waiver to an existing runId. Strictly enforces diff_fingerprint match against the current workspace diff and re-evaluates the stacked gate.',
+      'Attach live Spector UI verification evidence or a structured waiver to an existing run_id. Strictly enforces diff_fingerprint match against the current workspace diff and re-evaluates the stacked gate.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
-      required: ['runId'],
+      required: ['run_id'],
       properties: {
-        rootDir: { type: 'string', description: 'Workspace root directory (defaults to cwd).' },
-        runId: { type: 'string', description: 'Existing run UUID from verity_verify.' },
+        workspace_path: { type: 'string', description: 'Workspace root directory (defaults to cwd).' },
+        run_id: { type: 'string', description: 'Existing run UUID from verity_verify.' },
         spector: {
           type: 'object',
           additionalProperties: false,
@@ -299,7 +317,7 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
     handler: async (args) => {
       try {
         const obj = asObject(args);
-        assertAllowedKeys(obj, new Set(['rootDir', 'runId', 'spector', 'waiver']), 'verity_record_evidence');
+        assertAllowedKeys(obj, new Set(['workspace_path', 'run_id', 'spector', 'waiver']), 'verity_record_evidence');
         const waiverRaw = obj.waiver;
         let waiver: { finding_id: string; reason: string; reviewer: string } | undefined;
         if (waiverRaw !== undefined) {
@@ -314,8 +332,8 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
           };
         }
         const updated = await recordRunEvidence({
-          rootDir: optionalString(obj, 'rootDir'),
-          runId: requiredString(obj, 'runId'),
+          rootDir: optionalString(obj, 'workspace_path'),
+          runId: requiredString(obj, 'run_id'),
           spector: obj.spector as SpectorEvidenceInput | undefined,
           waiver,
         });
@@ -333,22 +351,22 @@ export const VERITY_TOOLS: McpToolDefinition[] = [
       type: 'object',
       additionalProperties: false,
       properties: {
-        rootDir: { type: 'string', description: 'Workspace root directory (defaults to cwd).' },
-        runId: { type: 'string', description: 'Optional specific run UUID (defaults to latest run).' },
+        workspace_path: { type: 'string', description: 'Workspace root directory (defaults to cwd).' },
+        run_id: { type: 'string', description: 'Optional specific run UUID (defaults to latest run).' },
         format: { type: 'string', enum: ['markdown', 'pr-markdown', 'json'], description: "Output format: 'markdown' (default), 'pr-markdown', or 'json'." },
       },
     },
     handler: async (args) => {
       try {
         const obj = asObject(args);
-        assertAllowedKeys(obj, new Set(['rootDir', 'runId', 'format']), 'verity_dossier');
+        assertAllowedKeys(obj, new Set(['workspace_path', 'run_id', 'format']), 'verity_dossier');
         const format = optionalString(obj, 'format') ?? 'markdown';
         if (format !== 'markdown' && format !== 'pr-markdown' && format !== 'json') {
           throw new AdapterInputError("Argument 'format' must be 'markdown', 'pr-markdown', or 'json'.");
         }
         const result = await getRunDossier({
-          rootDir: optionalString(obj, 'rootDir'),
-          runId: optionalString(obj, 'runId'),
+          rootDir: optionalString(obj, 'workspace_path'),
+          runId: optionalString(obj, 'run_id'),
         });
         const text = format === 'json'
           ? JSON.stringify(result, null, 2)

@@ -8,6 +8,8 @@ export async function runVerifyCommand(options: {
   base?: string;
   candidate?: string;
   engines?: string[];
+  onlyFailed?: boolean;
+  carryForwardPassed?: boolean;
   tier?: VerificationTier;
   json?: boolean;
   summary?: boolean;
@@ -21,6 +23,8 @@ export async function runVerifyCommand(options: {
       base: options.base,
       candidate: options.candidate,
       engines: options.engines,
+      onlyFailed: options.onlyFailed,
+      carryForwardPassed: options.carryForwardPassed,
       tier: options.tier,
       signal: cancellation.signal,
     });

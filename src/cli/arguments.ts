@@ -18,6 +18,8 @@ export const BOOLEAN_FLAGS = new Set([
   'git',
   'staged',
   'summary',
+  'only-failed',
+  'carry-forward-passed',
 ]);
 
 export interface ParsedCliArgs {
