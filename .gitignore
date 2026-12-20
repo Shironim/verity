@@ -17,6 +17,10 @@ bin/
 .strata/
 
 .codex/
+.claude/
+.opencode/
+.mcp.json
+opencode.json
 .verity/
 .verity/verity.db
 .verity/verity.db-wal
