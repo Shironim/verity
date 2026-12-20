@@ -43,6 +43,9 @@ Diff-first verification orchestrator starting directly from `git diff`.
 | `base` | `string` | `'HEAD'` | Base Git ref or commit SHA. Automatically falls back to `EMPTY_TREE_SHA` (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`) when `HEAD` is unborn. |
 | `candidate` | `string` | `'working-tree'` | Candidate Git ref/SHA, `'staged'`, or `'working-tree'`. |
 | `engines` | `string[]` | all applicable | Optional subset filter: `septum`, `strata`, `openapi`, `spector`, `checks`, `junit`. |
+| `tier` | `'fast' \| 'full'` | `'full'` | `fast` scopes matching test files and skips `build`/`integration`; `full` runs all configured checks. |
+| `only_failed` | `boolean` | `false` | Re-runs only `FAIL`, `UNKNOWN`, and blocking `WARN` layers from the latest matching run (falls back to full verify if none matches). |
+| `carry_forward_passed` | `boolean` | `false` | Carries forward previously `PASS` layers from the latest matching run marked `carried_forward_from_run:<run_id>`. |
 | `verbosity` | `'summary' \| 'compact' \| 'full'` | `'compact'` | Response size mode: `compact` caps `related_files` & `ui_plan[].source_files` at 5 items; `summary` emits lean gate/layer counts; `full` returns the complete run record. |
 
 ### $O(1)$ Verify-Mode Fan-Out
@@ -50,7 +53,7 @@ Diff-first verification orchestrator starting directly from `git diff`.
 In `verify` mode, Verity avoids per-file $N+1$ MCP tool calls and executes workspace-level operations in parallel (`Promise.all`):
 
 1. **`septum`**: Normally one call to `septum_boundary` (`max_bytes: 524_288`). With an existing `HEAD`, candidate `staged` uses `scope: 'staged'`, candidate `working-tree` uses `scope: 'working_tree'`, and a commit/ref uses `scope: 'all'` with `snapshot: 'diff'`. If the baseline is missing, Verity retries the `all` audit without `snapshot`. An unborn `HEAD` uses `scope: 'all'` without a baseline diff.
-2. **`strata`**: `map_workspace(overview)` followed by parallel `health`, paginated `flows` and `routes` (`limit: 500`, `max_bytes: 262_144`, up to 5 pages), and `component_tree` only for up to 10 non-route UI components.
+2. **`strata`**: `map_workspace(overview)` followed by parallel `health`, paginated `flows` and `routes` (`limit: 500`, `max_bytes: 262_144`, up to 5 pages), and `component_tree` only for up to 10 non-route UI components. On OpenAPI-only diffs (`js_ts_files` and `ui_files` empty), `strata` runs only when `.strata`, `src`, `app`, `pages`, or `components` exists in the workspace root.
 3. **`openapi`**: Resolves affected root specs via YAML AST `$ref` closure, copies only the transitive closure (up to 128 files / 8 MiB) into a temp sandbox, and runs `openapi-mcp check --strict --json` and `diff --fail-on-breaking --json` (skipping `diff` on unborn `HEAD`).
 4. **`checks`** and **`junit`**: Runs optional `.verity/config.json` command `checks[]` (batches of 4) and `runner` (`{junit_report}` XML).
 
@@ -62,6 +65,7 @@ After the parallel fan-out completes, `correlateCrossEngineDrift` joins layer me
 | :--- | :--- | :--- | :--- |
 | **`FE_BE_CONTRACT_DRIFT`** | `blocking` *(or `warning` if origin is ambiguous)* | `openapi` (`endpoint_changes` where `breaking === true`) $\times$ `strata` (`flows`) $\times$ `git diff` | Emitted when an untouched frontend file calls an endpoint that received a breaking OpenAPI change. Cross-origin calls that do not match declared OpenAPI `servers` or `engines.openapi.service_origins` are skipped; cross-origin calls against specs with no declared origins downgrade to `warning`. |
 | **`PARTIAL_CLONE_UPDATE`** | `warning` | `strata` (`duplicateCandidates`, `templateClones`) $\times$ `git diff` | Emitted when one file in a duplicate/template clone pair changed (`aChanged !== bChanged`) while its twin remained untouched. |
+| **`COVERAGE_GAP`** | `warning` | `openapi` (`ENDPOINT_ADDED`) $\times$ `git diff` | Emitted when a newly added endpoint has no changed test file and no matching UI flow/route in the diff. |
 
 #### Indexed Segment-Safe URL Matching
 

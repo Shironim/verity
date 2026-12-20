@@ -15,7 +15,7 @@ AI coding agents frequently edit files *after* tests pass, weaken assertions to 
 5. **Fail-Closed Stacked Gate, Coverage Gap & PR Receipts (`--format pr-markdown`):** Engine errors, timeouts, `SQLITE_BUSY`, missing `required_engines`, and zero-engine runs (`UNVERIFIED`) all resolve to `BLOCK` (exit `2`). The correlator emits a `COVERAGE_GAP` warning when `ENDPOINT_ADDED` has no changed test file or UI flow coverage in the diff. `verity dossier --format pr-markdown` emits a portable `Verity Verification Receipt` for code review.
 6. **Progressive MCP Enhancement & Thin Invariants (`.verity/invariants.yml`):** Automatically correlates `septum`, `strata`, `openapi-mcp` (`FE_BE_CONTRACT_DRIFT`, `PARTIAL_CLONE_UPDATE`), and live `spector` Chrome checks when available, alongside optional path-glob invariants.
 
-For module contracts and bounds, see [docs/feature/README.md](docs/feature/README.md).
+For adapter contracts, configuration limits, and gate invariants, see [docs/site/index.md](docs/site/index.md) and [docs/site/reference/adapters-and-config.md](docs/site/reference/adapters-and-config.md).
 
 ## Installation & Quickstart
 
