@@ -29,8 +29,8 @@ jobs:
       - name: Run type check
         run: bun run typecheck
 
-      - name: Run test suite
-        run: bun test
+      - name: Run CI-safe test suite
+        run: bun run test:ci
 
       - name: Build package and declarations
         run: bun run build
