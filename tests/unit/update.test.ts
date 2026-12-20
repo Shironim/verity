@@ -54,7 +54,7 @@ describe('verity engine compatibility & update orchestration', () => {
       },
       probeVersionFn: (bin) => {
         if (bin.includes('septum')) return '0.5.4';
-        if (bin.includes('strata')) return '0.15.0';
+        if (bin.includes('strata')) return '0.16.0';
         return '1.2.0';
       },
     });
@@ -75,8 +75,8 @@ describe('verity engine compatibility & update orchestration', () => {
       if (u.includes('septum-mcp')) {
         return new Response(
           JSON.stringify({
-            'dist-tags': { latest: '0.8.0' },
-            versions: { '0.6.0': {}, '0.7.0': {}, '0.8.0': {} },
+            'dist-tags': { latest: '0.9.0' },
+            versions: { '0.6.0': {}, '0.8.0': {}, '0.9.0': {} },
           }),
           { status: 200 },
         );
@@ -109,8 +109,8 @@ describe('verity engine compatibility & update orchestration', () => {
 
     const septumEntry = report.engines?.find((e) => e.engine === 'septum');
     expect(septumEntry?.status).toBe('updated');
-    expect(septumEntry?.target_version).toBe('0.7.0');
-    expect(calls.some((c) => c.args[0] === 'update' && c.args[1] === '0.7.0')).toBe(true);
+    expect(septumEntry?.target_version).toBe('0.8.0');
+    expect(calls.some((c) => c.args[0] === 'update' && c.args[1] === '0.8.0')).toBe(true);
   });
 
   it('verity init installs missing engines from standalone repo and falls back when old engine lacks update command', async () => {

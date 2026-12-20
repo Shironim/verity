@@ -50,7 +50,7 @@ export const ENGINE_CATALOG: readonly EngineCatalogSpec[] = [
     binary_prefix: 'septum',
     role: 'Backend & polyglot architecture boundaries + symbol impact',
     min_version: '0.6.0',
-    tested_range: '>=0.6.0 <0.8.0',
+    tested_range: '>=0.6.0 <0.9.0',
     binary_candidates: ['septum', 'septum-mcp'],
     index_rel_path: '.septum/septum.db',
     install: {
@@ -67,7 +67,7 @@ export const ENGINE_CATALOG: readonly EngineCatalogSpec[] = [
     binary_prefix: 'strata',
     role: 'Frontend/TS clones, outbound HTTP flows, component & route impact',
     min_version: '0.13.0',
-    tested_range: '>=0.13.0 <0.15.0',
+    tested_range: '>=0.13.0 <0.16.0',
     binary_candidates: ['strata', 'strata-mcp'],
     index_rel_path: '.strata/graph.db',
     install: {
