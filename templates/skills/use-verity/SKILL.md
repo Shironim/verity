@@ -12,7 +12,7 @@ Verity verifies changes directly from `git diff` into a fail-closed gate (`ALLOW
 ## Core Loop
 
 1. **Before non-trivial edits (`verity_plan`):** Pass target `files` (or omit to inspect current diff). Check `matched_invariants`, duplicate/clone pairs, and blast-radius consumers before editing.
-2. **After edits (`verity_verify`):** Run with `base: "HEAD"` and `candidate: "working-tree"` (or `"staged"` / `<sha>`). Use `verbosity: "summary"` (CLI `--summary --json`) on large diffs to keep output lean; default `compact` caps `related_files` and `ui_plan[].source_files` at 5 items.
+2. **After edits (`verity_verify`):** Run with `base: "HEAD"` and `candidate: "working-tree"` (or `"staged"` / `<sha>`). Pass `tier: "fast"` (CLI `--tier fast`) during iteration, `only_failed: true` (`--only-failed`) to re-run only failing/blocking layers, and `carry_forward_passed: true` (`--carry-forward-passed`) to reuse prior `PASS` layers. Use `verbosity: "summary"` (CLI `--summary --json`) on large diffs to keep output lean; default `compact` caps `related_files` and `ui_plan[].source_files` at 5 items.
 3. **If `ui_plan` is non-empty (`verity_record_evidence`):** Verify each route in Chrome via Spector (`spector_tabs` → `spector_diagnose` → `spector_capture_screenshot`) and attach the result to `runId`.
 4. **Before commit/PR (`verity_dossier`):** Confirm the latest run is `ALLOW` and not `STALE`.
 
@@ -28,6 +28,7 @@ Verity verifies changes directly from `git diff` into a fail-closed gate (`ALLOW
 - **Finding triage:**
   - `PARTIAL_CLONE_UPDATE`: update the twin file or consolidate the clone.
   - `FE_BE_CONTRACT_DRIFT`: update the untouched frontend caller (or declare OpenAPI `servers` / `engines.openapi.service_origins` if flagged as an ambiguous-origin `warning`).
+  - `COVERAGE_GAP`: add tests or UI flow coverage for the newly added OpenAPI endpoint (`ENDPOINT_ADDED`).
   - `ENGINE_NOT_INSTALLED` / `ENGINE_NOT_INDEXED`: run the OS-specific install/init command from the dossier; Verity auto-detects binaries on the next run.
 
 ## Waivers & Configuration
