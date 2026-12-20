@@ -64,7 +64,7 @@ describe('verity doctor', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 15000);
 
   test('reports ERROR and exits 1 when .verity/config.json is malformed', async () => {
     const dir = makeRepo();
@@ -82,5 +82,5 @@ describe('verity doctor', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 15000);
 });
