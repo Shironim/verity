@@ -287,13 +287,17 @@ function ensureVerityMcpConfig(rootDir: string, agent: AgentTarget, mcpConfigFil
     const mcp = (base.mcp && typeof base.mcp === 'object' && !Array.isArray(base.mcp))
       ? (base.mcp as Record<string, unknown>)
       : {};
-    const servers = (mcp.servers && typeof mcp.servers === 'object' && !Array.isArray(mcp.servers))
-      ? (mcp.servers as Record<string, unknown>)
-      : {};
     const entry = { type: 'local', command: ['verity', 'mcp'], enabled: true };
     mcp.verity = entry;
-    servers.verity = entry;
-    mcp.servers = servers;
+    if (mcp.servers && typeof mcp.servers === 'object' && !Array.isArray(mcp.servers)) {
+      const legacyServers = { ...(mcp.servers as Record<string, unknown>) };
+      delete legacyServers.verity;
+      if (Object.keys(legacyServers).length === 0) {
+        delete mcp.servers;
+      } else {
+        mcp.servers = legacyServers;
+      }
+    }
     base.mcp = mcp;
     const next = `${JSON.stringify(base, null, 2)}\n`;
     const prev = existsSync(targetPath) ? readFileSync(targetPath, 'utf8') : '';
