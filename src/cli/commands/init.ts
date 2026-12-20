@@ -474,7 +474,7 @@ export async function handleInitCliCommand(options: InitCliOptions = {}): Promis
   const cwd = resolve(options.cwd || process.cwd());
   const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.BUN_TEST);
   const isCI = Boolean(process.env.CI || process.env.CONTINUOUS_INTEGRATION);
-  const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY && !options.json && !options.yes && !isTest && !isCI);
+  const interactive = process.stdin.isTTY && process.stdout.isTTY && !options.json && !options.yes && !isTest && !isCI;
 
   let agents = options.agents && options.agents.length > 0
     ? options.agents

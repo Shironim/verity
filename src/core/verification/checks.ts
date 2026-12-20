@@ -8,7 +8,7 @@ import type { CommandCheckConfig, CommandCheckEvidence, VerificationConfig } fro
 import { executeRunner, mergeProcessEnv, redactKnownSecrets, safeCommand } from '../foundation/process';
 import { findAffectedTestsByImportGraph } from './import-graph';
 
-const DEFAULT_CHECK_CONCURRENCY = 1;
+const DEFAULT_CHECK_CONCURRENCY = 2;
 const MAX_CHECK_CONCURRENCY = 4;
 const HEAVY_CHECK_KINDS = new Set(['test', 'build', 'integration', 'security']);
 
@@ -19,17 +19,61 @@ export function stripAnsi(text: string): string {
   return text.replace(ANSI_ESCAPE_RE, '');
 }
 
+const HIGH_SIGNAL_ERROR_RE = /\berror\b|\bFAIL\b|\bERROR\b|TS\d{4}:|AssertionError|SyntaxError|TypeError|ReferenceError/i;
+const SUMMARY_LINE_RE = /✖\s+\d+\s+problem|\b\d+\s+errors?\b|\bTests?\s+\d+\s+failed/i;
+
 export function extractCheckFailureDetail(stdout?: string, stderr?: string, maxChars = 800): string {
   const combined = stripAnsi([stderr?.trim(), stdout?.trim()].filter(Boolean).join('\n')).trim();
   if (!combined) return 'Check exited non-zero.';
   if (combined.length <= maxChars) return combined;
-  return `…\n${combined.slice(combined.length - (maxChars - 2))}`;
+
+  const lines = combined.split(/\r?\n/);
+  const picked: string[] = [];
+  const usedIdx = new Set<number>();
+  let usedChars = 0;
+  const pushLine = (idx: number): boolean => {
+    if (idx < 0 || idx >= lines.length || usedIdx.has(idx)) return true;
+    const line = lines[idx]!.trimEnd();
+    const cost = line.length + 1;
+    if (usedChars + cost > maxChars - 16) return false;
+    usedIdx.add(idx);
+    picked.push(line);
+    usedChars += cost;
+    return true;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!HIGH_SIGNAL_ERROR_RE.test(line)) continue;
+    // Include immediate preceding file header line if it looks like a path
+    if (i > 0 && !usedIdx.has(i - 1) && /^(?:\/|\.?\.?\/|[A-Za-z0-9_.-]+\/)/.test(lines[i - 1]!.trim())) {
+      pushLine(i - 1);
+    }
+    if (!pushLine(i)) break;
+  }
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (SUMMARY_LINE_RE.test(lines[i]!)) {
+      pushLine(i);
+      break;
+    }
+  }
+
+  if (picked.length > 0) {
+    return `…\n${picked.join('\n')}\n…`;
+  }
+
+  const start = combined.length - (maxChars - 2);
+  const nextNewline = combined.indexOf('\n', start);
+  const sliceStart = nextNewline !== -1 && nextNewline < combined.length - 1 ? nextNewline + 1 : start;
+  return `…\n${combined.slice(sliceStart)}`;
 }
 
 async function runSingleCheck(
   root: string,
   check: CommandCheckConfig,
   signal?: AbortSignal,
+  digestMemo?: Map<string, Promise<string | null>>,
 ): Promise<CommandCheckEvidence> {
   const started = new Date().toISOString();
   const environment = mergeProcessEnv(check.env);
@@ -52,7 +96,7 @@ async function runSingleCheck(
     result.reason_codes.push('CHECK_CANCELLED');
   } else {
     try {
-      const cacheKey = await computeCheckCacheKey(root, check);
+      const cacheKey = await computeCheckCacheKey(root, check, digestMemo);
       if (cacheKey) {
         const hit = await readCheckCache(cacheKey);
         if (hit) {
@@ -124,10 +168,11 @@ export async function runCommandChecks(
   concurrency = DEFAULT_CHECK_CONCURRENCY,
 ): Promise<CommandCheckEvidence[]> {
   const effectiveConcurrency = Math.max(1, Math.min(MAX_CHECK_CONCURRENCY, Math.floor(concurrency || DEFAULT_CHECK_CONCURRENCY)));
+  const digestMemo = new Map<string, Promise<string | null>>();
   const results: CommandCheckEvidence[] = [];
   for (let i = 0; i < checks.length; i += effectiveConcurrency) {
     const batch = checks.slice(i, i + effectiveConcurrency);
-    const batchResults = await Promise.all(batch.map((check) => runSingleCheck(root, check, signal)));
+    const batchResults = await Promise.all(batch.map((check) => runSingleCheck(root, check, signal, digestMemo)));
     results.push(...batchResults);
   }
   return results;
@@ -138,7 +183,7 @@ function normalizeMatchPath(input: string): string {
   return posix === '.' ? '' : posix;
 }
 
-const NON_CODE_DOC_OR_ASSET_RE = /(?:^|\/)(?:README[^/]*|CHANGELOG[^/]*|LICENSE[^/]*)$|\.(?:md|mdx|txt|rst|png|jpe?g|gif|webp|svg|ico|pdf|woff2?)$/i;
+const NON_CODE_DOC_OR_ASSET_RE = /(?:^|\/)(?:README[^/]*|CHANGELOG[^/]*|LICENSE[^/]*|\.gitignore|\.gitattributes|\.editorconfig)$|\.(?:md|mdx|txt|rst|png|jpe?g|gif|webp|svg|ico|pdf|woff2?)$/i;
 const CODE_CHECK_KINDS = new Set(['syntax', 'lint', 'typecheck', 'test', 'build', 'integration', 'security']);
 
 function isPureNonCodeDiff(changedFiles?: string[]): boolean {
@@ -148,11 +193,10 @@ function isPureNonCodeDiff(changedFiles?: string[]): boolean {
 
 export function shouldRunCheckForChangedFiles(check: CommandCheckConfig, changedFiles?: string[]): boolean {
   if (!changedFiles || changedFiles.length === 0) return true;
-  if (!check.inputs || check.inputs.length === 0) return true;
-
-  const normalizedInputs = check.inputs.map(normalizeMatchPath);
-  if (normalizedInputs.some((inp) => inp === '')) {
-    // Skip catch-all code checks when the diff only touches documentation/assets.
+  const normalizedInputs = (check.inputs ?? []).map(normalizeMatchPath);
+  const isCatchAll = normalizedInputs.length === 0 || normalizedInputs.some((inp) => inp === '');
+  if (isCatchAll) {
+    // Skip catch-all code checks when the diff only touches documentation/assets/VCS meta files.
     if (CODE_CHECK_KINDS.has(check.kind) && isPureNonCodeDiff(changedFiles)) {
       return false;
     }
@@ -368,9 +412,14 @@ export async function runChecksLayer(
   }
 
   const scopedFilesByCheckId = new Map<string, string[]>();
+  let hasUnscopedCompoundTest = false;
   const effectiveChecksToRun = checksToRun.map((chk) => {
     const scoped = resolveDiffScopedTestCheck(workspaceRoot, chk, changedFiles, tier);
-    if (scoped.scopedFiles) scopedFilesByCheckId.set(chk.id, scoped.scopedFiles);
+    if (scoped.scopedFiles) {
+      scopedFilesByCheckId.set(chk.id, scoped.scopedFiles);
+    } else if (tier === 'fast' && chk.kind === 'test' && !resolveScopedRunnerBase(chk)) {
+      hasUnscopedCompoundTest = true;
+    }
     return scoped.check;
   });
 
@@ -388,12 +437,15 @@ export async function runChecksLayer(
   for (const chk of checkResults) {
     if (chk.status === 'FAIL') {
       if (chk.required) anyFail = true;
+      const isToolMissing = chk.exit_code === 127;
       findings.push({
         id: `checks:fail:${chk.id}`,
         engine: 'checks',
         severity: chk.required ? 'blocking' : 'warning',
-        code: 'REQUIRED_CHECK_FAILED',
-        title: `Command check '${chk.id}' (${chk.kind}) failed with exit code ${chk.exit_code ?? '?'}`,
+        code: isToolMissing ? 'CHECK_TOOL_MISSING' : 'REQUIRED_CHECK_FAILED',
+        title: isToolMissing
+          ? `Command check '${chk.id}' (${chk.kind}) could not run: tool not found (exit code 127)`
+          : `Command check '${chk.id}' (${chk.kind}) failed with exit code ${chk.exit_code ?? '?'}`,
         detail: extractCheckFailureDetail(chk.stdout, chk.stderr, 800),
       });
     } else if (chk.status !== 'PASS') {
@@ -412,6 +464,9 @@ export async function runChecksLayer(
   const limitations = ['command_checks_use_process_exit_status'];
   if (scopedFilesByCheckId.size > 0) {
     limitations.push('diff_scoped_test_selection');
+  }
+  if (hasUnscopedCompoundTest) {
+    limitations.push('compound_test_script_not_diff_scoped');
   }
   if (skippedByInputs.length > 0) {
     limitations.push('some_checks_skipped_unchanged_inputs');

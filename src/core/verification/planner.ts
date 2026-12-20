@@ -31,6 +31,7 @@ export interface PlanOptions {
   files?: string[];
   query?: string;
   runtime?: AdapterRuntime;
+  traceId?: string;
 }
 
 export type DiffProfile = 'backend_only' | 'frontend_only' | 'fullstack' | 'non_code';
@@ -40,6 +41,7 @@ export interface PlanAgentGuidance {
   recommended_checks: string[];
   co_change_reminders: string[];
   requires_spector: boolean;
+  spector_recommended: boolean;
   next_actions: string[];
 }
 
@@ -70,6 +72,7 @@ function buildPlanAgentGuidance(
   targetFiles: string[],
   matchedInvariants: MatchedInvariant[],
   config: Awaited<ReturnType<typeof readOptionalVerificationConfig>>,
+  layers: LayerResult[] = [],
 ): PlanAgentGuidance {
   const diff_profile = classifyDiffProfile(diff);
   const matchingChecks = (config?.checks ?? []).filter((chk) => shouldRunCheckForChangedFiles(chk, targetFiles));
@@ -82,10 +85,17 @@ function buildPlanAgentGuidance(
     matchedInvariants.flatMap((inv) => inv.co_change_paths ?? []).filter((p) => !targetSet.has(p)),
   )];
 
+  const affectedRoutes = layers.flatMap((l) =>
+    Array.isArray(l.metadata?.affected_routes) ? (l.metadata.affected_routes as string[]) : [],
+  );
   const requires_spector = Boolean(
     matchedInvariants.some((inv) => inv.require_spector)
     || (config?.engines?.spector?.required_for_ui && (diff?.buckets.ui_files.length ?? 0) > 0),
   );
+  const spector_recommended =
+    requires_spector
+    || (diff?.buckets.ui_files.length ?? 0) > 0
+    || affectedRoutes.length > 0;
 
   const next_actions: string[] = [];
   if (co_change_reminders.length > 0) {
@@ -104,6 +114,8 @@ function buildPlanAgentGuidance(
   }
   if (requires_spector) {
     next_actions.push('UI changes require live Spector verification (concrete route URL + screenshot) via verity_record_evidence.');
+  } else if (spector_recommended) {
+    next_actions.push('UI files or affected routes detected; live Spector verification is recommended after edits (non-blocking).');
   }
   if (targetFiles.length > 0) {
     next_actions.push('Run verity_verify once edits are complete before committing or finishing.');
@@ -114,6 +126,7 @@ function buildPlanAgentGuidance(
     recommended_checks,
     co_change_reminders,
     requires_spector,
+    spector_recommended,
     next_actions: next_actions.slice(0, 4),
   };
 }
@@ -177,7 +190,7 @@ export async function planVerification(options: PlanOptions = {}): Promise<PlanR
   let standaloneReminders: string[] = [];
   if (syntheticDiff && targetFiles.length > 0) {
     const preflightAdapters = [septumAdapter, strataAdapter].filter((a) => a.shouldRun(syntheticDiff!, config));
-    const ran = await Promise.all(preflightAdapters.map((a) => a.execute({ diff: syntheticDiff!, config, runtime, mode: 'plan' })));
+    const ran = await Promise.all(preflightAdapters.map((a) => a.execute({ diff: syntheticDiff!, config, runtime, mode: 'plan', traceId: options.traceId })));
     layers.push(...ran);
 
     const patchResult = syntheticDiff.diff_fingerprint !== '0'.repeat(64)
@@ -187,7 +200,7 @@ export async function planVerification(options: PlanOptions = {}): Promise<PlanR
     standaloneReminders = crossFindings.flatMap((f) => f.related_files ?? []).filter(Boolean);
   }
 
-  const agent_guidance = buildPlanAgentGuidance(syntheticDiff, targetFiles, matchedInvariants, config);
+  const agent_guidance = buildPlanAgentGuidance(syntheticDiff, targetFiles, matchedInvariants, config, layers);
   if (standaloneReminders.length > 0) {
     agent_guidance.co_change_reminders = [...new Set([...agent_guidance.co_change_reminders, ...standaloneReminders])];
   }

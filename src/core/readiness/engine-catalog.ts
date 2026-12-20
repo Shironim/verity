@@ -1,5 +1,5 @@
 export type EcosystemEngineId = 'septum' | 'strata' | 'openapi' | 'spector';
-export type EngineReadinessStatus = 'ready' | 'needs_init' | 'missing' | 'disabled';
+export type EngineReadinessStatus = 'ready' | 'empty_index' | 'needs_init' | 'missing' | 'disabled';
 
 export interface EngineInstallCommands {
   bun?: string;
@@ -24,6 +24,7 @@ export interface EngineReadinessEntry {
   binary_path?: string;
   index_path?: string;
   index_present?: boolean;
+  files_indexed?: number;
   install: EngineInstallCommands;
   recommended_action?: string;
 }

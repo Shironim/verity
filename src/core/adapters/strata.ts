@@ -1,6 +1,7 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { runStrataInProcessSession } from './in-process-bridge';
 import { withEngineLock } from '../foundation/lock';
-import { VerityTelemetry } from '../telemetry/telemetry';
 import type { GitDiffSnapshot } from '../foundation/git-diff';
 import type { VerificationConfig } from '../foundation/types';
 import { normalizeWorkspaceRelPath } from '../foundation/workspace-files';
@@ -85,7 +86,12 @@ async function fetchPaginatedStrataList(
   return { items: collected, truncated: true };
 }
 
-function extractEnvelopeData(raw: unknown): { revision?: string; data: Record<string, unknown>; omissions: string[] } {
+function extractEnvelopeData(raw: unknown): {
+  revision?: string;
+  data: Record<string, unknown>;
+  omissions: string[];
+  rawOmissions: Array<Record<string, unknown> | string>;
+} {
   const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const data = (obj.data && typeof obj.data === 'object' ? obj.data : obj) as Record<string, unknown>;
   const revision = typeof obj.workspaceRevision === 'string'
@@ -93,11 +99,13 @@ function extractEnvelopeData(raw: unknown): { revision?: string; data: Record<st
     : typeof data.workspaceRevision === 'string'
       ? data.workspaceRevision
       : undefined;
-  const omissions = Array.isArray(obj.omissions)
-    ? obj.omissions.map((o) => (typeof o === 'string' ? o : String((o as Record<string, unknown>)?.code ?? '')))
-      .filter(Boolean)
+  const rawOmissions = Array.isArray(obj.omissions)
+    ? (obj.omissions as Array<Record<string, unknown> | string>)
     : [];
-  return { revision, data, omissions };
+  const omissions = rawOmissions
+    .map((o) => (typeof o === 'string' ? o : String((o as Record<string, unknown>)?.code ?? '')))
+    .filter(Boolean);
+  return { revision, data, omissions, rawOmissions };
 }
 
 function resolveRelPath(workspaceRoot: string, rawPath: unknown): string | undefined {
@@ -125,11 +133,20 @@ export const strataAdapter: VerifierAdapter = {
 
   shouldRun(diff: GitDiffSnapshot, config?: VerificationConfig): boolean {
     if (config?.engines?.strata?.enabled === false) return false;
-    return (
-      diff.buckets.js_ts_files.length > 0 ||
-      diff.buckets.ui_files.length > 0 ||
-      diff.buckets.openapi_files.length > 0
-    );
+    if (diff.buckets.js_ts_files.length > 0 || diff.buckets.ui_files.length > 0) {
+      return true;
+    }
+    if (diff.buckets.openapi_files.length > 0) {
+      const root = diff.workspace_root;
+      return (
+        existsSync(join(root, '.strata')) ||
+        existsSync(join(root, 'src')) ||
+        existsSync(join(root, 'app')) ||
+        existsSync(join(root, 'pages')) ||
+        existsSync(join(root, 'components'))
+      );
+    }
+    return false;
   },
 
   async execute(ctx: AdapterExecutionContext): Promise<LayerResult> {
@@ -152,7 +169,7 @@ export const strataAdapter: VerifierAdapter = {
         const limitations: string[] = ['static_ast_and_graph_only'];
 
         const runStrataAudit = async (rawSession: import('./types').McpSession) => {
-            const traceId = VerityTelemetry.getActiveTraceId();
+            const traceId = ctx.traceId;
             const session: import('./types').McpSession = traceId
               ? {
                   ...rawSession,
@@ -164,7 +181,7 @@ export const strataAdapter: VerifierAdapter = {
                 }
               : rawSession;
             const overviewRes = await session.callTool('map_workspace', {
-              root: diff.workspace_root,
+              workspace_path: diff.workspace_root,
               view: 'overview',
               format: 'json',
             });
@@ -192,10 +209,15 @@ export const strataAdapter: VerifierAdapter = {
             const hasRoutes =
               (typeof overviewTotals.routes === 'number' && overviewTotals.routes > 0) ||
               (typeof overviewTotals.routeCount === 'number' && overviewTotals.routeCount > 0);
+            const hasFlows =
+              (typeof overviewTotals.flows === 'number' && overviewTotals.flows > 0) ||
+              (typeof overviewTotals.outboundFlows === 'number' && overviewTotals.outboundFlows > 0) ||
+              (typeof overviewTotals.outboundHttpFlows === 'number' && overviewTotals.outboundHttpFlows > 0);
             const hasHttpSurface =
               diff.buckets.openapi_files.length > 0 ||
               diff.buckets.ui_files.length > 0 ||
               hasRoutes ||
+              hasFlows ||
               hasWebFramework;
             const hasFlowRelevantDiff =
               diff.buckets.openapi_files.length > 0 ||
@@ -209,7 +231,7 @@ export const strataAdapter: VerifierAdapter = {
 
             const [healthRes, flowsPaged, routesPaged] = await Promise.all([
               session.callTool('map_workspace', {
-                root: diff.workspace_root,
+                workspace_path: diff.workspace_root,
                 view: 'health',
                 categories: ['duplicateCandidates', 'templateClones', 'circularDependencies', 'stateCouplingHotspots'],
                 max_bytes: STRATA_MAP_MAX_BYTES,
@@ -220,7 +242,7 @@ export const strataAdapter: VerifierAdapter = {
                 ? fetchPaginatedStrataList(
                     (name, toolArgs) => session.callTool(name, toolArgs),
                     {
-                      root: diff.workspace_root,
+                      workspace_path: diff.workspace_root,
                       view: 'flows',
                       ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
                       format: 'json',
@@ -232,7 +254,7 @@ export const strataAdapter: VerifierAdapter = {
                 ? fetchPaginatedStrataList(
                     (name, toolArgs) => session.callTool(name, toolArgs),
                     {
-                      root: diff.workspace_root,
+                      workspace_path: diff.workspace_root,
                       view: 'routes',
                       ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
                       format: 'json',
@@ -297,7 +319,11 @@ export const strataAdapter: VerifierAdapter = {
 
             const perFileResults: Array<{
               file: string;
-              impact?: { data: Record<string, unknown>; omissions: string[] };
+              impact?: {
+                data: Record<string, unknown>;
+                omissions: string[];
+                rawOmissions: Array<Record<string, unknown> | string>;
+              };
               tree?: Record<string, unknown>;
             }> = [];
             const failedFiles: Array<{ file: string; reason: string }> = [];
@@ -311,9 +337,9 @@ export const strataAdapter: VerifierAdapter = {
                   const [impactRes, treeRes] = await Promise.all([
                     needImpact
                       ? session.callTool('query_graph', {
-                          root: diff.workspace_root,
+                          workspace_path: diff.workspace_root,
                           query: 'impact',
-                          target: { file },
+                          target: { file_path: file },
                           direction: 'up',
                           ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
                           format: 'json',
@@ -321,9 +347,9 @@ export const strataAdapter: VerifierAdapter = {
                       : Promise.resolve(null),
                     needTree
                       ? session.callTool('query_graph', {
-                          root: diff.workspace_root,
+                          workspace_path: diff.workspace_root,
                           query: 'component_tree',
-                          target: { file },
+                          target: { file_path: file },
                           direction: 'up',
                           ...(expectedRevision ? { expected_revision: expectedRevision } : {}),
                           format: 'json',
@@ -507,8 +533,11 @@ export const strataAdapter: VerifierAdapter = {
         }
 
         // 4. Outbound HTTP flows (workspace-wide from 1 SQL query via map_workspace(view: 'flows'))
+        // In pre-edit 'plan' mode, scope flows to target files so summary output stays focused.
+        const filterFlowsToChanged = ctx.mode === 'plan' && changedSet.size > 0;
         for (const flow of flowItems) {
           const file = resolveRelPath(diff.workspace_root, flow.workspacePath ?? flow.filePath ?? flow.relPath ?? flow.file ?? flow.sourceFile);
+          if (filterFlowsToChanged && (!file || !changedSet.has(file))) continue;
           const url = typeof flow.url === 'string' ? flow.url : typeof flow.path === 'string' ? flow.path : undefined;
           const rawUrl = typeof flow.rawUrl === 'string'
             ? flow.rawUrl
@@ -570,12 +599,33 @@ export const strataAdapter: VerifierAdapter = {
                   ? entry.impact.data.items
                   : []
             ) as Array<Record<string, unknown>>;
-            const hasDynamicSpread = entry.impact.omissions.includes('DYNAMIC_SPREAD');
+            const dynamicSpreadFiles = new Set<string>();
+            for (const o of entry.impact.rawOmissions) {
+              if (!o || typeof o === 'string') continue;
+              if (String(o.code ?? '') !== 'DYNAMIC_SPREAD') continue;
+              const rawOmissionFile = resolveRelPath(
+                diff.workspace_root,
+                o.filePath ?? o.relPath ?? o.file ?? o.path,
+              );
+              const omissionPkgKey = typeof o.packageKey === 'string' && o.packageKey && o.packageKey !== '.'
+                ? o.packageKey.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+                : null;
+              const omissionFile = rawOmissionFile && omissionPkgKey && !rawOmissionFile.startsWith(`${omissionPkgKey}/`)
+                ? `${omissionPkgKey}/${rawOmissionFile}`
+                : rawOmissionFile;
+              if (omissionFile) dynamicSpreadFiles.add(omissionFile);
+            }
             for (const node of impactNodes) {
-              const consumerFile = resolveRelPath(diff.workspace_root, node.relPath ?? node.file ?? node.filePath ?? node.path);
+              const rawConsumerFile = resolveRelPath(diff.workspace_root, node.relPath ?? node.file ?? node.filePath ?? node.path);
+              const pkgKey = typeof node.packageKey === 'string' && node.packageKey && node.packageKey !== '.'
+                ? node.packageKey.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+                : null;
+              const consumerFile = rawConsumerFile && pkgKey && !rawConsumerFile.startsWith(`${pkgKey}/`)
+                ? `${pkgKey}/${rawConsumerFile}`
+                : rawConsumerFile;
               if (consumerFile && consumerFile !== entry.file) {
                 const kind = typeof node.edgeKind === 'string' ? node.edgeKind : 'impact';
-                const omission = hasDynamicSpread ? 'DYNAMIC_SPREAD' : undefined;
+                const omission = dynamicSpreadFiles.has(consumerFile) ? 'DYNAMIC_SPREAD' : undefined;
                 const key = `${entry.file}::${consumerFile}::${kind}::${omission ?? ''}`;
                 if (!seenConsumers.has(key)) {
                   seenConsumers.add(key);

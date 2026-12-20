@@ -82,6 +82,7 @@ export interface GitDiffSnapshot {
 }
 
 const UI_EXT_RE = /\.(?:vue|svelte|astro|tsx|jsx|css|scss|sass|less|html)$/i;
+const FRONTEND_PATH_RE = /(?:^|\/)(?:web\/ui|ui|frontend|client|pages|components|hooks|state|composables|stores|views|layouts|screens|styles|assets)\//i;
 const JS_TS_EXT_RE = /\.(?:[cm]?[jt]sx?|vue|svelte|astro)$/i;
 const NON_JS_BACKEND_EXT_RE = /\.(?:go|py|php|rs|java|cs|rb|kt|scala|sql)$/i;
 export const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__|spec|e2e)\/|(?:^|\/)test_[^/]+\.py$|[._](?:test|spec)\.[^./]+$|Tests?\.(?:php|java|cs)$/i;
@@ -202,13 +203,13 @@ export function classifyChangedFiles(entries: ChangedFileEntry[]): DiffFileBucke
     if (CONFIG_FILE_RE.test(p)) {
       buckets.config_files.push(p);
     }
-    if (UI_EXT_RE.test(p)) {
+    if (UI_EXT_RE.test(p) || (JS_TS_EXT_RE.test(p) && FRONTEND_PATH_RE.test(p))) {
       buckets.ui_files.push(p);
     }
     if (JS_TS_EXT_RE.test(p)) {
       buckets.js_ts_files.push(p);
     }
-    if (NON_JS_BACKEND_EXT_RE.test(p) || /\.(?:[cm]?[jt]s)$/i.test(p)) {
+    if (NON_JS_BACKEND_EXT_RE.test(p) || (/\.(?:[cm]?[jt]s)$/i.test(p) && (!FRONTEND_PATH_RE.test(p) || /(?:^|\/)(?:pages\/api|app\/api|server)\//i.test(p)))) {
       buckets.backend_files.push(p);
     }
   }
@@ -425,7 +426,7 @@ export async function collectGitDiff(
   }
 
   const rawDiffHash = createHash('sha256').update(rawMeta).digest('hex');
-  const candidateLabel: GitDiffCandidateKind | string = isStaged ? 'staged' : (candidateSha ?? 'working-tree');
+  const candidateLabel: string = isStaged ? 'staged' : (candidateSha ?? 'working-tree');
   const candidateKind: GitDiffCandidateKind = isStaged ? 'staged' : candidateSha ? 'commit' : 'working-tree';
   const contentFingerprint = (isWorkingTree || isStaged)
     ? createHash('sha256')
@@ -486,7 +487,7 @@ async function readGitBlob(
     return Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout);
   } catch (error) {
     const err = error as { stderr?: Buffer | string; code?: string | number };
-    const stderr = Buffer.isBuffer(err.stderr) ? err.stderr.toString('utf8') : String(err.stderr ?? '');
+    const stderr = Buffer.isBuffer(err.stderr) ? err.stderr.toString('utf8') : (err.stderr ?? '');
     if (/exists on disk, but not in|does not exist in|path .* not in|invalid object name/i.test(stderr) || err.code === 128) {
       return null;
     }

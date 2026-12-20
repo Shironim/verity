@@ -1,6 +1,6 @@
+import { createHash } from 'node:crypto';
 import { runSeptumInProcessSession } from './in-process-bridge';
 import { withEngineLock } from '../foundation/lock';
-import { VerityTelemetry } from '../telemetry/telemetry';
 import type { GitDiffSnapshot } from '../foundation/git-diff';
 import type { VerificationConfig } from '../foundation/types';
 import {
@@ -28,6 +28,7 @@ interface SeptumViolation {
   code?: string;
   source_file?: string;
   file_path?: string;
+  file?: string;
   target_file?: string;
   source_domain?: string;
   target_domain?: string;
@@ -36,15 +37,19 @@ interface SeptumViolation {
   cycle?: string[];
 }
 
-function mapViolationToFinding(v: SeptumViolation, index: number, severity: 'blocking' | 'warning' | 'info'): DriftFinding {
+function mapViolationToFinding(v: SeptumViolation, severity: 'blocking' | 'warning' | 'info'): DriftFinding {
   const rawCode = (v.rule || v.code || 'BOUNDARY_VIOLATION').toUpperCase();
   const isCycle = rawCode.includes('CIRCULAR');
   const isUnmapped = rawCode.includes('UNMAPPED');
   const code = isCycle ? 'CIRCULAR_DEPENDENCY' : isUnmapped ? 'UNMAPPED_DOMAIN' : 'BOUNDARY_VIOLATION';
-  const file = v.source_file || v.file_path;
+  const file = v.source_file || v.file_path || v.file;
   const related = v.target_file ? [v.target_file] : v.cycle;
+  const stableHash = createHash('sha256')
+    .update(`${code}\0${file ?? ''}\0${v.line ?? ''}\0${(related ?? []).join(',')}\0${v.message ?? ''}`)
+    .digest('hex')
+    .slice(0, 10);
   return {
-    id: `septum:${code}:${file ?? 'workspace'}:${index}`,
+    id: `septum:${code}:${file ?? 'workspace'}:${stableHash}`,
     engine: 'septum',
     severity,
     code,
@@ -75,7 +80,7 @@ export const septumAdapter: VerifierAdapter = {
 
   async execute(ctx: AdapterExecutionContext): Promise<LayerResult> {
     const started = Date.now();
-    const { diff, config, runtime, signal } = ctx;
+    const { diff, config, runtime, signal, mode } = ctx;
     const cfg = config?.engines?.septum;
     const timeoutMs = cfg?.timeout_ms ?? 45_000;
     const resolved = !cfg?.command && runtime.supportsInProcess
@@ -90,7 +95,7 @@ export const septumAdapter: VerifierAdapter = {
         const limitations: string[] = ['static_source_imports_only'];
 
         const runSeptumAudit = async (rawSession: import('./types').McpSession) => {
-            const traceId = VerityTelemetry.getActiveTraceId();
+            const traceId = ctx.traceId;
             const session: import('./types').McpSession = traceId
               ? {
                   ...rawSession,
@@ -102,9 +107,17 @@ export const septumAdapter: VerifierAdapter = {
                 }
               : rawSession;
             // Tier 1: O(1) authoritative boundary audit covering 100% of changed/workspace files.
-            // Use 'staged' for index diffs, 'working_tree' for local edits, and 'all' for committed diffs or unborn repos.
-            const scope =
-              diff.candidate === 'staged' && !diff.unborn_head
+            // In pre-edit 'plan' mode, audit the requested target files directly (scope: 'file')
+            // instead of 'working_tree' (which returns approved on a clean working tree).
+            // Otherwise use 'staged' for index diffs, 'working_tree' for local edits, and 'all' for committed diffs or unborn repos.
+            const planTargetFiles =
+              mode === 'plan'
+                ? diff.changed_files.filter((c) => c.status !== 'D').map((c) => c.path)
+                : [];
+            const usePlanFileScope = planTargetFiles.length > 0;
+            const scope = usePlanFileScope
+              ? 'file'
+              : diff.candidate === 'staged' && !diff.unborn_head
                 ? 'staged'
                 : diff.candidate === 'working-tree' && !diff.unborn_head
                   ? 'working_tree'
@@ -113,6 +126,7 @@ export const septumAdapter: VerifierAdapter = {
             let boundaryRes = await session.callTool('septum_boundary', {
               workspace_path: diff.workspace_root,
               scope,
+              ...(usePlanFileScope ? { file_paths: planTargetFiles } : {}),
               ...(usedSnapshotDiff ? { snapshot: 'diff' } : {}),
               max_bytes: SEPTUM_BOUNDARY_MAX_BYTES,
               format: 'json',
@@ -197,6 +211,7 @@ export const septumAdapter: VerifierAdapter = {
                         action: 'impact',
                         query: symbolName,
                         file_path: file,
+                        limit: 25,
                         format: 'json',
                       }),
                     ),
@@ -276,8 +291,8 @@ export const septumAdapter: VerifierAdapter = {
           ? (boundary.baseline_violations as SeptumViolation[])
           : [];
 
-        newViolations.forEach((v, idx) => findings.push(mapViolationToFinding(v, idx, 'blocking')));
-        baselineViolations.slice(0, 10).forEach((v, idx) => findings.push(mapViolationToFinding(v, idx + 1000, 'info')));
+        newViolations.forEach((v) => findings.push(mapViolationToFinding(v, 'blocking')));
+        baselineViolations.slice(0, 10).forEach((v) => findings.push(mapViolationToFinding(v, 'info')));
 
         const consumerKindPriority = (kind: string): number => {
           if (kind === 'call' || kind === 'call_site') return 3;
@@ -378,9 +393,16 @@ export const septumAdapter: VerifierAdapter = {
         }
 
         const hasBlocking = findings.some((f) => f.severity === 'blocking');
+        const isApprovedLike = boundaryStatus === 'approved' || boundaryStatus === 'out_of_scope';
+        const layerStatus =
+          boundaryStatus === 'rejected' || hasBlocking
+            ? 'FAIL'
+            : isApprovedLike
+              ? 'PASS'
+              : 'UNKNOWN';
         return {
           engine: 'septum',
-          status: hasBlocking ? 'FAIL' : 'PASS',
+          status: layerStatus,
           duration_ms: Date.now() - started,
           findings,
           limitations,

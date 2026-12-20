@@ -394,6 +394,10 @@ export async function updateRunRecordAtomic(
   });
 }
 
+export function isValidRunId(runId: string): boolean {
+  return UUID_RE.test(runId);
+}
+
 export async function loadRunById(rootDir: string, runId: string): Promise<VerityRunRecord | 'NOT_FOUND' | 'INVALID'> {
   if (!UUID_RE.test(runId)) return 'INVALID';
   const workspaceRoot = await realpath(rootDir);

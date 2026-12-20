@@ -6,6 +6,7 @@ import { parseDocument } from 'yaml';
 import { EMPTY_TREE_SHA, readGitFileAtCommit, readGitFileAtIndex, type GitDiffSnapshot } from '../foundation/git-diff';
 import type { VerificationConfig } from '../foundation/types';
 import { isWithin, readBoundedWorkspaceFile } from '../foundation/workspace-files';
+import { loadOpenApiEngineModule } from './in-process-bridge';
 import {
   extractJsonFromMcpText,
   resolveAdapterCommand,
@@ -262,8 +263,11 @@ export const openapiAdapter: VerifierAdapter = {
     const started = Date.now();
     const { diff, config, runtime, signal } = ctx;
     const cfg = config?.engines?.openapi;
-    const resolved = resolveAdapterCommand(cfg?.command, ['openapi-mcp'], diff.workspace_root, runtime);
-    if (!resolved) {
+    const openApiEngine = !cfg?.command && runtime.supportsInProcess ? await loadOpenApiEngineModule() : null;
+    const resolved = openApiEngine
+      ? null
+      : resolveAdapterCommand(cfg?.command, ['openapi-mcp'], diff.workspace_root, runtime);
+    if (!openApiEngine && !resolved) {
       return {
         engine: 'openapi',
         status: 'SKIPPED',
@@ -273,7 +277,8 @@ export const openapiAdapter: VerifierAdapter = {
       };
     }
 
-    const { bin, prefixArgs } = resolved;
+    const bin = resolved?.bin ?? '';
+    const prefixArgs = resolved?.prefixArgs ?? [];
     const timeoutMs = cfg?.timeout_ms ?? 30_000;
     const findings: DriftFinding[] = [];
     const endpointChanges: EndpointChangeRef[] = [];
@@ -368,85 +373,164 @@ export const openapiAdapter: VerifierAdapter = {
         specServerUrls.set(specRel, extracted);
         return extracted;
       };
-      for (const specRel of targetSpecs) {
-        const changedMeta = diff.changed_files.find((c) => c.path === specRel);
-        if (changedMeta?.status === 'D') continue;
-
-        const checkRes = await runtime.runCommand(
-          bin,
-          [...prefixArgs, 'check', '--root', checkRoot, '--spec', specRel, '--strict', '--json'],
-          { cwd: checkRoot, timeoutMs, signal },
-        );
-        if (checkRes.timed_out) {
-          sawInfraUnknown = true;
+      const activeCheckSpecs = targetSpecs.filter(
+        (specRel) => diff.changed_files.find((c) => c.path === specRel)?.status !== 'D',
+      );
+      const pushDiagnosticIssues = (specRel: string, parsed: Record<string, unknown>): boolean => {
+        const issues = Array.isArray(parsed.issues) ? (parsed.issues as Array<Record<string, unknown>>) : [];
+        let sawErrorIssue = false;
+        for (const issue of issues) {
+          const sev = String(issue.severity ?? 'error').toLowerCase();
+          const isErr = sev === 'error';
+          if (isErr) sawErrorIssue = true;
           findings.push({
-            id: `openapi:timeout:${specRel}`,
+            id: `openapi:diag:${specRel}:${String(issue.code ?? 'ISSUE')}:${String(issue.line ?? 0)}`,
             engine: 'openapi',
-            severity: 'warning',
-            code: 'ENGINE_TIMED_OUT',
-            title: `OpenAPI check timed out for ${specRel}`,
+            severity: isErr ? 'blocking' : sev === 'warning' ? 'warning' : 'info',
+            code: 'API_SPEC_INVALID',
+            title: String(issue.message ?? issue.code ?? 'OpenAPI diagnostic'),
             file: specRel,
-            detail: 'openapi-mcp check exceeded timeout.',
+            ...(typeof issue.line === 'number' ? { line: issue.line } : {}),
+            detail: `${String(issue.code ?? 'DIAGNOSTIC')}: ${String(issue.message ?? '')}`,
           });
-          continue;
         }
-        if (checkRes.stdout.trim()) {
-          try {
-            const parsed = extractJsonFromMcpText(checkRes.stdout) as Record<string, unknown>;
-            const issues = Array.isArray(parsed.issues) ? (parsed.issues as Array<Record<string, unknown>>) : [];
-            let sawErrorIssue = false;
-            for (const issue of issues) {
-              const sev = String(issue.severity ?? 'error').toLowerCase();
-              const isErr = sev === 'error';
-              if (isErr) sawErrorIssue = true;
-              findings.push({
-                id: `openapi:diag:${specRel}:${String(issue.code ?? 'ISSUE')}:${String(issue.line ?? 0)}`,
-                engine: 'openapi',
-                severity: isErr ? 'blocking' : sev === 'warning' ? 'warning' : 'info',
-                code: 'API_SPEC_INVALID',
-                title: String(issue.message ?? issue.code ?? 'OpenAPI diagnostic'),
-                file: specRel,
-                ...(typeof issue.line === 'number' ? { line: issue.line } : {}),
-                detail: `${String(issue.code ?? 'DIAGNOSTIC')}: ${String(issue.message ?? '')}`,
-              });
-            }
-            if (checkRes.exit_code !== 0 && !sawErrorIssue) {
-              sawInfraUnknown = true;
-              findings.push({
-                id: `openapi:exit:${specRel}`,
-                engine: 'openapi',
-                severity: 'warning',
-                code: 'ENGINE_EXECUTION_FAILED',
-                title: `openapi-mcp check exited with code ${checkRes.exit_code} for ${specRel}`,
-                file: specRel,
-                detail: 'Non-zero exit code returned without an error-severity issue in JSON output.',
-              });
-            }
-          } catch {
-            if (checkRes.exit_code !== 0) {
-              sawInfraUnknown = true;
-              findings.push({
-                id: `openapi:parse-err:${specRel}`,
-                engine: 'openapi',
-                severity: 'warning',
-                code: 'ENGINE_EXECUTION_FAILED',
-                title: `Unable to parse openapi-mcp check output for ${specRel}`,
-                file: specRel,
-                detail: (checkRes.stderr || checkRes.stdout).slice(0, 500),
-              });
-            }
-          }
-        } else if (checkRes.exit_code !== 0) {
-          sawInfraUnknown = true;
-          findings.push({
-            id: `openapi:check-err:${specRel}`,
-            engine: 'openapi',
-            severity: 'warning',
-            code: 'ENGINE_EXECUTION_FAILED',
-            title: `OpenAPI check failed for ${specRel} (exit ${checkRes.exit_code ?? '?'})`,
-            file: specRel,
-            detail: (checkRes.stderr || 'openapi-mcp check exited non-zero without JSON output.').slice(0, 500),
+        return sawErrorIssue;
+      };
+      const pushDiffChanges = async (specRel: string, parsedDiff: Record<string, unknown>): Promise<void> => {
+        const breaking = Array.isArray(parsedDiff.breaking) ? (parsedDiff.breaking as Array<Record<string, unknown>>) : [];
+        const nonBreaking = Array.isArray(parsedDiff.nonBreaking) ? (parsedDiff.nonBreaking as Array<Record<string, unknown>>) : [];
+        const serverUrls = await getSpecServerUrls(specRel);
+        for (const b of breaking) {
+          const { method, path } = parseDiffEndpoint(b);
+          const changeCode = String(b.code ?? 'BREAKING_CHANGE');
+          const endpointLabel = [method, path].filter(Boolean).join(' ') || 'unknown endpoint';
+          const detail = String(b.message ?? `${changeCode} on ${endpointLabel}`);
+          endpointChanges.push({
+            method,
+            path,
+            change_code: changeCode,
+            breaking: true,
+            detail,
+            spec_file: specRel,
+            ...(serverUrls.length > 0 ? { server_urls: serverUrls } : {}),
           });
+          findings.push({
+            id: `openapi:breaking:${specRel}:${method}:${path}:${changeCode}`,
+            engine: 'openapi',
+            severity: 'blocking',
+            code: 'API_BREAKING_CHANGE',
+            title: `Breaking OpenAPI change: ${endpointLabel} (${changeCode})`,
+            file: specRel,
+            detail,
+            remediation: 'Update frontend consumers and document/version the API change or record an explicit waiver.',
+          });
+        }
+        for (const nb of nonBreaking.slice(0, 25)) {
+          const { method, path } = parseDiffEndpoint(nb);
+          const changeCode = String(nb.code ?? 'NON_BREAKING_CHANGE');
+          const endpointLabel = [method, path].filter(Boolean).join(' ') || 'unknown endpoint';
+          const detail = String(nb.message ?? `${changeCode} on ${endpointLabel}`);
+          endpointChanges.push({
+            method,
+            path,
+            change_code: changeCode,
+            breaking: false,
+            detail,
+            spec_file: specRel,
+            ...(serverUrls.length > 0 ? { server_urls: serverUrls } : {}),
+          });
+        }
+      };
+
+      if (openApiEngine) {
+        for (const specRel of activeCheckSpecs) {
+          try {
+            const report = openApiEngine.diagnoseOpenApiSpec({
+              rootDir: checkRoot,
+              specPath: specRel,
+              allowedRootDir: checkRoot,
+            });
+            pushDiagnosticIssues(specRel, report);
+          } catch (err) {
+            sawInfraUnknown = true;
+            findings.push({
+              id: `openapi:check-err:${specRel}`,
+              engine: 'openapi',
+              severity: 'warning',
+              code: 'ENGINE_EXECUTION_FAILED',
+              title: `OpenAPI check failed for ${specRel}`,
+              file: specRel,
+              detail: (err instanceof Error ? err.message : String(err)).slice(0, 500),
+            });
+          }
+        }
+      } else {
+        const checkResults = await Promise.all(
+          activeCheckSpecs.map(async (specRel) => ({
+            specRel,
+            checkRes: await runtime.runCommand(
+              bin,
+              [...prefixArgs, 'check', '--root', checkRoot, '--spec', specRel, '--strict', '--json'],
+              { cwd: checkRoot, timeoutMs, signal },
+            ),
+          })),
+        );
+        for (const { specRel, checkRes } of checkResults) {
+          if (checkRes.timed_out) {
+            sawInfraUnknown = true;
+            findings.push({
+              id: `openapi:timeout:${specRel}`,
+              engine: 'openapi',
+              severity: 'warning',
+              code: 'ENGINE_TIMED_OUT',
+              title: `OpenAPI check timed out for ${specRel}`,
+              file: specRel,
+              detail: 'openapi-mcp check exceeded timeout.',
+            });
+            continue;
+          }
+          if (checkRes.stdout.trim()) {
+            try {
+              const parsed = extractJsonFromMcpText(checkRes.stdout) as Record<string, unknown>;
+              const sawErrorIssue = pushDiagnosticIssues(specRel, parsed);
+              if (checkRes.exit_code !== 0 && !sawErrorIssue) {
+                sawInfraUnknown = true;
+                findings.push({
+                  id: `openapi:exit:${specRel}`,
+                  engine: 'openapi',
+                  severity: 'warning',
+                  code: 'ENGINE_EXECUTION_FAILED',
+                  title: `openapi-mcp check exited with code ${checkRes.exit_code} for ${specRel}`,
+                  file: specRel,
+                  detail: 'Non-zero exit code returned without an error-severity issue in JSON output.',
+                });
+              }
+            } catch {
+              if (checkRes.exit_code !== 0) {
+                sawInfraUnknown = true;
+                findings.push({
+                  id: `openapi:parse-err:${specRel}`,
+                  engine: 'openapi',
+                  severity: 'warning',
+                  code: 'ENGINE_EXECUTION_FAILED',
+                  title: `Unable to parse openapi-mcp check output for ${specRel}`,
+                  file: specRel,
+                  detail: (checkRes.stderr || checkRes.stdout).slice(0, 500),
+                });
+              }
+            }
+          } else if (checkRes.exit_code !== 0) {
+            sawInfraUnknown = true;
+            findings.push({
+              id: `openapi:check-err:${specRel}`,
+              engine: 'openapi',
+              severity: 'warning',
+              code: 'ENGINE_EXECUTION_FAILED',
+              title: `OpenAPI check failed for ${specRel} (exit ${checkRes.exit_code ?? '?'})`,
+              file: specRel,
+              detail: (checkRes.stderr || 'openapi-mcp check exited non-zero without JSON output.').slice(0, 500),
+            });
+          }
         }
       }
 
@@ -467,100 +551,95 @@ export const openapiAdapter: VerifierAdapter = {
           },
         });
 
-        for (const specRel of specsToDiff) {
-          const changedMeta = diff.changed_files.find((c) => c.path === specRel);
-          const baseSpecRel = posix.normalize((changedMeta?.previous_path ?? specRel).replace(/\\/g, '/'));
-          if (!materializedBase.has(baseSpecRel)) continue;
-
-          const baseRelArg = `base/${baseSpecRel}`;
-          const targetRelArg = `target/${specRel}`;
-          const diffRes = await runtime.runCommand(
-            bin,
-            [...prefixArgs, 'diff', baseRelArg, targetRelArg, '--root', sandboxRoot, '--fail-on-breaking', '--json'],
-            { cwd: sandboxRoot, timeoutMs, signal },
-          );
-          if (diffRes.timed_out) {
-            sawInfraUnknown = true;
-            findings.push({
-              id: `openapi:diff-timeout:${specRel}`,
-              engine: 'openapi',
-              severity: 'warning',
-              code: 'ENGINE_TIMED_OUT',
-              title: `OpenAPI diff timed out for ${specRel}`,
-              file: specRel,
-              detail: 'openapi-mcp diff exceeded timeout.',
-            });
-          } else if (diffRes.stdout.trim()) {
+        const activeDiffSpecs = specsToDiff
+          .map((specRel) => {
+            const changedMeta = diff.changed_files.find((c) => c.path === specRel);
+            const baseSpecRel = posix.normalize((changedMeta?.previous_path ?? specRel).replace(/\\/g, '/'));
+            return materializedBase.has(baseSpecRel) ? { specRel, baseSpecRel } : null;
+          })
+          .filter((entry): entry is { specRel: string; baseSpecRel: string } => entry !== null);
+        if (openApiEngine) {
+          for (const { specRel, baseSpecRel } of activeDiffSpecs) {
             try {
-              const parsedDiff = extractJsonFromMcpText(diffRes.stdout) as Record<string, unknown>;
-              const breaking = Array.isArray(parsedDiff.breaking) ? (parsedDiff.breaking as Array<Record<string, unknown>>) : [];
-              const nonBreaking = Array.isArray(parsedDiff.nonBreaking) ? (parsedDiff.nonBreaking as Array<Record<string, unknown>>) : [];
-
-              const serverUrls = await getSpecServerUrls(specRel);
-              for (const b of breaking) {
-                const { method, path } = parseDiffEndpoint(b);
-                const changeCode = String(b.code ?? 'BREAKING_CHANGE');
-                const endpointLabel = [method, path].filter(Boolean).join(' ') || 'unknown endpoint';
-                const detail = String(b.message ?? `${changeCode} on ${endpointLabel}`);
-                endpointChanges.push({
-                  method,
-                  path,
-                  change_code: changeCode,
-                  breaking: true,
-                  detail,
-                  spec_file: specRel,
-                  ...(serverUrls.length > 0 ? { server_urls: serverUrls } : {}),
-                });
-                findings.push({
-                  id: `openapi:breaking:${specRel}:${method}:${path}:${changeCode}`,
-                  engine: 'openapi',
-                  severity: 'blocking',
-                  code: 'API_BREAKING_CHANGE',
-                  title: `Breaking OpenAPI change: ${endpointLabel} (${changeCode})`,
-                  file: specRel,
-                  detail,
-                  remediation: 'Update frontend consumers and document/version the API change or record an explicit waiver.',
-                });
-              }
-
-              for (const nb of nonBreaking.slice(0, 25)) {
-                const { method, path } = parseDiffEndpoint(nb);
-                const changeCode = String(nb.code ?? 'NON_BREAKING_CHANGE');
-                const endpointLabel = [method, path].filter(Boolean).join(' ') || 'unknown endpoint';
-                const detail = String(nb.message ?? `${changeCode} on ${endpointLabel}`);
-                endpointChanges.push({
-                  method,
-                  path,
-                  change_code: changeCode,
-                  breaking: false,
-                  detail,
-                  spec_file: specRel,
-                  ...(serverUrls.length > 0 ? { server_urls: serverUrls } : {}),
-                });
-              }
-            } catch {
+              const baseLoaded = openApiEngine.loadOpenApiSpec({
+                rootDir: sandboxRoot,
+                specPath: `base/${baseSpecRel}`,
+                allowedRootDir: sandboxRoot,
+              });
+              const targetLoaded = openApiEngine.loadOpenApiSpec({
+                rootDir: sandboxRoot,
+                specPath: `target/${specRel}`,
+                allowedRootDir: sandboxRoot,
+              });
+              const parsedDiff = openApiEngine.diffOpenApiSpecs(baseLoaded.spec, targetLoaded.spec, {
+                base: `base/${baseSpecRel}`,
+                target: `target/${specRel}`,
+              });
+              await pushDiffChanges(specRel, parsedDiff);
+            } catch (err) {
               sawInfraUnknown = true;
               findings.push({
-                id: `openapi:diff-parse-err:${specRel}`,
+                id: `openapi:diff-err:${specRel}`,
                 engine: 'openapi',
                 severity: 'warning',
                 code: 'ENGINE_EXECUTION_FAILED',
-                title: `Unable to parse openapi-mcp diff output for ${specRel}`,
+                title: `OpenAPI diff failed for ${specRel}`,
                 file: specRel,
-                detail: (diffRes.stderr || diffRes.stdout).slice(0, 500),
+                detail: (err instanceof Error ? err.message : String(err)).slice(0, 500),
               });
             }
-          } else if (diffRes.exit_code !== 0) {
-            sawInfraUnknown = true;
-            findings.push({
-              id: `openapi:diff-err:${specRel}`,
-              engine: 'openapi',
-              severity: 'warning',
-              code: 'ENGINE_EXECUTION_FAILED',
-              title: `OpenAPI diff failed for ${specRel} (exit ${diffRes.exit_code ?? '?'})`,
-              file: specRel,
-              detail: (diffRes.stderr || 'openapi-mcp diff exited non-zero without JSON output.').slice(0, 500),
-            });
+          }
+        } else {
+          const diffResults = await Promise.all(
+            activeDiffSpecs.map(async ({ specRel, baseSpecRel }) => ({
+              specRel,
+              diffRes: await runtime.runCommand(
+                bin,
+                [...prefixArgs, 'diff', `base/${baseSpecRel}`, `target/${specRel}`, '--root', sandboxRoot, '--fail-on-breaking', '--json'],
+                { cwd: sandboxRoot, timeoutMs, signal },
+              ),
+            })),
+          );
+          for (const { specRel, diffRes } of diffResults) {
+            if (diffRes.timed_out) {
+              sawInfraUnknown = true;
+              findings.push({
+                id: `openapi:diff-timeout:${specRel}`,
+                engine: 'openapi',
+                severity: 'warning',
+                code: 'ENGINE_TIMED_OUT',
+                title: `OpenAPI diff timed out for ${specRel}`,
+                file: specRel,
+                detail: 'openapi-mcp diff exceeded timeout.',
+              });
+            } else if (diffRes.stdout.trim()) {
+              try {
+                const parsedDiff = extractJsonFromMcpText(diffRes.stdout) as Record<string, unknown>;
+                await pushDiffChanges(specRel, parsedDiff);
+              } catch {
+                sawInfraUnknown = true;
+                findings.push({
+                  id: `openapi:diff-parse-err:${specRel}`,
+                  engine: 'openapi',
+                  severity: 'warning',
+                  code: 'ENGINE_EXECUTION_FAILED',
+                  title: `Unable to parse openapi-mcp diff output for ${specRel}`,
+                  file: specRel,
+                  detail: (diffRes.stderr || diffRes.stdout).slice(0, 500),
+                });
+              }
+            } else if (diffRes.exit_code !== 0) {
+              sawInfraUnknown = true;
+              findings.push({
+                id: `openapi:diff-err:${specRel}`,
+                engine: 'openapi',
+                severity: 'warning',
+                code: 'ENGINE_EXECUTION_FAILED',
+                title: `OpenAPI diff failed for ${specRel} (exit ${diffRes.exit_code ?? '?'})`,
+                file: specRel,
+                detail: (diffRes.stderr || 'openapi-mcp diff exited non-zero without JSON output.').slice(0, 500),
+              });
+            }
           }
         }
       }

@@ -1,8 +1,10 @@
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { collectGitDiff } from './foundation/git-diff';
 import { isAutoWaiverExpired } from './foundation/invariants';
+import { isWithin, readBoundedWorkspaceFile } from './foundation/workspace-files';
 import {
+  isValidRunId,
   loadLatestRun,
   loadRunByFingerprint,
   loadRunById,
@@ -46,18 +48,26 @@ export async function verifyReceipt(options: VerifyReceiptOptions = {}): Promise
   let precomputedLiveDiff: Awaited<ReturnType<typeof collectGitDiff>> | undefined;
   if (options.runFile) {
     const filePath = resolve(workspaceRoot, options.runFile);
-    try {
-      const info = await lstat(filePath);
-      if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_RUN_BYTES) {
-        record = 'INVALID';
-      } else {
-        const parsed: unknown = JSON.parse(await readFile(filePath, 'utf8'));
+    if (!isWithin(workspaceRoot, filePath)) {
+      record = 'INVALID';
+    } else {
+      try {
+        const buffer = await readBoundedWorkspaceFile(filePath, workspaceRoot, MAX_RUN_BYTES);
+        const parsed: unknown = JSON.parse(buffer.toString('utf8'));
         record = validRunRecord(parsed) ? parsed : 'INVALID';
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        record = code === 'ENOENT' ? 'NOT_FOUND' : 'INVALID';
       }
-    } catch {
-      record = 'NOT_FOUND';
     }
   } else if (options.runId) {
+    if (!isValidRunId(options.runId)) {
+      return {
+        valid: false,
+        status: 'NOT_FOUND',
+        reasons: [`Invalid runId format '${options.runId}'; expected UUID.`],
+      };
+    }
     record = await loadRunById(workspaceRoot, options.runId);
   } else {
     // Prefer fingerprint-indexed lookup so concurrent runs on other diffs do not mask the active receipt.

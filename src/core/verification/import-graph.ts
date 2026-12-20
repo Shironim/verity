@@ -163,7 +163,7 @@ function loadTsPathConfig(rootDir: string): TsPathConfig | null {
   }
 }
 
-function resolveCandidateAbsPath(absBase: string, rootDir: string): string | null {
+function resolveCandidateAbsPath(absBase: string, rootDir: string, fileSet?: ReadonlySet<string>): string | null {
   const candidates: string[] = [absBase];
   if (!extname(absBase)) {
     for (const ext of RESOLVE_EXTENSIONS) {
@@ -180,6 +180,13 @@ function resolveCandidateAbsPath(absBase: string, rootDir: string): string | nul
     }
   }
   for (const cand of candidates) {
+    if (fileSet) {
+      if (fileSet.has(cand)) {
+        const rel = normalizePosix(relative(rootDir, cand));
+        if (!rel.startsWith('..')) return rel;
+      }
+      continue;
+    }
     try {
       if (existsSync(cand) && statSync(cand).isFile()) {
         const rel = normalizePosix(relative(rootDir, cand));
@@ -192,18 +199,18 @@ function resolveCandidateAbsPath(absBase: string, rootDir: string): string | nul
   return null;
 }
 
-function resolveRelativeTarget(fromFile: string, specifier: string, rootDir: string): string | null {
+function resolveRelativeTarget(fromFile: string, specifier: string, rootDir: string, fileSet?: ReadonlySet<string>): string | null {
   if (!specifier.startsWith('.')) return null;
-  return resolveCandidateAbsPath(resolve(dirname(fromFile), specifier), rootDir);
+  return resolveCandidateAbsPath(resolve(dirname(fromFile), specifier), rootDir, fileSet);
 }
 
-function resolveAliasTarget(specifier: string, rootDir: string, tsPaths: TsPathConfig | null): string | null {
+function resolveAliasTarget(specifier: string, rootDir: string, tsPaths: TsPathConfig | null, fileSet?: ReadonlySet<string>): string | null {
   if (!tsPaths) return null;
   for (const rule of tsPaths.rules) {
     if (rule.exact) {
       if (specifier !== rule.prefix) continue;
       for (const target of rule.targets) {
-        const resolved = resolveCandidateAbsPath(resolve(tsPaths.baseDir, target), rootDir);
+        const resolved = resolveCandidateAbsPath(resolve(tsPaths.baseDir, target), rootDir, fileSet);
         if (resolved) return resolved;
       }
       continue;
@@ -212,13 +219,13 @@ function resolveAliasTarget(specifier: string, rootDir: string, tsPaths: TsPathC
     const wildcardMatch = specifier.slice(rule.prefix.length, specifier.length - rule.suffix.length);
     for (const target of rule.targets) {
       const substituted = target.replace('*', wildcardMatch);
-      const resolved = resolveCandidateAbsPath(resolve(tsPaths.baseDir, substituted), rootDir);
+      const resolved = resolveCandidateAbsPath(resolve(tsPaths.baseDir, substituted), rootDir, fileSet);
       if (resolved) return resolved;
     }
   }
   // Fallback: baseUrl-relative non-scoped module resolution when baseUrl is configured.
   if (tsPaths.baseDir !== resolve(rootDir)) {
-    return resolveCandidateAbsPath(resolve(tsPaths.baseDir, specifier), rootDir);
+    return resolveCandidateAbsPath(resolve(tsPaths.baseDir, specifier), rootDir, fileSet);
   }
   return null;
 }
@@ -378,6 +385,7 @@ function extractImports(
   rootDir: string,
   tsPaths: TsPathConfig | null,
   phpPsr4: Array<{ prefix: string; dirs: string[] }>,
+  fileSet?: ReadonlySet<string>,
 ): string[] {
   const deps = new Set<string>();
   if (absFile.endsWith('.py')) {
@@ -440,8 +448,8 @@ function extractImports(
     const spec = match[1] ?? match[2] ?? match[3];
     if (!spec) continue;
     const target = spec.startsWith('.')
-      ? resolveRelativeTarget(absFile, spec, rootDir)
-      : resolveAliasTarget(spec, rootDir, tsPaths);
+      ? resolveRelativeTarget(absFile, spec, rootDir, fileSet)
+      : resolveAliasTarget(spec, rootDir, tsPaths, fileSet);
     if (target) deps.add(target);
   }
   return [...deps];
@@ -471,6 +479,7 @@ export function findAffectedTestsByImportGraph(
   }
 
   const { files, truncated } = collectSourceFiles(checkCwd, maxScannedFiles);
+  const fileSet = truncated ? undefined : new Set(files);
   const tsPaths = loadTsPathConfig(checkCwd);
   const goModulePath = loadGoModulePath(checkCwd);
   const phpPsr4 = loadPhpPsr4Mappings(checkCwd);
@@ -510,7 +519,7 @@ export function findAffectedTestsByImportGraph(
       }
       continue;
     }
-    const targets = extractImports(absFile, content, checkCwd, tsPaths, phpPsr4);
+    const targets = extractImports(absFile, content, checkCwd, tsPaths, phpPsr4, fileSet);
     for (const target of targets) {
       const importers = reverseDeps.get(target) ?? new Set<string>();
       importers.add(importerRel);

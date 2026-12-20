@@ -67,7 +67,7 @@ export function evaluateStackedGate(input: StackedGateInput): StackedGateResult 
           file: inv.matched_files[0],
           related_files: inv.matched_files,
           detail: `${inv.rule} Changed files matched ${inv.paths.join(', ')}, but none matched co_change_paths.`,
-          remediation: `Update a matching file in [${inv.co_change_paths.join(', ')}] or record a justified waiver for '${`invariant:co-change:${inv.id}`}'.`,
+          remediation: `Update a matching file in [${inv.co_change_paths.join(', ')}] or record a justified waiver for 'invariant:co-change:${inv.id}'.`,
         });
       }
     }

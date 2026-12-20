@@ -39,8 +39,15 @@ export function renderDossierMarkdown(
     `- **Gate:** \`${run.gate.gate}\` (Verification: \`${run.gate.verification}\`${stale ? ` · **STALE: workspace changed after this run (${staleReason})**` : ''})`,
   );
   lines.push(`- **Run ID:** \`${run.run_id}\``);
+  if (run.verity_version) {
+    lines.push(`- **Verity Version:** \`${run.verity_version}\``);
+  }
   if (run.created_at) {
     lines.push(`- **Created At:** \`${run.created_at}\``);
+  }
+  if (run.coverage_summary) {
+    const active = run.coverage_summary.enhancers_active?.join(', ') || 'none';
+    lines.push(`- **Coverage:** \`${run.coverage_summary.provenance}\` (active enhancers: ${active})`);
   }
   lines.push(`- **Diff Scope:** \`${run.base_ref}\` (\`${run.base_sha.slice(0, 8)}\`) -> \`${run.candidate}\``);
   lines.push(`- **Diff Fingerprint:** \`${run.diff_fingerprint.slice(0, 12)}\``);
@@ -58,6 +65,33 @@ export function renderDossierMarkdown(
   }
   lines.push('');
 
+  const checksLayer = run.layers.find((l) => l.engine === 'checks');
+  const checkEntries = Array.isArray(checksLayer?.metadata?.checks)
+    ? (checksLayer.metadata.checks as Array<{ id?: string; status?: string; required?: boolean }>)
+    : [];
+  if (checkEntries.length > 0) {
+    lines.push('### Runtime Checks');
+    lines.push('');
+    lines.push('| Check | Status | Required |');
+    lines.push('| --- | --- | --- |');
+    for (const c of checkEntries) {
+      lines.push(`| \`${c.id ?? 'unknown'}\` | \`${c.status ?? 'UNKNOWN'}\` | ${c.required ? 'yes' : 'no'} |`);
+    }
+    lines.push('');
+  }
+
+  const pushDetailLines = (detail: string) => {
+    if (detail.includes('\n')) {
+      lines.push('  ```text');
+      for (const line of detail.split('\n')) {
+        lines.push(`  ${line}`);
+      }
+      lines.push('  ```');
+    } else {
+      lines.push(`  - ${detail}`);
+    }
+  };
+
   if (run.gate.unwaived_blocking.length > 0) {
     lines.push(`## ${section++}. Blocking Findings`);
     lines.push('');
@@ -65,7 +99,7 @@ export function renderDossierMarkdown(
       const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ''})` : '';
       lines.push(`- **[${f.code}]** \`${f.engine}\`${loc}: ${f.title}`);
       lines.push(`  - *ID:* \`${f.id}\``);
-      lines.push(`  - ${f.detail}`);
+      pushDetailLines(f.detail);
       if (f.remediation) lines.push(`  - *Fix:* ${f.remediation}`);
     }
     lines.push('');
@@ -77,7 +111,7 @@ export function renderDossierMarkdown(
     for (const w of run.gate.warnings) {
       const loc = w.file ? ` (${w.file})` : '';
       lines.push(`- **[${w.code}]** \`${w.engine}\`${loc}: ${w.title}`);
-      lines.push(`  - ${w.detail}`);
+      pushDetailLines(w.detail);
       if (w.remediation) lines.push(`  - *Action:* ${w.remediation}`);
     }
     lines.push('');

@@ -44,7 +44,13 @@ function getModuleCandidates(packageName: string, repoFolderName: string): strin
   const siblingSrc = resolve(import.meta.dir, '../../../../', repoFolderName, 'src', 'index.ts');
 
   const candidates: string[] = [packageName];
-  for (const filePath of [siblingDist, siblingSrc, globalPkg]) {
+  // Prefer siblingSrc for septum so in-process ANALYSIS_FINGERPRINT matches
+  // the source-checkout septum daemon (bin/septum.ts --daemon-worker).
+  const ordered =
+    repoFolderName === 'septum'
+      ? [siblingSrc, siblingDist, globalPkg]
+      : [siblingDist, siblingSrc, globalPkg];
+  for (const filePath of ordered) {
     if (existsSync(filePath)) {
       candidates.push(pathToFileURL(filePath).href);
     }
@@ -277,6 +283,58 @@ export async function runSeptumInProcessSession<T>(
     fn,
   );
   return { handled: true, value };
+}
+
+export async function loadOpenApiEngineModule(): Promise<{
+  loadOpenApiSpec: (options?: Record<string, unknown>) => { spec: Record<string, unknown> };
+  diagnoseOpenApiSpec: (options?: Record<string, unknown>) => Record<string, unknown>;
+  diffOpenApiSpecs: (
+    baseSpec: Record<string, unknown>,
+    targetSpec: Record<string, unknown>,
+    labels?: { base?: string; target?: string },
+  ) => Record<string, unknown>;
+} | null> {
+  if (isDisabledByEnv()) return null;
+  const cacheKey = '@dimassetoid/openapi-mcp/engine';
+  const existing = moduleCache.get(cacheKey);
+  if (existing) return existing as Promise<any>;
+
+  const globalPkg = join(homedir(), '.bun', 'install', 'global', 'node_modules', '@dimassetoid', 'openapi-mcp', 'dist', 'engine', 'index.js');
+  const siblingDist = resolve(import.meta.dir, '../../../../openapi-mcp/dist/engine/index.js');
+  const siblingSrc = resolve(import.meta.dir, '../../../../openapi-mcp/src/engine/index.ts');
+  const candidates: string[] = [cacheKey];
+  for (const filePath of [siblingDist, siblingSrc, globalPkg]) {
+    if (existsSync(filePath)) {
+      candidates.push(pathToFileURL(filePath).href);
+    }
+  }
+
+  const loader = (async () => {
+    for (const specifier of candidates) {
+      try {
+        const mod = await dynamicImport(specifier);
+        if (
+          mod &&
+          typeof mod.loadOpenApiSpec === 'function' &&
+          typeof mod.diagnoseOpenApiSpec === 'function' &&
+          typeof mod.diffOpenApiSpecs === 'function'
+        ) {
+          return mod;
+        }
+      } catch {
+        // Try next candidate or fall back cleanly to stdio subprocess.
+      }
+    }
+    return null;
+  })();
+
+  moduleCache.set(cacheKey, loader);
+  void loader.then((resolved) => {
+    if (resolved === null && moduleCache.get(cacheKey) === loader) {
+      moduleCache.delete(cacheKey);
+    }
+  });
+  return loader as Promise<any>;
 }
 
 export async function runStrataInProcessSession<T>(

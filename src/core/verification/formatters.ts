@@ -107,6 +107,7 @@ export function formatCompactRunResult(record: VerityRunRecord, verbosity: Verif
       candidate: record.candidate,
       diff_fingerprint: record.diff_fingerprint,
       changed_files_count: record.changed_files.length,
+      ...(record.coverage_summary ? { coverage_summary: record.coverage_summary } : {}),
       changed_files_sample: record.changed_files.slice(0, 20).map((f) => `${f.status}:${f.path}`),
       matched_invariants: record.matched_invariants,
       layers: record.layers.map((l) => ({
@@ -115,6 +116,7 @@ export function formatCompactRunResult(record: VerityRunRecord, verbosity: Verif
         duration_ms: l.duration_ms,
         findings_count: l.findings.length,
         ...(l.findings.length > 0 ? { findings: l.findings.slice(0, 20) } : {}),
+        ...(l.engine === 'checks' && l.metadata?.checks ? { checks: l.metadata.checks } : {}),
         limitations: l.limitations,
       })),
       correlated_findings: record.correlated_findings,
@@ -148,6 +150,7 @@ export function formatCompactRunResult(record: VerityRunRecord, verbosity: Verif
     candidate: record.candidate,
     diff_fingerprint: record.diff_fingerprint,
     changed_files_count: record.changed_files.length,
+    ...(record.coverage_summary ? { coverage_summary: record.coverage_summary } : {}),
     changed_files_sample: record.changed_files.slice(0, 20).map((f) => `${f.status}:${f.path}`),
     matched_invariants: record.matched_invariants,
     layers: record.layers.map((l) => ({
@@ -156,6 +159,7 @@ export function formatCompactRunResult(record: VerityRunRecord, verbosity: Verif
       duration_ms: l.duration_ms,
       findings_count: l.findings.length,
       ...(l.findings.length > 0 ? { findings: l.findings.slice(0, 20).map(trimFindingForCompact) } : {}),
+      ...(l.engine === 'checks' && l.metadata?.checks ? { checks: l.metadata.checks } : {}),
       limitations: l.limitations,
     })),
     correlated_findings: record.correlated_findings.map(trimFindingForCompact),
@@ -226,10 +230,17 @@ export function formatPlanReport<
         meta.clones = meta.clones.slice(0, maxList);
         meta.clones_truncated = true;
       }
-      if (Array.isArray(meta.flows) && meta.flows.length > maxList) {
-        meta.total_flows_count = meta.flows.length;
-        meta.flows = meta.flows.slice(0, maxList);
-        meta.flows_truncated = true;
+      if (Array.isArray(meta.flows)) {
+        if (verbosity === 'summary') {
+          const count = meta.flows.length;
+          meta.total_flows_count = count;
+          delete meta.flows;
+          if (count > 0) meta.flows_truncated = true;
+        } else if (meta.flows.length > maxList) {
+          meta.total_flows_count = meta.flows.length;
+          meta.flows = meta.flows.slice(0, maxList);
+          meta.flows_truncated = true;
+        }
       }
       return { ...layer, metadata: meta };
     }),

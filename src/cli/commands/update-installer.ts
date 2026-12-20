@@ -132,6 +132,20 @@ function isEnoentError(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && (err as NodeJS.ErrnoException).code === 'ENOENT');
 }
 
+const DOWNLOAD_TIMEOUT_MS = 30_000;
+const MAX_CHECKSUM_BYTES = 256 * 1024;
+const MAX_BINARY_BYTES = 256 * 1024 * 1024;
+
+async function fetchWithTimeout(fetchFn: typeof fetch, url: string, timeoutMs = DOWNLOAD_TIMEOUT_MS): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchFn(url, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function downloadAndInstallVerifiedBinary(params: {
   githubRepo: string;
   binaryPrefix: string;
@@ -152,20 +166,31 @@ export async function downloadAndInstallVerifiedBinary(params: {
     ? `https://github.com/${params.githubRepo}/releases/download/v${normalizeVersion(params.targetVersion)}`
     : `https://github.com/${params.githubRepo}/releases/latest/download`;
 
-  const checksumRes = await fetchFn(`${baseUrl}/checksums.txt`);
+  const checksumRes = await fetchWithTimeout(fetchFn, `${baseUrl}/checksums.txt`);
   if (!checksumRes.ok) {
     throw new Error(`Failed to fetch checksums.txt for ${params.binaryPrefix} ${versionLabel} (HTTP ${checksumRes.status}).`);
   }
-  const expectedHash = parseVerityChecksum(await checksumRes.text(), assetName);
+  const checksumText = await checksumRes.text();
+  if (Buffer.byteLength(checksumText, 'utf8') > MAX_CHECKSUM_BYTES) {
+    throw new Error(`checksums.txt for ${params.binaryPrefix} ${versionLabel} exceeds ${MAX_CHECKSUM_BYTES} bytes.`);
+  }
+  const expectedHash = parseVerityChecksum(checksumText, assetName);
   if (!expectedHash) {
     throw new Error(`Checksum entry for ${assetName} not found in ${versionLabel} checksums.txt.`);
   }
 
-  const binRes = await fetchFn(`${baseUrl}/${assetName}`);
+  const binRes = await fetchWithTimeout(fetchFn, `${baseUrl}/${assetName}`);
   if (!binRes.ok) {
     throw new Error(`Failed to download ${assetName} for ${versionLabel} (HTTP ${binRes.status}).`);
   }
+  const declaredLen = Number(binRes.headers?.get?.('content-length') ?? 0);
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_BINARY_BYTES) {
+    throw new Error(`Download ${assetName} exceeds ${MAX_BINARY_BYTES} byte safety cap.`);
+  }
   const bytes = Buffer.from(await binRes.arrayBuffer());
+  if (bytes.byteLength > MAX_BINARY_BYTES) {
+    throw new Error(`Download ${assetName} exceeds ${MAX_BINARY_BYTES} byte safety cap.`);
+  }
   const actualHash = createHash('sha256').update(bytes).digest('hex').toLowerCase();
   if (actualHash !== expectedHash) {
     throw new Error(`SHA-256 checksum mismatch for ${assetName}: expected ${expectedHash}, got ${actualHash}.`);
@@ -176,7 +201,7 @@ export async function downloadAndInstallVerifiedBinary(params: {
 
   const tmpPath = `${params.targetPath}.tmp-${process.pid}`;
   try {
-    fsOps.writeFileSync(tmpPath, bytes);
+    fsOps.writeFileSync(tmpPath, bytes, { flag: 'wx', mode: 0o755 } as Parameters<BinaryFsOps['writeFileSync']>[2]);
     if (platform !== 'win32') {
       fsOps.chmodSync(tmpPath, 0o755);
     } else {

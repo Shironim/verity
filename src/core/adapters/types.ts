@@ -115,6 +115,7 @@ export interface AdapterExecutionContext {
   runtime: AdapterRuntime;
   mode?: 'verify' | 'plan';
   signal?: AbortSignal;
+  traceId?: string;
 }
 
 export interface VerifierAdapter {

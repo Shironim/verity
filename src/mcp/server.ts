@@ -39,11 +39,11 @@ export function createMcpServer(): Server {
     },
   );
 
-  server.setRequestHandler(ListPromptsRequestSchema, async () => {
+  server.setRequestHandler(ListPromptsRequestSchema, () => {
     return listVerityPrompts();
   });
 
-  server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+  server.setRequestHandler(GetPromptRequestSchema, (request) => {
     try {
       return getVerityPrompt(request.params.name, request.params.arguments);
     } catch (error) {
@@ -54,7 +54,7 @@ export function createMcpServer(): Server {
     }
   });
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => {
+  server.setRequestHandler(ListToolsRequestSchema, () => {
     return {
       tools: VERITY_TOOLS.map(({ name, description, inputSchema }) => ({
         name,
@@ -71,8 +71,8 @@ export function createMcpServer(): Server {
     const { name, arguments: args = {} } = request.params;
     const argsRecord = args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
     const workspaceRoot =
-      typeof argsRecord.rootDir === 'string' && argsRecord.rootDir.trim()
-        ? argsRecord.rootDir.trim()
+      typeof argsRecord.workspace_path === 'string' && argsRecord.workspace_path.trim()
+        ? argsRecord.workspace_path.trim()
         : process.cwd();
     const tool = findTool(name);
 

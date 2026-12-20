@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
@@ -42,10 +42,7 @@ export function isCacheableCheck(check: CommandCheckConfig): boolean {
   return check.inputs.length > 0;
 }
 
-async function computeInputsDigest(root: string, inputs: string[]): Promise<string | null> {
-  const normalizedInputs = [...new Set(inputs.map((i) => i.trim()).filter(Boolean))].sort();
-  if (normalizedInputs.length === 0) return null;
-
+async function computeInputsDigestUncached(root: string, normalizedInputs: string[]): Promise<string | null> {
   try {
     const { stdout } = await execFileAsync(
       'git',
@@ -63,16 +60,21 @@ async function computeInputsDigest(root: string, inputs: string[]): Promise<stri
       const abs = join(root, rel);
       hash.update(rel);
       hash.update('\0');
-      if (!existsSync(abs)) {
-        hash.update('MISSING\0');
-        continue;
+      try {
+        const data = await readFile(abs);
+        if (data.byteLength > MAX_FILE_BYTES) return null;
+        hash.update(String(data.byteLength));
+        hash.update(':');
+        hash.update(data);
+        hash.update('\0');
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT') {
+          hash.update('MISSING\0');
+          continue;
+        }
+        return null;
       }
-      const data = await readFile(abs);
-      if (data.byteLength > MAX_FILE_BYTES) return null;
-      hash.update(String(data.byteLength));
-      hash.update(':');
-      hash.update(data);
-      hash.update('\0');
     }
     return hash.digest('hex');
   } catch {
@@ -80,16 +82,45 @@ async function computeInputsDigest(root: string, inputs: string[]): Promise<stri
   }
 }
 
-export async function computeCheckCacheKey(root: string, check: CommandCheckConfig): Promise<string | null> {
+const realpathCache = new Map<string, string>();
+
+async function computeInputsDigest(
+  root: string,
+  inputs: string[],
+  memo?: Map<string, Promise<string | null>>,
+): Promise<string | null> {
+  const normalizedInputs = [...new Set(inputs.map((i) => i.trim()).filter(Boolean))].sort();
+  if (normalizedInputs.length === 0) return null;
+
+  if (memo) {
+    const cacheKey = `${root}\0${normalizedInputs.join('\0')}`;
+    const existing = memo.get(cacheKey);
+    if (existing) return existing;
+    const promise = computeInputsDigestUncached(root, normalizedInputs);
+    memo.set(cacheKey, promise);
+    return promise;
+  }
+  return computeInputsDigestUncached(root, normalizedInputs);
+}
+
+export async function computeCheckCacheKey(
+  root: string,
+  check: CommandCheckConfig,
+  digestMemo?: Map<string, Promise<string | null>>,
+): Promise<string | null> {
   if (!isCacheableCheck(check)) return null;
-  const inputsDigest = await computeInputsDigest(root, check.inputs);
+  const inputsDigest = await computeInputsDigest(root, check.inputs, digestMemo);
   if (!inputsDigest) return null;
 
-  let repoRoot = resolve(root);
-  try {
-    repoRoot = realpathSync(root);
-  } catch {
-    // Fall back to resolved path when realpath is unavailable.
+  let repoRoot = realpathCache.get(root);
+  if (!repoRoot) {
+    repoRoot = resolve(root);
+    try {
+      repoRoot = realpathSync(root);
+      realpathCache.set(root, repoRoot);
+    } catch {
+      // Fall back to resolved path when realpath is unavailable.
+    }
   }
 
   const payload = {

@@ -137,6 +137,7 @@ function matchesRouteTemplate(plannedRoute: string, observedRoute: string): bool
     return plannedSegments.every((segment, index) => {
       const actual = observedSegments[index]!;
       if (!ROUTE_PARAM.test(segment)) return !BRACKETS.test(segment) && segment === actual;
+      // eslint-disable-next-line no-control-regex
       return Boolean(actual) && !/[\[\]/\\\x00-\x1f\x7f]/.test(decodeURIComponent(actual));
     });
   } catch {

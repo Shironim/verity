@@ -114,7 +114,7 @@ export const VERITY_PROMPTS: readonly VerityPromptDefinition[] = [
     description: 'Verify affected ui_plan routes with Spector MCP and attach diff_fingerprint-bound evidence via verity_record_evidence.',
     arguments: [
       {
-        name: 'runId',
+        name: 'run_id',
         description: 'Run UUID returned by verity_verify.',
         required: true,
       },
@@ -125,7 +125,7 @@ export const VERITY_PROMPTS: readonly VerityPromptDefinition[] = [
       },
     ],
     render(args) {
-      const runId = cleanArg(args.runId) ?? '<runId>';
+      const runId = cleanArg(args.run_id) ?? '<run_id>';
       const route = cleanArg(args.route) ?? '<route-from-ui_plan>';
       return {
         description: 'Attach live Spector verification evidence to a Verity run.',
@@ -137,7 +137,7 @@ export const VERITY_PROMPTS: readonly VerityPromptDefinition[] = [
               text: [
                 `Verify UI route \`${route}\` and record evidence on run \`${runId}\`:`,
                 `1. Open the target in Chrome via Spector (\`spector_tabs\` -> \`spector_diagnose\` -> \`spector_capture_screenshot\`). For a target such as \`/products/[sku]\`, choose a concrete URL such as \`http://localhost:3000/products/mug\`.`,
-                `2. Call \`verity_record_evidence\` with \`runId: "${runId}"\`, \`spector.route\` and \`spector.status\` (\`PASS\` or \`FAIL\`). For a dynamic route, set \`spector.route\` to the observed Chrome URL and \`spector.planned_route\` to the exact \`ui_plan\` target \`${route}\`. Include the diagnosis and screenshot paths.`,
+                `2. Call \`verity_record_evidence\` with \`run_id: "${runId}"\`, \`spector.route\` and \`spector.status\` (\`PASS\` or \`FAIL\`). For a dynamic route, set \`spector.route\` to the observed Chrome URL and \`spector.planned_route\` to the exact \`ui_plan\` target \`${route}\`. Include the diagnosis and screenshot paths.`,
                 '3. If workspace files changed since `verity_verify` (`DIFF_FINGERPRINT_MISMATCH`), re-run `verity_verify` before recording evidence.',
               ].join('\n'),
             },

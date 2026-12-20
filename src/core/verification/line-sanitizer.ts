@@ -108,7 +108,7 @@ export function stripNonCodeSegments(
       }
     }
 
-    out += ch;
+    out += ch ?? '';
     i++;
   }
 

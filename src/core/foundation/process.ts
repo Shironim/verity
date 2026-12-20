@@ -6,7 +6,7 @@ const SENSITIVE_ENV_KEY = /(?:secret|token|password|passwd|credential|private.?k
 export function mergeProcessEnv(overrides?: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [name, value] of Object.entries(process.env)) {
-    if (value !== undefined) env[name] = value;
+    if (value !== undefined && !SENSITIVE_ENV_KEY.test(name)) env[name] = value;
   }
   if (overrides) Object.assign(env, overrides);
   return env;
@@ -17,7 +17,9 @@ const SECRET_PATTERN_RULES: Array<[RegExp, string]> = [
   [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1[REDACTED]'],
   [/\b(sk-[A-Za-z0-9_-]{16,})\b/g, '[REDACTED]'],
   [/\b(gh[pousr]_[A-Za-z0-9]{20,})\b/g, '[REDACTED]'],
+  [/\b(AKIA[0-9A-Z]{16})\b/g, '[REDACTED]'],
   [/([a-z][a-z0-9+.-]*:\/\/[^:\s/@]+:)[^@\s]+@/gi, '$1[REDACTED]@'],
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[REDACTED_PRIVATE_KEY]'],
 ];
 
 export function redactKnownSecrets(value: string, environment: Record<string, string>): string {

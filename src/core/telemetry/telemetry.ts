@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   calcPercentile,
   computeWorkspaceIdentity,
@@ -70,6 +70,19 @@ export class VerityTelemetry {
     const logDir = dirname(logPath);
     if (!existsSync(logDir)) {
       mkdirSync(logDir, { recursive: true, mode: 0o700 });
+    }
+    if (basename(logDir) === '.verity') {
+      const gitignorePath = join(logDir, '.gitignore');
+      if (!existsSync(gitignorePath)) {
+        try {
+          writeFileSync(gitignorePath, '*\n!.gitignore\n!invariants.yml\n!config.yml\n', {
+            encoding: 'utf8',
+            flag: 'wx',
+          });
+        } catch {
+          // Concurrent writer created .gitignore first.
+        }
+      }
     }
     if (existsSync(logPath)) {
       try {
@@ -263,7 +276,7 @@ export class VerityTelemetry {
     for (const ev of events) {
       if (ev.event === 'hook_evaluated') {
         verityHooks.totalEvaluations++;
-        const tool = String(ev.tool ?? '');
+        const tool = typeof ev.tool === 'string' ? ev.tool : '';
         const domain = ev.domain && typeof ev.domain === 'object' ? (ev.domain as Record<string, unknown>) : undefined;
         if (tool === 'hook:pre-edit') {
           verityHooks.preEditCount++;
@@ -282,7 +295,7 @@ export class VerityTelemetry {
 
       if (ev.event !== 'tool_call_completed' && ev.event !== 'tool_call_failed') continue;
       totalCalls++;
-      const toolName = String(ev.tool ?? 'unknown');
+      const toolName = typeof ev.tool === 'string' ? ev.tool : 'unknown';
       if (!toolMap[toolName]) toolMap[toolName] = { calls: 0, errors: 0, durations: [] };
       toolMap[toolName].calls++;
       const dur = typeof ev.duration_ms === 'number' && Number.isFinite(ev.duration_ms) ? ev.duration_ms : 0;

@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { Database } from 'bun:sqlite';
 import {
   createDefaultAdapterRuntime,
   resolveAdapterCommand,
@@ -372,11 +373,29 @@ export function inspectEngineReadiness(options: {
     const installedVersion = options.probeVersions ? prober(resolved.bin, resolved.prefixArgs) : undefined;
     const compat = buildCompatibilityInfo(spec, installedVersion);
 
+    let filesIndexed: number | undefined;
+    if (spec.engine === 'strata' && spec.index_rel_path && indexPresent) {
+      const strataDbPath = join(workspaceRoot, spec.index_rel_path);
+      if (existsSync(strataDbPath)) {
+        try {
+          const roDb = new Database(strataDbPath, { readonly: true });
+          const row = roDb.query('SELECT COUNT(*) AS count FROM files').get() as { count?: number } | null;
+          roDb.close();
+          if (typeof row?.count === 'number') {
+            filesIndexed = row.count;
+          }
+        } catch {
+          // Non-fatal: keep filesIndexed undefined if DB cannot be inspected.
+        }
+      }
+    }
+    const isEmptyStrataIndex = spec.engine === 'strata' && filesIndexed === 0;
+
     return {
       engine: spec.engine,
       package_name: spec.package_name,
       role: spec.role,
-      status: 'ready',
+      status: isEmptyStrataIndex ? 'empty_index' : 'ready',
       relevant,
       relevance_reason: reason,
       min_version: spec.min_version,
@@ -384,10 +403,13 @@ export function inspectEngineReadiness(options: {
       ...compat,
       binary_path: resolved.bin,
       ...(spec.index_rel_path ? { index_path: spec.index_rel_path, index_present: indexPresent } : {}),
+      ...(filesIndexed !== undefined ? { files_indexed: filesIndexed } : {}),
       install: spec.install,
-      ...(spec.index_rel_path && !indexPresent && spec.install.init
-        ? { recommended_action: `${spec.install.init} (optional: pre-warms ${spec.index_rel_path})` }
-        : {}),
+      ...(isEmptyStrataIndex
+        ? { recommended_action: 'No supported frontend files indexed in .strata/graph.db.' }
+        : spec.index_rel_path && !indexPresent && spec.install.init
+          ? { recommended_action: `${spec.install.init} (optional: pre-warms ${spec.index_rel_path})` }
+          : {}),
     };
   });
 }
