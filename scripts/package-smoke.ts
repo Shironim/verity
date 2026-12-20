@@ -103,10 +103,10 @@ try {
   if (JSON.stringify(names) !== JSON.stringify(['verity_dossier', 'verity_plan', 'verity_record_evidence', 'verity_verify'])) {
     throw new Error('Unexpected MCP tools: ' + names.join(','));
   }
-  const verifyRes = await client.callTool({ name: 'verity_verify', arguments: { rootDir: ${JSON.stringify(projectDir)}, base: 'HEAD' } });
+  const verifyRes = await client.callTool({ name: 'verity_verify', arguments: { workspace_path: ${JSON.stringify(projectDir)}, base: 'HEAD' } });
   if (verifyRes.isError) throw new Error('verity_verify MCP call failed: ' + verifyRes.content[0].text);
   const run = JSON.parse(verifyRes.content[0].text);
-  const dossierRes = await client.callTool({ name: 'verity_dossier', arguments: { rootDir: ${JSON.stringify(projectDir)}, runId: run.run_id, format: 'markdown' } });
+  const dossierRes = await client.callTool({ name: 'verity_dossier', arguments: { workspace_path: ${JSON.stringify(projectDir)}, run_id: run.run_id, format: 'markdown' } });
   if (dossierRes.isError || !dossierRes.content[0].text.includes(run.run_id)) throw new Error('verity_dossier MCP call failed');
   console.log('packaged MCP scenario passed');
 } finally {

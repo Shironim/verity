@@ -1,6 +1,6 @@
 {
   "name": "@dimassetoid/verity",
-  "version": "0.4.4",
+  "version": "0.5.0",
   "description": "Diff-first verification orchestrator and cross-engine evidence ledger for AI-assisted development",
   "main": "dist/index.js",
   "types": "dist/types/index.d.ts",
@@ -48,12 +48,13 @@
     "build": "bun build ./src/cli/index.ts --target bun --outfile ./dist/verity.js --external @modelcontextprotocol/sdk && bun build ./src/index.ts --target bun --outfile ./dist/index.js --external @modelcontextprotocol/sdk && bun run scripts/clean-package-types.ts && tsc -p tsconfig.build.json && bun run scripts/fix-declaration-imports.ts",
     "compile:all": "bun run scripts/compile.ts",
     "test": "bun test",
-    "test:ci": "bun test",
+    "test:ci": "bun test tests/unit tests/e2e tests/*.test.ts",
     "test:local": "bun run src/cli/index.ts verify --tier full --summary",
     "test:unit": "bun test tests/unit",
     "test:e2e": "bun test tests/e2e",
     "test:fast": "bun run scripts/test-fast.ts",
     "typecheck": "tsc --noEmit",
+    "lint": "eslint . --max-warnings=0",
     "prepublishOnly": "bun run build && bun test",
     "plan": "bun run src/cli/index.ts plan",
     "verify": "bun run src/cli/index.ts verify",
@@ -68,9 +69,16 @@
     "yaml": "^2.7.0"
   },
   "devDependencies": {
+    "@eslint/js": "10.0.1",
     "@types/bun": "^1.2.4",
     "@types/node": "^22.13.5",
+    "eslint": "10.17.0",
+    "eslint-config-prettier": "10.2.0",
+    "eslint-import-resolver-typescript": "4.4.6",
+    "eslint-plugin-import-x": "4.20.4",
+    "eslint-plugin-unused-imports": "4.4.1",
     "husky": "^9.1.7",
-    "typescript": "^5.7.3"
+    "typescript": "^5.7.3",
+    "typescript-eslint": "8.76.0"
   }
 }
